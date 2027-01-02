@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import re
 import uuid
 from collections.abc import AsyncGenerator, Sequence
@@ -21,10 +22,19 @@ from app.api.v1.e911.held_router import router as e911_held_router
 from app.api.v1.router import api_v1_router
 from app.config import settings
 from app.core.body_limit import RequestBodyLimitMiddleware
-from app.core.denial_audit import audit_unrecorded_denial
+from app.core.denial_audit import (
+    AgentAuthRefused,
+    audit_agent_refusal,
+    audit_unrecorded_denial,
+)
 from app.core.maintenance_mode import MaintenanceModeMiddleware
 from app.core.openapi_compat import collapse_nullable_unions
-from app.core.request_meta import LoggingTrustedHostMiddleware, TrustedProxyMiddleware
+from app.core.request_meta import (
+    LoggingTrustedHostMiddleware,
+    RequestOriginMiddleware,
+    TrustedProxyMiddleware,
+)
+from app.core.route_state import build_route_state
 from app.log import configure_logging
 from app.metrics import PrometheusMiddleware, metrics_endpoint
 from app.services.feature_modules import require_module
@@ -192,7 +202,11 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
         [{"action": "*", "resource_type": "*"}],
     ),
     "Viewer": (
-        "Read-only access to every resource.",
+        "Read-only access to every resource, apart from what takes a "
+        "superadmin whatever a role grants: among them users, sign-in "
+        "providers, webhooks, the Trash, backups, tenants, AI providers, "
+        "Platform Insights, diagnostics, the Windows cutover and the server "
+        "lists of the DNS and DHCP importers.",
         [{"action": "read", "resource_type": "*"}],
     ),
     "IPAM Editor": (
@@ -296,7 +310,8 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
         "the DHCP activity log, the Windows DHCP audit log and the Windows "
         "event log. Changes to infrastructure stay superadmin-only: DHCP "
         "servers and server groups, failover relationships, server sync / "
-        "pause / approval, lease deletion and the importers.",
+        "pause / approval, lease deletion and the importers. Read IPAM "
+        "subnets, which scopes are made on.",
         [
             {"action": "admin", "resource_type": "dhcp_server"},
             {"action": "admin", "resource_type": "dhcp_scope"},
@@ -305,6 +320,9 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
             {"action": "admin", "resource_type": "dhcp_client_class"},
             {"action": "admin", "resource_type": "dhcp_option_template"},
             {"action": "admin", "resource_type": "dhcp_mac_block"},
+            # #6795 — the console names each scope by its subnet's network, and
+            # offers the subnets to serve. Read only.
+            {"action": "read", "resource_type": "subnet"},
             {"action": "read", "resource_type": "alert"},
         ],
     ),
@@ -334,6 +352,7 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
             {"action": "admin", "resource_type": "dicom_ae"},
             {"action": "admin", "resource_type": "e911_location"},
             {"action": "admin", "resource_type": "ot_device"},
+            {"action": "admin", "resource_type": "lorawan_gateway"},
             {"action": "admin", "resource_type": "network_service"},
             {"action": "admin", "resource_type": "overlay_network"},
             {"action": "admin", "resource_type": "routing_policy"},
@@ -377,6 +396,9 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
             # as "0 pools" without it.
             {"action": "read", "resource_type": "dhcp_pool"},
             {"action": "read", "resource_type": "tls_cert"},
+            # The network handbook (#6031), which an auditor asks for. It
+            # holds only the chapters the reads above allow.
+            {"action": "read", "resource_type": "handbook"},
             {"action": "read", "resource_type": "alert"},
         ],
     ),
@@ -491,7 +513,7 @@ def _log_backup_section_catalog_gap() -> None:
             assert_catalog_covers_models,
         )
 
-        missing = assert_catalog_covers_models({t.name for t in Base.metadata.sorted_tables})
+        missing = assert_catalog_covers_models({t.name for t in Base.metadata.tables.values()})
         if missing:
             logger.warning(
                 "backup_section_catalog_incomplete",
@@ -518,6 +540,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     _shutdown.reset()
     _shutdown.install_signal_hook()
     logger.info("startup", service="api", version=settings.version, debug=settings.debug)
+    # #5763: FastAPI builds an included router's routes the first time a
+    # request's match walks past them, on the event loop. The first request
+    # to a late route held a new pod silent for seconds just after it turned
+    # Ready. Build them all here, before uvicorn listens and the pod can be
+    # Ready (app/core/route_state.py).
+    build_route_state(app.routes)
     await _seed_default_admin()
     await _seed_builtin_roles()
     _log_backup_section_catalog_gap()
@@ -525,6 +553,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     from app.services.appliance.agent_key_gap import log_agent_key_gaps  # noqa: PLC0415
 
     await log_agent_key_gaps()
+    # #4738 — record on an open key change that this process has the new key.
+    from app.services.agent_psk import note_configured_keys_at_startup  # noqa: PLC0415
+
+    await note_configured_keys_at_startup()
     # Standard / well-known BGP communities (RFC 1997 / 7611 / 7999).
     # Idempotent; failure-tolerant.
     try:
@@ -714,6 +746,30 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_dns_pool_health_stale_alert_rule()
     except Exception as exc:  # noqa: BLE001
         logger.debug("dns_pool_health_stale_alert_rule_seed_skipped", reason=str(exc))
+    # Secondary zone transfer alert rules — DISABLED by default (issue #4732).
+    # The operator opts in and sets the thresholds. Idempotent.
+    try:
+        from app.services.alerts import (  # noqa: PLC0415
+            seed_dns_secondary_alert_rules,
+        )
+
+        await seed_dns_secondary_alert_rules()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dns_secondary_alert_rules_seed_skipped", reason=str(exc))
+    # Zone-transfer alert rules — DISABLED by default (issue #4495). Idempotent.
+    try:
+        from app.services.alerts import seed_dns_transfer_alert_rules  # noqa: PLC0415
+
+        await seed_dns_transfer_alert_rules()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dns_transfer_alert_rules_seed_skipped", reason=str(exc))
+    # Delegation health alert rule — DISABLED by default (issue #4736). Idempotent.
+    try:
+        from app.services.alerts import seed_dns_delegation_alert_rule  # noqa: PLC0415
+
+        await seed_dns_delegation_alert_rule()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dns_delegation_alert_rule_seed_skipped", reason=str(exc))
     # The ``log_forward_dropping`` rule (#4545) is NOT seeded here either: it is
     # inserted once by migration e5a2c8d4f7b1, so deleting it is final.
     # The ``secret_expiring`` rule (#2138) is NOT seeded here: it is inserted
@@ -798,6 +854,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_dhcp_packets_dropped_alert_rule()
     except Exception as exc:  # noqa: BLE001
         logger.debug("dhcp_packets_dropped_alert_rule_seed_skipped", reason=str(exc))
+    # DHCP DISCOVER-flood alert rule — singleton, DISABLED by default (issue
+    # #4737). Reads the per-source counts of the agent's opt-in DISCOVER
+    # watch; discoverable in the Alerts UI. Idempotent.
+    try:
+        from app.services.alerts import (  # noqa: PLC0415
+            seed_dhcp_discover_flood_alert_rule,
+        )
+
+        await seed_dhcp_discover_flood_alert_rule()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dhcp_discover_flood_alert_rule_seed_skipped", reason=str(exc))
     # DNS query-anomaly alert rules — NXDOMAIN-spike + query-rate-spike,
     # singletons, DISABLED by default (issue #371). Discoverable in the
     # Alerts UI; fire only on agent-based BIND9 installs with metric data.
@@ -858,6 +925,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_tls_cert_alert_rules()
     except Exception as exc:  # noqa: BLE001
         logger.debug("tls_cert_alert_rules_seed_skipped", reason=str(exc))
+    # Certificate Transparency watch rule — DISABLED by default (#4735).
+    try:
+        from app.services.alerts import seed_ct_watch_alert_rule  # noqa: PLC0415
+
+        await seed_ct_watch_alert_rule()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("ct_watch_alert_rule_seed_skipped", reason=str(exc))
     # BGP prefix-hijack alert rules — two, DISABLED by default (issue
     # #527). Fire only once BGP monitoring (bgp_monitoring_enabled) is on
     # and the operator has curated tracked prefixes.
@@ -909,6 +983,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_backup_alert_rules()
     except Exception as exc:  # noqa: BLE001
         logger.debug("backup_alert_rules_seed_skipped", reason=str(exc))
+    try:
+        from app.services.alerts import (  # noqa: PLC0415
+            seed_change_request_pending_alert_rule,
+        )
+
+        await seed_change_request_pending_alert_rule()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("change_request_pending_alert_rule_seed_skipped", reason=str(exc))
     try:
         from app.services.alerts import seed_dns_tunneling_alert_rule  # noqa: PLC0415
 
@@ -1040,9 +1122,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 WakeResult,
                 wake_subscription,
             )
+            from app.db import AsyncSessionLocal  # noqa: PLC0415
             from app.services.appliance.bootstrap import (  # noqa: PLC0415
                 retry_bootstrap_if_no_active_cert,
                 sync_active_cert_to_secret,
+            )
+            from app.services.appliance.tls_pins import (  # noqa: PLC0415
+                publish_served_certs,
             )
 
             while True:
@@ -1052,6 +1138,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     if result is WakeResult.UNAVAILABLE:
                         await asyncio.sleep(30)  # Redis down: tick-only
                     out = await sync_active_cert_to_secret()
+                    # #7255 — keep the copy this cluster's own supervisors read
+                    # in step with what is served.
+                    async with AsyncSessionLocal() as db:
+                        published = await publish_served_certs(db)
+                    if published not in ("published", "current", "no-certs"):
+                        logger.warning("appliance_served_certs_unpublished", reason=published)
                     if out.get("status") == "no-active-cert":
                         # The startup bootstrap lost the reconcile lock to a
                         # sibling and nothing else issues the first cert (#4442).
@@ -1093,6 +1185,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             await asyncio.sleep(SWEEP_INTERVAL_SECONDS)
 
     pcap_orphan_task: asyncio.Task[None] = asyncio.create_task(_pcap_orphan_loop())
+
+    # #6716 — what the start built (modules, models, routes: over a million
+    # objects) stays until the process ends. Leave it out of the garbage
+    # collector: a full collection holds the event loop, for more than a
+    # second on a slow machine, and would walk all of it each time.
+    gc.collect()
+    gc.freeze()
 
     yield
     _shutdown.request_shutdown()
@@ -1199,7 +1298,8 @@ def create_app() -> FastAPI:
 
     # Middleware (outermost first). Note Starlette wraps in REVERSE add
     # order: the LAST-added middleware runs outermost. So the request
-    # flows in as RequestBodyLimit → TrustedProxy → TrustedHost → CORS →
+    # flows in as RequestBodyLimit → TrustedProxy → RequestOrigin →
+    # TrustedHost → CORS →
     # Prometheus → Maintenance → RequestContext, and the response unwinds
     # the other way.
     app.add_middleware(RequestContextMiddleware)
@@ -1246,7 +1346,15 @@ def create_app() -> FastAPI:
         # frontend the feature would silently degrade to the dead end it
         # fixes. ``X-Stepup-Required`` marks a 403 that wants the operator
         # step-up, so a dialog can prompt and resubmit (#1412).
-        expose_headers=["X-Total-Count", "X-Adoption-Required", "X-Stepup-Required"],
+        # ``X-Provider-Copies-Kept`` is what a permanent delete says about
+        # zones left at a DNS provider (#7180).
+        expose_headers=[
+            "X-Total-Count",
+            "X-Result-Truncated",
+            "X-Adoption-Required",
+            "X-Stepup-Required",
+            "X-Provider-Copies-Kept",
+        ],
     )
 
     # SECURITY (#400 / L3): Host-header allow-list. Added LAST so — given
@@ -1261,6 +1369,11 @@ def create_app() -> FastAPI:
         LoggingTrustedHostMiddleware,
         allowed_hosts=settings.trusted_hosts_list,
     )
+
+    # #6076 — remember the caller's address and user agent for the audit rows
+    # the request writes. Added before TrustedProxy so it runs just inside it
+    # and reads the resolved address.
+    app.add_middleware(RequestOriginMiddleware)
 
     # #1221 — resolve the client address and scheme from X-Real-IP /
     # X-Forwarded-Proto ONLY when the TCP peer is a trusted proxy. Added after
@@ -1327,8 +1440,12 @@ def create_app() -> FastAPI:
     async def _http_exception_audited(request: Request, exc: StarletteHTTPException) -> Response:
         """The stock HTTPException response, plus (#3644) a ``denied`` audit row
         for a 403 decided inside a handler, which writes none of its own. The
-        row is skipped when a gate or ``refuse_and_audit`` already wrote one."""
-        if exc.status_code == 403:
+        row is skipped when a gate or ``refuse_and_audit`` already wrote one.
+        A refused agent or supervisor credential (401 / 403 / 404) is
+        recorded here too, with repeats folded."""
+        if isinstance(exc, AgentAuthRefused):
+            await audit_agent_refusal(request, exc)
+        elif exc.status_code == 403:
             await audit_unrecorded_denial(request, exc.detail)
         return await http_exception_handler(request, exc)
 
@@ -1405,11 +1522,13 @@ def create_app() -> FastAPI:
     # Not captured to the diagnostics surface on purpose: the capture opens
     # a database session, and during the outage that is another 5 s connect
     # timeout in front of the 503. The warning line carries the route.
+    from kombu.exceptions import OperationalError as BrokerOperationalError  # noqa: PLC0415
     from sqlalchemy.exc import PendingRollbackError as SAPendingRollbackError  # noqa: PLC0415
     from sqlalchemy.exc import TimeoutError as SAPoolTimeoutError  # noqa: PLC0415
 
     from app.core.dependency_down import (  # noqa: PLC0415
         dependency_down_response,
+        first_leaf,
         is_dependency_down,
         is_only_dependency_down,
     )
@@ -1419,14 +1538,47 @@ def create_app() -> FastAPI:
     # PendingRollbackError) lives in ``app.core.dependency_down`` so the
     # maintenance-mode middleware and ``get_db``'s cleanup, which run outside
     # these handlers, agree with it (#3017).
-    def _dependency_down_response(request: Request, exc: BaseException) -> Response:
-        return dependency_down_response(request.method, request.url.path, exc, logger)
+    async def _dependency_down_response(request: Request, exc: BaseException) -> Response:
+        response: Response = dependency_down_response(request.method, request.url.path, exc, logger)
+        # #6152 — a change that timed out on a row a running DHCP import holds
+        # is not a database fault, and is told so.
+        leaf = first_leaf(exc)
+        if request.method not in ("GET", "HEAD", "OPTIONS") and isinstance(leaf, TimeoutError):
+            from app.services.dns import zone_delete_hold  # noqa: PLC0415
+
+            # #6259 — nor is a wait for a zone a large address delete holds.
+            if detail := await zone_delete_hold.zone_delete_hold_detail(leaf):
+                from fastapi.responses import JSONResponse  # noqa: PLC0415
+
+                # An agent sends a report again after a 503. Any 4xx it does not
+                # know is a verdict on the report, and it drops the whole batch.
+                from_agent = request.url.path.startswith(
+                    ("/api/v1/dhcp/agents", "/api/v1/dns/agents", "/api/v1/appliance/supervisor")
+                )
+                return JSONResponse(
+                    status_code=503 if from_agent else 423,
+                    content={"detail": detail},
+                    headers={"Retry-After": zone_delete_hold.RETRY_AFTER_S},
+                )
+
+            from app.services.dhcp_import.runs import import_hold_detail  # noqa: PLC0415
+
+            if detail := await import_hold_detail(leaf):
+                from fastapi.responses import JSONResponse  # noqa: PLC0415
+
+                return JSONResponse(
+                    status_code=503,
+                    content={"detail": detail},
+                    headers={"Retry-After": "30"},
+                )
+        return response
 
     @app.exception_handler(TimeoutError)
     @app.exception_handler(ConnectionError)
     @app.exception_handler(SAPoolTimeoutError)
+    @app.exception_handler(BrokerOperationalError)
     async def _dependency_unavailable(request: Request, exc: Exception) -> Response:
-        return _dependency_down_response(request, exc)
+        return await _dependency_down_response(request, exc)
 
     # A plain OSError is dependency-down only for an unreachable host or
     # network (EHOSTUNREACH / ENETUNREACH are not ConnectionError subclasses)
@@ -1437,7 +1589,7 @@ def create_app() -> FastAPI:
     async def _dependency_unavailable_oserror(request: Request, exc: OSError) -> Response:
         if not is_dependency_down(exc):
             raise exc
-        return _dependency_down_response(request, exc)
+        return await _dependency_down_response(request, exc)
 
     # A session whose connection was invalidated mid-request. Only that shape;
     # the flush-failure PendingRollbackError is a logic error and re-raises.
@@ -1447,7 +1599,7 @@ def create_app() -> FastAPI:
     ) -> Response:
         if not is_dependency_down(exc):
             raise exc
-        return _dependency_down_response(request, exc)
+        return await _dependency_down_response(request, exc)
 
     # The same errors sometimes arrive WRAPPED. SQLAlchemy's asyncpg driver
     # runs the connection on an anyio task group, so they can surface as an
@@ -1459,7 +1611,7 @@ def create_app() -> FastAPI:
     async def _dependency_unavailable_group(request: Request, exc: ExceptionGroup) -> Response:
         if not is_only_dependency_down(exc):
             raise exc
-        return _dependency_down_response(request, exc)
+        return await _dependency_down_response(request, exc)
 
     from sqlalchemy.exc import DBAPIError as SADBAPIError  # noqa: PLC0415
     from sqlalchemy.exc import IntegrityError as SAIntegrityError  # noqa: PLC0415
@@ -1584,7 +1736,7 @@ def create_app() -> FastAPI:
         # first because this handler is the one Starlette picks for every
         # DBAPIError subclass, OperationalError and InterfaceError included.
         if is_dependency_down(exc):
-            return _dependency_down_response(request, exc)
+            return await _dependency_down_response(request, exc)
         orig = getattr(exc, "orig", None)
         sqlstate = str(getattr(orig, "sqlstate", "") or "")
         is_data = sqlstate.startswith("22") or any(
@@ -1671,7 +1823,14 @@ def create_app() -> FastAPI:
         # ExceptionMiddleware (a middleware's own database read) and is purely
         # a dependency-down error is still the 503, and must not try a
         # diagnostics capture: that needs the database that is away (#3017).
-        if is_only_dependency_down(exc):
+        # A fault in the check itself counts as "no": this is the last handler,
+        # and the error still has to be answered, logged and recorded (#7556).
+        try:
+            dependency_down = is_only_dependency_down(exc)
+        except Exception:
+            logger.exception("dependency_down_check_failed")
+            dependency_down = False
+        if dependency_down:
             return dependency_down_response(request.method, request.url.path, exc, logger)
 
         # The id RequestContextMiddleware generated, not only one the client

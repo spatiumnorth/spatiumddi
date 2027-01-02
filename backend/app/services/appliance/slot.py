@@ -29,6 +29,7 @@ from typing import Literal
 import structlog
 
 from app.config import settings
+from app.core.versions import includes_release
 
 logger = structlog.get_logger(__name__)
 
@@ -45,6 +46,18 @@ _STATE_FILE = Path("/var/lib/spatiumddi-host/release-state/slot-upgrade-pending.
 _ROLLBACK_TRIGGER_FILE = Path("/var/lib/spatiumddi-host/release-state/slot-rollback-pending")
 _ROLLBACK_STATE_FILE = Path("/var/lib/spatiumddi-host/release-state/slot-rollback-pending.state")
 _UPDATE_LOG = Path("/var/log/spatiumddi-host/slot-upgrade.log")
+# #5702 — "a switch to a release older than the MetalLB ``frrk8s.external``
+# value was accepted during boot <id>". Written by the rollback route,
+# consumed (as a heartbeat flag) while that boot lasts; a reboot retires it
+# because the boot id changes.
+_FRRK8S_HOLD_FILE = Path("/var/lib/spatiumddi-host/release-state/slot-rollback-frrk8s-hold")
+_BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
+# Not namespaced without lxcfs: a pod reads the host's (#6238).
+_UPTIME_FILE = Path("/proc/uptime")
+# First build whose supervisor writes ``metallb.frrk8s.external`` (#4516).
+# ``-0`` sorts before every pre-release of 1.1.0 (``soak.N``, ``rc.N``), so
+# all of them count as carrying it.
+FRRK8S_EXTERNAL_SINCE = "1.1.0-0"
 
 # grubenv inside the api container — the host's /boot/efi/grub/grubenv
 # is bind-mounted at /boot/efi-host so we can read it without docker
@@ -64,6 +77,10 @@ _UUID_RE = re.compile(r"root=UUID=([0-9a-fA-F-]+)")
 
 
 SlotName = Literal["slot_a", "slot_b"]
+
+# #6071 — what the host reports as a slot's version when the last image write
+# to it did not complete. Such a slot is refused as a boot target.
+INCOMPLETE_SLOT_VERSION = "incomplete"
 UpgradeState = Literal["ready", "in-flight", "done", "failed"]
 
 
@@ -85,6 +102,12 @@ class SlotStatus:
     # (pre-this-release install) or unreadable.
     slot_a_version: str | None
     slot_b_version: str | None
+    # The host-side rollback runner's own verdict on its last run
+    # (``in-flight`` / ``done`` / ``failed``, #5713). ``schedule_rollback``
+    # answers 202 before the runner has done anything, so this is where a
+    # refusal (no ESP mounted, slots not detected) becomes visible.
+    rollback_state: str | None = None
+    rollback_state_at: str | None = None
 
 
 def _read_slot_versions() -> dict[str, str]:
@@ -345,6 +368,19 @@ def _upgrade_state_now() -> tuple[UpgradeState, str | None]:
     return "ready", None
 
 
+def _rollback_state_now() -> tuple[str | None, str | None]:
+    """The rollback runner's ``.state`` file as ``(state, stamp)``, or
+    ``(None, None)`` when no rollback has run (or the file is unreadable)."""
+    try:
+        text = _ROLLBACK_STATE_FILE.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None, None
+    parts = text.split(maxsplit=1)
+    if not parts or parts[0] not in ("in-flight", "done", "failed"):
+        return None, None
+    return parts[0], parts[1] if len(parts) > 1 else None
+
+
 def get_slot_status() -> SlotStatus:
     """Compose the full status surface the UI needs.
 
@@ -374,6 +410,7 @@ def get_slot_status() -> SlotStatus:
     is_trial = bool(current and durable and current != durable)
     state, stamp = _upgrade_state_now()
     versions = _read_slot_versions()
+    rollback_state, rollback_state_at = _rollback_state_now()
 
     return SlotStatus(
         appliance_mode=True,
@@ -385,6 +422,8 @@ def get_slot_status() -> SlotStatus:
         log_tail=get_update_log_tail(),
         slot_a_version=versions.get("slot_a"),
         slot_b_version=versions.get("slot_b"),
+        rollback_state=rollback_state,
+        rollback_state_at=rollback_state_at,
     )
 
 
@@ -442,6 +481,48 @@ def is_apply_in_flight() -> bool:
     return state == "in-flight"
 
 
+def _stamped_before_this_boot(stamp: str) -> bool:
+    """True when ``stamp`` is older than the host's uptime, so the apply that
+    wrote it ended with that boot (the console's rule, #6220). Unreadable
+    either way: False."""
+    try:
+        written = datetime.fromisoformat(stamp)
+        uptime = float(_UPTIME_FILE.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return False
+    if written.tzinfo is None:
+        written = written.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - written).total_seconds() > uptime
+
+
+def apply_running() -> bool | None:
+    """:func:`is_apply_in_flight` for a caller that must not take an unread
+    state as "no" (#6238, the reboot question): None when it could not be read.
+
+    ``_upgrade_state_now`` answers ``ready`` for a release-state directory or
+    ``.state`` file it cannot read, so those are ruled out first. No ``.state``
+    at all is a readable "no": no upgrade has run. An "in-flight" left by a
+    power cut is a "no" too: its runner did not survive the reboot, and the
+    question would otherwise claim a running upgrade until the stamp ages out.
+    """
+    if not settings.appliance_mode:
+        return False
+    try:
+        if not _STATE_FILE.parent.is_dir():
+            return None
+        if _pending_trigger_mtime() is None:
+            words = _STATE_FILE.read_text(encoding="utf-8", errors="replace").split()
+            if words[:1] not in (["ready"], ["in-flight"], ["done"], ["failed"]):
+                return None
+            if words[:1] == ["in-flight"] and _stamped_before_this_boot(" ".join(words[1:2])):
+                return False
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    return is_apply_in_flight()
+
+
 def schedule_rollback(target_slot: SlotName | None = None) -> None:
     """Drop the rollback trigger file the host-side slot-rollback runner
     watches. When ``target_slot`` is None the runner picks the inactive
@@ -475,20 +556,59 @@ def schedule_rollback(target_slot: SlotName | None = None) -> None:
     logger.info("appliance_slot_rollback_scheduled", target_slot=target_slot)
 
 
+def release_lacks_frrk8s_external(version: str | None) -> bool:
+    """True when ``version`` is KNOWN to predate ``metallb.frrk8s.external``.
+
+    A release whose supervisor never writes the key cannot overwrite the
+    ``external: true`` this release left in the HelmChartConfig, and its
+    MetalLB chart refuses that value (#5702). Unknown / unparseable versions
+    answer False: no hold on a guess."""
+    return includes_release(version, FRRK8S_EXTERNAL_SINCE) is False
+
+
+def _boot_id() -> str | None:
+    try:
+        return _BOOT_ID_FILE.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def set_frrk8s_hold(active: bool) -> None:
+    """Record (or clear) that a switch to a release without
+    ``frrk8s.external`` is pending on this boot (#5702). Idempotent; best
+    effort, because the rollback itself must not fail on it."""
+    try:
+        if not active:
+            _FRRK8S_HOLD_FILE.unlink(missing_ok=True)
+            return
+        boot = _boot_id()
+        if boot:
+            _FRRK8S_HOLD_FILE.write_text(boot + "\n", encoding="utf-8")
+    except OSError as exc:
+        logger.warning("appliance_slot_frrk8s_hold_write_failed", error=str(exc))
+
+
+def frrk8s_hold_active() -> bool:
+    """True while the boot that accepted such a switch is still running."""
+    try:
+        recorded = _FRRK8S_HOLD_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return bool(recorded) and recorded == _boot_id()
+
+
 def can_rollback() -> bool:
     """True iff there's an inactive slot worth rolling back to.
 
-    Returns False on non-appliance deploys, when we can't read grubenv,
-    or when both slots resolve to the same value (shouldn't happen in
-    a real install but the UI shouldn't offer a rollback button in
-    obviously-broken states).
+    Returns False on non-appliance deploys, when the running slot cannot be
+    told, and when grubenv cannot be read (#5713): ``durable_default`` is None
+    then, which on a mirrored install that lost its first disk means the ESP
+    is not mounted and the host runner's write would land nowhere. Answering
+    202 to that tells the operator a rollback is scheduled when it cannot be.
     """
     if not settings.appliance_mode:
         return False
     current = _current_slot_from_cmdline()
     if current not in ("slot_a", "slot_b"):
         return False
-    # If durable_default is set to the other slot already, "rollback"
-    # would just flip it back — which is also fine, but mainly we want
-    # to confirm two distinct slots exist on this install.
-    return True
+    return _read_grubenv().get("saved_entry") in ("slot_a", "slot_b")

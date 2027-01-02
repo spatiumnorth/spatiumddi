@@ -5,6 +5,12 @@ import { dnsApi, formatApiError } from "@/lib/api";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { FormError } from "@/components/ui/form-error";
 
+function isForbidden(e: unknown): boolean {
+  return (
+    (e as { response?: { status?: number } } | null)?.response?.status === 403
+  );
+}
+
 /**
  * IANA root-zone TLD list — the data behind a zone's name scope (#986).
  *
@@ -108,11 +114,12 @@ export function TldRegistrySection({
 
       {/* This endpoint sits behind the DNS router's read gate, so a user
           who can reach Settings but holds no DNS permission gets a 403.
-          Say that, rather than spinning on "Loading…" forever. */}
+          Say that, rather than spinning on "Loading…" forever. Any other
+          failure (5xx, network) is not a permissions problem. */}
       {!isLoading && loadError && (
-        <p className="py-2 text-xs text-muted-foreground">
-          {formatApiError(loadError, "Could not read the TLD registry.")} This
-          card needs permission to read DNS.
+        <p role="alert" className="py-2 text-xs text-muted-foreground">
+          {formatApiError(loadError, "Could not read the TLD registry.")}
+          {isForbidden(loadError) && " This card needs permission to read DNS."}
         </p>
       )}
 

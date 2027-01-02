@@ -1,9 +1,11 @@
 import { useEffect } from "react";
 
+import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import { cn } from "@/lib/utils";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useSessionState } from "@/lib/useSessionState";
 import { CutoverPage } from "./CutoverPage";
+import { DDIMirrorPage } from "./DDIMirrorPage";
 import { DHCPImportPage } from "./DHCPImportPage";
 import { DNSImportPage } from "./DNSImportPage";
 import { NetBoxImportPage } from "./NetBoxImportPage";
@@ -25,7 +27,7 @@ import { NetBoxImportPage } from "./NetBoxImportPage";
  * renders this shell with the matching initialTab, and the embedded page still
  * reads its router state.
  */
-export type ImportTab = "dhcp" | "dns" | "netbox" | "cutover";
+export type ImportTab = "dhcp" | "dns" | "netbox" | "cutover" | "ddi_mirror";
 
 const SECTIONS: {
   key: ImportTab;
@@ -57,6 +59,12 @@ const SECTIONS: {
     summary: "Guided migration off Windows DNS / DHCP",
     module: "migration.cutover",
   },
+  {
+    key: "ddi_mirror",
+    label: "DDI mirror",
+    summary: "Read-only live mirror of an Infoblox estate (#4729)",
+    module: "migration.ddi_mirror",
+  },
 ];
 
 export function ImportPage({ initialTab }: { initialTab?: ImportTab }) {
@@ -80,23 +88,40 @@ export function ImportPage({ initialTab }: { initialTab?: ImportTab }) {
   // until ``ready``.
   const visible = ready ? SECTIONS.filter((s) => moduleEnabled(s.module)) : [];
   const active = visible.find((s) => s.key === tab) ?? visible[0];
+  // #6731: below md the importer list folds away behind a button above the
+  // importer, and a pick moves focus to it.
+  const fold = useFoldingPane(active?.label ?? null);
 
   return (
-    <div className="flex h-full overflow-hidden">
+    <div className="flex h-full overflow-hidden max-md:flex-col">
       {/* ── Left sub-nav (mirrors Appliance → Fleet) ── */}
-      <aside className="w-56 flex-shrink-0 overflow-y-auto border-r bg-card">
-        <div className="border-b px-4 py-3">
-          <h1 className="text-sm font-semibold">Import</h1>
-          <p className="text-xs text-muted-foreground">
-            One-shot config &amp; inventory importers.
-          </p>
-        </div>
+      <ResizablePane
+        fold={fold}
+        foldName="Importer"
+        header={
+          <div className="border-b px-4 py-3">
+            <h1 className="text-sm font-semibold">Import</h1>
+            <p className="text-xs text-muted-foreground">
+              One-shot config &amp; inventory importers.
+            </p>
+          </div>
+        }
+        storageKey="import"
+        defaultWidth={224}
+        label="Resize importer list"
+        as="aside"
+        className="overflow-y-auto border-r bg-card"
+      >
         <nav className="p-2">
           {visible.map((s) => (
             <button
               key={s.key}
               type="button"
-              onClick={() => setTab(s.key)}
+              aria-current={active?.key === s.key ? "page" : undefined}
+              onClick={() => {
+                setTab(s.key);
+                fold.pick();
+              }}
               className={cn(
                 "block w-full rounded-md px-3 py-2 text-left text-sm hover:bg-accent",
                 active?.key === s.key && "bg-accent font-medium",
@@ -115,10 +140,16 @@ export function ImportPage({ initialTab }: { initialTab?: ImportTab }) {
             </p>
           )}
         </nav>
-      </aside>
+      </ResizablePane>
 
       {/* ── Main pane: the selected importer (self-scrolls) ── */}
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+      <div
+        {...fold.detailProps}
+        className={cn(
+          "flex min-w-0 flex-1 flex-col overflow-hidden",
+          fold.detailClassName,
+        )}
+      >
         {active?.key === "dhcp" ? (
           <DHCPImportPage />
         ) : active?.key === "dns" ? (
@@ -127,8 +158,10 @@ export function ImportPage({ initialTab }: { initialTab?: ImportTab }) {
           <NetBoxImportPage />
         ) : active?.key === "cutover" ? (
           <CutoverPage />
+        ) : active?.key === "ddi_mirror" ? (
+          <DDIMirrorPage />
         ) : null}
-      </main>
+      </div>
     </div>
   );
 }

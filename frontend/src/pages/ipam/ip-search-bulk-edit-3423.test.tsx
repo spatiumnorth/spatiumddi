@@ -148,13 +148,14 @@ async function searchAndTick() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  fireEvent.click(
-    await screen.findByRole(
-      "button",
-      { name: "Find IP addresses across all subnets" },
-      { timeout: 4000 },
-    ),
-  );
+  const opener = (await screen.findByRole(
+    "button",
+    { name: "Find IP addresses across all subnets" },
+    { timeout: 4000 },
+  )) as HTMLButtonElement;
+  // Disabled until the permissions arrive (#6498).
+  await vi.waitFor(() => expect(opener.disabled).toBe(false));
+  fireEvent.click(opener);
   const dialog = await screen.findByRole("dialog", {
     name: /Find IP addresses/,
   });
@@ -213,12 +214,12 @@ describe("the address search's Bulk edit (#3423)", () => {
     expect(bulkEditDialog()).toBeNull();
   });
 
-  it("stays disabled for a write grant scoped to the match's subnet (the route asks write on subnets at the type level)", async () => {
+  it("is offered to a write grant scoped to the match's subnet: the route admits it and its handler checks each row (#5338)", async () => {
     signInAs([...VIEWER, ["write", "subnet", MATCH.subnet_id]]);
     const dialog = await searchAndTick();
     expect(footer(dialog)["Bulk edit 1…"]).toEqual({
-      disabled: true,
-      title: NEEDS_ADDRESS_WRITE,
+      disabled: false,
+      title: "",
     });
   });
 

@@ -1,4 +1,9 @@
 import { useMemo, useState } from "react";
+import {
+  assertBoxesComplete,
+  incompleteBoxMessage,
+} from "@/lib/incompleteBoxes";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/localTime";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
@@ -9,6 +14,7 @@ import {
   type DHCPMACBlock,
   type DHCPMACBlockReason,
   type DHCPMACBlockWrite,
+  type DHCPServerDenyEntries,
 } from "@/lib/api";
 import {
   Modal,
@@ -23,6 +29,8 @@ import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
 import { UngroupedServerNote } from "./UngroupedServerNote";
+import { ServerDenyEntries } from "./ServerDenyEntries";
+import { MacBlockNotEnforced } from "./MacBlockNotEnforced";
 
 const REASON_LABELS: Record<DHCPMACBlockReason, string> = {
   rogue: "Rogue device",
@@ -74,7 +82,13 @@ function ExpiresCell({ block }: { block: DHCPMACBlock }) {
   );
 }
 
-function StatusPill({ block }: { block: DHCPMACBlock }) {
+function StatusPill({
+  block,
+  enforced,
+}: {
+  block: DHCPMACBlock;
+  enforced: boolean;
+}) {
   const expired =
     block.expires_at !== null && new Date(block.expires_at) <= new Date();
   if (!block.enabled) {
@@ -88,6 +102,13 @@ function StatusPill({ block }: { block: DHCPMACBlock }) {
     return (
       <span className="inline-flex rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
         expired
+      </span>
+    );
+  }
+  if (!enforced) {
+    return (
+      <span className="inline-flex rounded bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-400">
+        not enforced
       </span>
     );
   }
@@ -110,12 +131,32 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
     "Requires delete permission on DHCP MAC blocks",
   );
   const qc = useQueryClient();
-  const { data: blocks = [], isFetching } = useQuery({
+  const {
+    data: blocks = [],
+    isFetching,
+    error: blocksError,
+  } = useQuery({
     queryKey: ["dhcp-mac-blocks", groupId],
     queryFn: () =>
       groupId ? dhcpApi.listMacBlocks(groupId) : Promise.resolve([]),
     enabled: !!groupId,
   });
+
+  const { data: serverEntries = [], error: serverEntriesError } = useQuery({
+    queryKey: ["dhcp-mac-blocks", groupId, "server-entries"],
+    queryFn: () => dhcpApi.listServerDenyEntries(groupId),
+    enabled: !!groupId,
+  });
+
+  // #7468 — a group can hold servers that never get the blocks.
+  const { data: servers = [] } = useQuery({
+    queryKey: ["dhcp-servers", groupId],
+    queryFn: () => dhcpApi.listServers(groupId),
+    enabled: !!groupId,
+  });
+  const notEnforcing = servers.filter((s) => s.enforces_mac_blocks === false);
+  const enforcedSomewhere =
+    notEnforcing.length === 0 || notEnforcing.length < servers.length;
 
   const [showCreate, setShowCreate] = useState(false);
   const [edit, setEdit] = useState<DHCPMACBlock | null>(null);
@@ -152,6 +193,7 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
 
   return (
     <div className="space-y-3">
+      <MacBlockNotEnforced names={notEnforcing.map((s) => s.name)} />
       <div className="flex items-center gap-2">
         <input
           placeholder="Filter by MAC, vendor, IP, hostname…"
@@ -187,9 +229,13 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
       <div className="rounded-lg border">
         {filtered.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            {blocks.length === 0
-              ? `No blocked MACs.${writeGate.disabled ? "" : " Click 'Block MAC' to add one."}`
-              : "No blocks match the filter."}
+            {blocksError ? (
+              <ListReadError error={blocksError} what="the blocked MACs" />
+            ) : blocks.length === 0 ? (
+              `No blocked MACs.${writeGate.disabled ? "" : " Click 'Block MAC' to add one."}`
+            ) : (
+              "No blocks match the filter."
+            )}
           </p>
         ) : (
           <div className="overflow-x-auto">
@@ -227,7 +273,7 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
                 {filtered.map((b) => (
                   <tr key={b.id} className="border-b last:border-0">
                     <td className="whitespace-nowrap px-3 py-2">
-                      <StatusPill block={b} />
+                      <StatusPill block={b} enforced={enforcedSomewhere} />
                     </td>
                     <td className="whitespace-nowrap px-3 py-2 font-mono">
                       {b.mac_address}
@@ -289,7 +335,7 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
                       <button
                         onClick={() => setDel(b)}
                         className="rounded p-1 text-muted-foreground hover:text-destructive disabled:cursor-not-allowed disabled:opacity-50"
-                        title="Delete"
+                        title="Remove this block after you confirm. The device can request DHCP leases again at once."
                         aria-label="Delete"
                         {...deleteGate}
                       >
@@ -304,6 +350,8 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
         )}
       </div>
 
+      <ServerDenyEntries servers={serverEntries} error={serverEntriesError} />
+
       {showCreate && (
         <MacBlockModal groupId={groupId} onClose={() => setShowCreate(false)} />
       )}
@@ -317,7 +365,7 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
       {del && (
         <DeleteConfirmModal
           title="Unblock MAC"
-          description={`Remove the block on ${del.mac_address}? The device will immediately be able to request leases again.`}
+          description={unblockText(del.mac_address, serverEntries)}
           onConfirm={() => delMut.mutate(del.id)}
           onClose={() => {
             delMut.reset();
@@ -333,6 +381,16 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
       )}
     </div>
   );
+}
+
+// A Deny entry SpatiumDDI does not recognise as its own outlives the block (#6180).
+function unblockText(mac: string, servers: DHCPServerDenyEntries[]): string {
+  const held = servers
+    .filter((s) => s.entries.some((e) => e.mac_address === mac.toLowerCase()))
+    .map((s) => s.server_name);
+  return held.length
+    ? `Remove the block on ${mac}? ${held.join(", ")} also has a Deny entry for it that SpatiumDDI does not recognise as its own (added on the server, or left by a release before 1.1.2 and no longer matching this block). That entry stays, and the device stays blocked there until it is removed on Windows.`
+    : `Remove the block on ${mac}? The device will immediately be able to request leases again.`;
 }
 
 type MacBlockModalProps = {
@@ -376,6 +434,7 @@ function MacBlockModalForm({ groupId, block, onClose }: MacBlockModalProps) {
 
   const mut = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       const data: DHCPMACBlockWrite = {
         reason,
         description,
@@ -408,7 +467,8 @@ function MacBlockModalForm({ groupId, block, onClose }: MacBlockModalProps) {
       qc.invalidateQueries({ queryKey: ["dhcp-mac-blocks", groupId] });
       onClose();
     },
-    onError: (e) => setError(errMsg(e, "Failed to save MAC block")),
+    onError: (e) =>
+      setError(incompleteBoxMessage() ?? errMsg(e, "Failed to save MAC block")),
   });
 
   return (

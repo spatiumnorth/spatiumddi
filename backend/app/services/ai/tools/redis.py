@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.agent_wake import get_wake_metrics
 from app.core.permissions import is_effective_superadmin
-from app.core.redis_client import is_sentinel_url, make_async_redis
+from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, is_sentinel_url, make_async_redis
 from app.models.auth import User
 from app.services.ai.tools.base import register_tool
 
@@ -73,7 +73,9 @@ async def get_redis_stats(
     info_summary: dict[str, Any] = {"available": False}
     client = None
     try:
-        client = make_async_redis(settings.redis_url, socket_connect_timeout=2.0)
+        client = make_async_redis(
+            settings.redis_url, socket_connect_timeout=2.0, socket_timeout=ANSWER_TIMEOUT_SECONDS
+        )
         info = await client.info()
         info_summary = {
             "available": True,

@@ -22,10 +22,12 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
 from app.api.pre_body_auth import PreBodyAuthRoute
+from app.api.token_binding import checks_bound_rows
 from app.core.content_disposition import content_disposition
 from app.core.permissions import (
     has_any_grant_for,
@@ -38,7 +40,9 @@ from app.core.permissions import (
 )
 from app.core.responses import PdfResponse
 from app.models.auth import User
-from app.services.api_token_scopes import read_only_post
+from app.models.ipam import Subnet
+from app.services.api_token_scopes import read_only_post, token_write
+from app.services.dns.record_ops import zone_provision_warnings
 from app.services.ipam.address_set_gate import (
     load_writable_set_ranges,
     user_can_write_ip,
@@ -72,7 +76,7 @@ def _enforce_subnet_token_binding(user: Any, subnet_id: uuid.UUID) -> None:
     form field, so the check has to be made here. Sessions and tokens without
     resource grants pass.
     """
-    if not token_scope_allows(user, "subnet", subnet_id):
+    if not token_scope_allows(user, "subnet", subnet_id, "write"):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="API token is not scoped to this subnet",
@@ -182,6 +186,7 @@ async def import_preview(
 
 
 @router.post("/import/commit")
+@checks_bound_rows
 async def import_commit(
     current_user: CurrentUser,
     db: DB,
@@ -211,7 +216,7 @@ async def import_commit(
         strategy=strategy,
     )
     await db.commit()
-    return result.as_dict()
+    return {**result.as_dict(), "dns_warnings": await zone_provision_warnings(db, current_user)}
 
 
 @router.post("/import/preview-json", dependencies=_IMPORT_PREVIEW_WRITE)
@@ -245,11 +250,17 @@ async def import_preview_json(
         subnets=list(raw.get("subnets") or []),
         addresses=list(raw.get("addresses") or []),
     )
-    space_id = body.get("space_id")
+    raw_space_id = body.get("space_id")
+    space_id: uuid.UUID | None = None
+    if raw_space_id:
+        try:
+            space_id = uuid.UUID(raw_space_id)
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(status_code=422, detail="'space_id' must be a UUID") from None
     preview = await preview_import(
         db,
         parsed,
-        space_id=uuid.UUID(space_id) if space_id else None,
+        space_id=space_id,
         space_name=body.get("space_name"),
         strategy=body.get("strategy", "fail"),
     )
@@ -299,8 +310,10 @@ async def import_addresses_preview(
     """Dry-run a subnet-scoped IP address import.
 
     Accepts CSV / JSON / XLSX with an ``address`` (or ``ip``) column plus
-    any of ``hostname``, ``mac_address``, ``description``, ``status``,
-    ``tags``, ``custom_fields``. Any unrecognised columns become
+    any of ``hostname``, ``fqdn``, ``mac_address``, ``description``,
+    ``status``, ``tags``, ``custom_fields``. On a new row ``fqdn`` picks the
+    DNS zone (``<hostname>.<zone>``, a zone the subnet offers; #5671). Any
+    unrecognised columns become
     ``custom_fields`` entries so migrations from other DDI tools don't
     need column renaming.
     """
@@ -332,6 +345,7 @@ async def import_addresses_preview(
 
 
 @router.post("/import/addresses/commit")
+@checks_bound_rows
 async def import_addresses_commit(
     current_user: CurrentUser,
     db: DB,
@@ -357,7 +371,195 @@ async def import_addresses_commit(
         can_write_ip=can_write,
     )
     await db.commit()
-    return result.as_dict()
+    return {**result.as_dict(), "dns_warnings": await zone_provision_warnings(db, current_user)}
+
+
+class PopulateRecordOut(BaseModel):
+    id: str
+    zone_id: str
+    zone_name: str
+    name: str
+    fqdn: str
+    record_type: str
+    dynamic: bool | None = None
+
+
+class PopulateItemOut(BaseModel):
+    address: str
+    subnet_id: str
+    subnet: str
+    category: Literal["new", "link", "linked", "conflict", "dynamic", "skipped"]
+    reason: str
+    hostname: str
+    existing_ip_id: str | None = None
+    existing_hostname: str | None = None
+    ptr: Literal["none", "match", "mismatch"]
+    records: list[PopulateRecordOut]
+
+
+class PopulateZoneOut(BaseModel):
+    id: str
+    name: str
+
+
+class PopulateOutsideOut(BaseModel):
+    network: str
+    records: int
+    sample: list[str]
+
+
+class PopulateFromDnsPreviewOut(BaseModel):
+    records_scanned: int
+    subnets_in_scope: int
+    zones: list[PopulateZoneOut]
+    counts: dict[str, int]
+    reasons: dict[str, int]
+    dynamic_unknown: int
+    outside: list[PopulateOutsideOut]
+    outside_total: int
+    total_items: int
+    items: list[PopulateItemOut]
+
+
+class PopulateFromDnsCommitOut(BaseModel):
+    created: int
+    linked: int
+    updated: int
+    skipped: int
+    errors: list[str]
+
+
+class PopulateFromDnsIn(BaseModel):
+    """Body of the Populate-from-DNS preview and commit (#2251). Exactly one
+    of the three scope ids; the plan is recomputed on both calls."""
+
+    space_id: uuid.UUID | None = None
+    block_id: uuid.UUID | None = None
+    subnet_id: uuid.UUID | None = None
+    zone_ids: list[uuid.UUID] | None = Field(
+        default=None, description="Source zones; omitted = every forward zone you can read."
+    )
+    view_id: uuid.UUID | None = None
+    status: Literal["allocated", "reserved", "deprecated"] = "allocated"
+    dynamic_action: Literal["skip", "dhcp", "static"] = "skip"
+    link_ptr: bool = True
+    resolutions: dict[str, str] = Field(
+        default_factory=dict,
+        description="address -> the record id that wins a conflict, or 'keep'.",
+    )
+    exclude: list[str] = Field(default_factory=list, description="Addresses to leave out.")
+    # preview paging
+    category: str | None = None
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=200, ge=1, le=1000)
+
+
+async def _populate_plan(db: AsyncSession, user: User, body: PopulateFromDnsIn) -> tuple[Any, Any]:
+    from app.services.ipam.populate_from_dns import (  # noqa: PLC0415
+        PopulateError,
+        PopulateOptions,
+        build_plan,
+        resolve_subnets,
+    )
+
+    opts = PopulateOptions(
+        zone_ids=body.zone_ids,
+        view_id=body.view_id,
+        status=body.status,
+        dynamic_action=body.dynamic_action,
+        link_ptr=body.link_ptr,
+        resolutions=body.resolutions,
+        exclude=set(body.exclude),
+    )
+    try:
+        subnets = await resolve_subnets(
+            db, space_id=body.space_id, block_id=body.block_id, subnet_id=body.subnet_id
+        )
+        return await build_plan(db, user, subnets, opts), opts
+    except PopulateError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.post(
+    "/import/dns/preview",
+    response_model=PopulateFromDnsPreviewOut,
+    dependencies=[Depends(require_type_level("write", "subnet"))],
+)
+@read_only_post
+async def populate_from_dns_preview(
+    current_user: CurrentUser, db: DB, body: PopulateFromDnsIn
+) -> dict[str, Any]:
+    """Dry-run "Populate IPAM from DNS" (#2251): what the A / AAAA records of
+    the chosen zones would create, link, or skip in the chosen scope. Reads
+    only; the commit writes no DNS either."""
+    from app.api.v1.ipam.router import _enforce_zone_token_scope  # noqa: PLC0415
+
+    if body.subnet_id is not None:
+        _enforce_subnet_token_binding(current_user, body.subnet_id)
+    else:
+        _refuse_bound_token(current_user, "a block or space populate")
+    await _enforce_zone_token_scope(db, current_user, None, body.zone_ids or [], action="read")
+    plan, _opts = await _populate_plan(db, current_user, body)
+    items = [e for e in plan.entries if body.category in (None, e.category)]
+    return {
+        "records_scanned": plan.records_scanned,
+        "subnets_in_scope": plan.subnets_in_scope,
+        "zones": plan.zones,
+        "counts": plan.counts(),
+        "reasons": plan.reasons(),
+        "dynamic_unknown": plan.dynamic_unknown,
+        "outside": plan.outside,
+        "outside_total": plan.outside_total,
+        "total_items": len(items),
+        "items": [e.as_dict() for e in items[body.offset : body.offset + body.limit]],
+    }
+
+
+@router.post("/import/dns/commit", response_model=PopulateFromDnsCommitOut)
+@token_write("Creates IPAM address rows linked to existing DNS records.")
+@checks_bound_rows
+async def populate_from_dns_commit(
+    current_user: CurrentUser, db: DB, body: PopulateFromDnsIn
+) -> dict[str, Any]:
+    """Commit "Populate IPAM from DNS" (#2251). Creates / links IPAM rows only:
+    no DNS record is written, queued or re-published."""
+    from app.api.v1.ipam.router import _enforce_zone_token_scope  # noqa: PLC0415
+    from app.services.ipam.populate_from_dns import (  # noqa: PLC0415
+        PopulateError,
+        commit_plan,
+        zones_bound_by,
+    )
+
+    if body.subnet_id is not None:
+        _enforce_subnet_token_binding(current_user, body.subnet_id)
+    else:
+        _refuse_bound_token(current_user, "a block or space populate")
+    await _enforce_zone_token_scope(db, current_user, None, body.zone_ids or [], action="read")
+    plan, opts = await _populate_plan(db, current_user, body)
+    # Reading a zone is enough to plan from it. Linking a row to it lets later
+    # edits of the row publish there, so a bound token needs ``write`` on every
+    # zone outside the ones the subnet already publishes into.
+    if body.subnet_id is not None:
+        await _enforce_zone_token_scope(
+            db,
+            current_user,
+            await db.get(Subnet, body.subnet_id),
+            zones_bound_by(plan, opts),
+        )
+    scope_type, scope_id = (
+        ("subnet", body.subnet_id)
+        if body.subnet_id
+        else ("ip_block", body.block_id) if body.block_id else ("ip_space", body.space_id)
+    )
+    assert scope_id is not None
+    try:
+        result = await commit_plan(
+            db, current_user, plan, opts, scope_type=scope_type, scope_id=scope_id
+        )
+    except PopulateError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    await db.commit()
+    return {**result.as_dict(), "dns_warnings": await zone_provision_warnings(db, current_user)}
 
 
 @router.get(

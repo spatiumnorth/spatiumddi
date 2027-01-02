@@ -54,7 +54,7 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.backup import BackupTarget, RestoreDrill
 from app.services.ai.tools.base import register_tool
-from app.services.audit_redact import redact_audit_value
+from app.services.audit_redact import redact_audit_row_value, redact_audit_value
 
 
 def _superadmin_gate(user: User) -> dict[str, Any] | None:
@@ -216,13 +216,15 @@ class ListBackupArchivesArgs(BaseModel):
         "(superadmin only). Calls the driver's ``list_archives`` so "
         "the result matches what the Backup admin page's Archives "
         "drawer shows. Returns filename / size_bytes / created_at "
-        "newest-first. Use for 'what's on my S3 bucket?' or 'how "
+        "newest-first, and how many are old backups without an owner "
+        "tag, which retention never deletes. Use for 'what's on my S3 bucket?' or 'how "
         "many archives are at the corp-vault target?'. Errors from "
         "the destination (auth failed, bucket not found, etc.) are "
         "returned in the response rather than raised."
     ),
     args_model=ListBackupArchivesArgs,
     category="admin",
+    tells_when_cut=True,  # ``count`` is of all
 )
 async def list_backup_archives_at_target(
     db: AsyncSession, user: User, args: ListBackupArchivesArgs
@@ -244,6 +246,7 @@ async def list_backup_archives_at_target(
         return {"error": f"backup target {args.target!r} not found (by id or name)"}
 
     # Lazy imports to keep the module's top-level cheap on startup.
+    from app.services.backup import ownership  # noqa: PLC0415
     from app.services.backup.targets import (  # noqa: PLC0415
         BackupDestinationError,
         SecretFieldError,
@@ -253,6 +256,17 @@ async def list_backup_archives_at_target(
 
     try:
         driver = get_destination(target.kind)
+        # #5435 — a kind with no listing verb returns [] on purpose; that is
+        # not "no archives", so say it cannot list.
+        if driver.inherently_write_only:
+            return {
+                "error": (
+                    f"SpatiumDDI cannot list the archives at target {target.name!r} "
+                    f"({target.kind}): the receiver has no listing verb, so an empty "
+                    "list would not mean it holds none."
+                ),
+                "last_run_filename": target.last_run_filename,
+            }
         plain_config = decrypt_config_secrets(driver, target.config)
         archives = await driver.list_archives(config=plain_config)
     except SecretFieldError as exc:
@@ -277,6 +291,9 @@ async def list_backup_archives_at_target(
             "kind": target.kind,
         },
         "count": len(archives),
+        # Backups with no owner tag, which retention never deletes (#6578).
+        # An admin cleans them up on the Backup page; there is no tool for it.
+        "unmarked_count": sum(ownership.is_unmarked_backup(a.filename) for a in archives),
         "archives": [
             {
                 "filename": a.filename,
@@ -305,8 +322,8 @@ class FindBackupAuditHistoryArgs(BaseModel):
         description=(
             "Filter by audit action. Useful values: backup_created, "
             "backup_target_run_success, backup_target_run_failed, "
-            "backup_restored, factory_reset_performed. Default = all "
-            "five backup + factory-reset action types."
+            "backup_restored, backup_restore_failed, factory_reset_performed. "
+            "Default = all six backup + factory-reset action types."
         ),
     )
     limit: int = Field(default=100, ge=1, le=1000)
@@ -317,6 +334,7 @@ _DEFAULT_BACKUP_ACTIONS = (
     "backup_target_run_success",
     "backup_target_run_failed",
     "backup_restored",
+    "backup_restore_failed",
     "factory_reset_performed",
 )
 
@@ -361,7 +379,7 @@ async def find_backup_audit_history(
             "result": r.result,
             # Redacted as the audit API redacts them (#2009 / #2015).
             "error_detail": redact_audit_value(r.error_detail),
-            "new_value": redact_audit_value(r.new_value),
+            "new_value": redact_audit_row_value(r.resource_type, r.new_value),
         }
         for r in rows
     ]
@@ -381,7 +399,8 @@ class FindRestoreDrillsArgs(BaseModel):
             "Filter by verdict. 'failed' means the archive did not "
             "survive a test restore (a real finding). 'error' means the "
             "drill could not run at all and says nothing about the "
-            "archive."
+            "archive; 'cannot_drill' that this destination cannot be "
+            "drilled as things are set up."
         ),
     )
     failed_only: bool = Field(

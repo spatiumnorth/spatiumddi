@@ -17,9 +17,11 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select
+from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import DB, CurrentUser
 from app.api.v1.ownership._audit import write_audit
+from app.core.integrity_errors import unique_violation_constraint
 from app.core.permissions import (
     require_resource_permission,
     scoped_grant_refusal,
@@ -67,6 +69,23 @@ def _normalize_code(v: str | None) -> str | None:
     return v or None
 
 
+_CODE_UNIQUE_INDEX = "ix_site_parent_code_unique"
+
+
+def _raise_if_code_clash(exc: IntegrityError) -> None:
+    """409 only for the sibling-code unique index (#5527).
+
+    Any other database error is not a code clash, so the caller re-raises
+    it to the global handlers (a data error becomes a 422, the rest stay
+    visible) instead of blaming a sibling site.
+    """
+    if unique_violation_constraint(exc) == _CODE_UNIQUE_INDEX:
+        raise HTTPException(
+            status_code=409,
+            detail="A sibling site with this code already exists",
+        ) from exc
+
+
 class SiteCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     code: str | None = Field(default=None, max_length=64)
@@ -91,9 +110,9 @@ class SiteCreate(BaseModel):
 
 class SiteUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
-    code: str | None = None
+    code: str | None = Field(default=None, max_length=64)
     kind: SiteKind | None = None
-    region: str | None = None
+    region: str | None = Field(default=None, max_length=128)
     parent_site_id: uuid.UUID | None = None
     notes: str | None = None
     tags: dict[str, Any] | None = None
@@ -223,12 +242,10 @@ async def create_site(body: SiteCreate, db: DB, user: CurrentUser) -> SiteRead:
     db.add(row)
     try:
         await db.flush()
-    except Exception as exc:  # IntegrityError on the (parent_site_id, code) unique index
+    except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail="A sibling site with this code already exists",
-        ) from exc
+        _raise_if_code_clash(exc)
+        raise
 
     write_audit(
         db,
@@ -277,12 +294,10 @@ async def update_site(site_id: uuid.UUID, body: SiteUpdate, db: DB, user: Curren
 
     try:
         await db.flush()
-    except Exception as exc:
+    except IntegrityError as exc:
         await db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail="A sibling site with this code already exists",
-        ) from exc
+        _raise_if_code_clash(exc)
+        raise
 
     write_audit(
         db,

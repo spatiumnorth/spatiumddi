@@ -46,6 +46,7 @@ from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel
 
 from app.api.deps import DB, CurrentUser
+from app.api.tenant_binding import tenant_aware
 from app.api.token_binding import honours_token_binding
 from app.models.auth import User
 from app.models.settings import PlatformSettings
@@ -169,6 +170,7 @@ _INTERNAL_ERROR = -32603
 
 @router.get("")
 @honours_token_binding
+@tenant_aware
 async def mcp_get(request: Request, current_user: CurrentUser, db: DB) -> dict[str, Any]:
     """A bare GET on ``/mcp`` returns server info — useful for browser
     sanity-checks and for Streamable-HTTP clients that probe for
@@ -187,6 +189,7 @@ async def mcp_get(request: Request, current_user: CurrentUser, db: DB) -> dict[s
 
 @router.post("")
 @honours_token_binding
+@tenant_aware
 async def mcp_post(
     request: Request, current_user: CurrentUser, db: DB
 ) -> dict[str, Any] | list[dict[str, Any]]:
@@ -336,18 +339,17 @@ async def _dispatch_one(raw: Any, db: Any, user: Any, *, token_scopes: list[str]
             )
             # MCP wraps tool results in a ``content`` array of typed
             # blocks. JSON results go in a single text block — most
-            # clients then re-parse the JSON before showing it.
+            # clients then re-parse the JSON before showing it. So the word
+            # that a list stops at its limit is a block of its own (#7046).
             import json
 
+            content = [{"type": "text", "text": json.dumps(result, default=str)}]
+            if (note := REGISTRY.limit_note(name, arguments, result)) is not None:
+                content.append({"type": "text", "text": note})
             return _ok(
                 req.id,
                 {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": json.dumps(result, default=str),
-                        }
-                    ],
+                    "content": content,
                     # A network tool past the caller's per-user budget did
                     # not run; report it in-band as a failed call.
                     "isError": is_rate_limit_refusal(result),

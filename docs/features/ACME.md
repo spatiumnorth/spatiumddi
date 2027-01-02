@@ -73,10 +73,12 @@ zone's FQDN is your choice; a common pattern is
 **this subzone** to SpatiumDDI from your upstream registrar — the
 rest of your zone can stay wherever it already lives.
 
-The zone must have at least one **primary** DNS server attached
-(server's `is_primary=True` flag). Record ops fan out from the
-primary; without one, the server responds with 503 because it has
-nowhere to write.
+The zone's server group must have at least one **enabled** DNS server; no
+primary flag is needed. In an agent-based group every enabled server gets the
+record; in an agentless group one server writes it (the flagged primary, or the
+one the election picks). If the group has no enabled server, `/update` still
+stores the TXT record and answers 200, the same answer as an idempotent retry,
+but nothing serves it and the CA's validation fails.
 
 ### 2. Delegation from your upstream registrar
 
@@ -280,7 +282,9 @@ next render, which takes about 30 s at a million records, so the wait
 is two of that server's slowest recent renders plus 10 s, capped at
 55 s so it ends before the web frontend's 60 s proxy timeout (#1184).
 If the agent is unreachable or the wait runs out, the endpoint
-returns 504; LE / ACME clients retry automatically.
+returns 504; LE / ACME clients retry automatically. The same call
+again waits for the same change, and answers 200 only once the value
+has arrived. A change that was given up after its retries answers 502.
 
 **Wildcard certs:** at most the two most recent values are kept at
 the same subdomain. A third `/update` evicts the oldest. This
@@ -289,7 +293,9 @@ wildcard flow works at all (the `_acme-challenge.example.com` label
 holds both validation tokens during a wildcard+base request).
 
 **Idempotent retries:** posting the exact same `(subdomain, txt)`
-pair a second time is a no-op and returns 200 immediately.
+pair a second time adds nothing and evicts nothing. It answers 200 once
+the value has reached the server, and counts as the newest of the two
+from then on.
 
 ### `DELETE /update`
 
@@ -361,10 +367,13 @@ next attempt.
 - **504 on `/update`.** Primary DNS server is unreachable from the
   control plane or the agent isn't heartbeating. Check
   *DNS → Servers → Status*.
-- **401 on `/update` with known-good credentials.** Either the
-  subdomain in the request body doesn't match the authenticated
-  account (common copy-paste error), the source IP isn't in
-  `allowed_source_cidrs`, or the account was revoked.
+- **401 on `/update` with known-good credentials.** Either the source
+  IP isn't in `allowed_source_cidrs`, or the account was revoked.
+  Missing `X-Api-User` / `X-Api-Key` headers and unknown credentials
+  also answer 401.
+- **400 "subdomain does not match authenticated account".** The
+  `subdomain` in the request body is not the one the account owns
+  (common copy-paste error).
 - **CA validation still fails after `/update` returns 200.** The TXT
   is live on SpatiumDDI's primary — check the CNAME chain from
   `_acme-challenge.<your-fqdn>` outward with `dig +trace` and verify
@@ -445,7 +454,10 @@ cloud-hosted DNS-01 layer on top of it (Phases 3–4 below).
 2. The operator requests a cert (`POST /issue`) with one or more
    domains. This creates a `pending` `ACMEOrder` and enqueues the
    Celery task `app.tasks.acme.run_acme_order`, which drives the rest
-   off the request thread. Poll `GET /orders/{id}` for progress.
+   off the request thread. Poll `GET /orders/{id}` for progress. When
+   the task cannot be sent because Redis does not answer, the order is
+   ended (`invalid`, with the reason in `last_error`) and the request
+   gets a 503 that says so: request the certificate again.
 3. The orchestrator
    (`backend/app/services/acme_client/orchestrator.py`) ensures the
    account exists at the CA, creates the order, and fetches its
@@ -518,7 +530,10 @@ the account delete `delete` (#3067); each also accepts the `appliance`
 grant it took before (`read` for a read, `admin` otherwise). An issue with
 `activate: true` — the default, which makes the new cert the Web UI
 certificate — also needs `admin` on `appliance`; a DNS Editor issuing a
-DoT / DoH / DoQ certificate sends `activate: false`. Secret material — the account key and the EAB HMAC — is
+DoT / DoH / DoQ certificate sends `activate: false`. In the console the
+issue dialog sends `false` unless "Use it as this appliance's Web UI
+certificate" is ticked, as the upload and signed-CSR dialogs do (#6426); a
+renewal never changes which certificate is active. Secret material — the account key and the EAB HMAC — is
 **never** returned; the account responses expose only an
 `eab_hmac_set` boolean. Every mutation is audited.
 
@@ -528,7 +543,7 @@ DoT / DoH / DoQ certificate sends `activate: false`. Secret material — the acc
 | `PUT` | `/account` | write | Upsert the install's ACME account. `directory_url` https-validated; `eab_hmac_b64` write-only (omit to leave unchanged). On an appliance whose active Web UI certificate came from Let's Encrypt, changing the directory URL or EAB binding also needs `admin` on `appliance` (the account renews that certificate). Changing the directory URL also drops the stored EAB HMAC and the old key ID (both belong to the old CA) unless a new HMAC is sent, and the audit row carries `eab_hmac_cleared` / `eab_kid_cleared`. Host case, an explicit `:443` and a trailing slash do not count as a change. |
 | `DELETE` | `/account` | delete | 204. Orders cascade (`ON DELETE CASCADE`). Also needs `admin` on `appliance` while the account renews an active Let's Encrypt Web UI certificate. |
 | `POST` | `/preview` | read | Body `domains[]`. Returns one `ACMEDomainResolution` per domain — whether the name is auto-solvable, and how (`managed` boolean + `zone_name` / `record_name` / `driver`). No mutation; safe to call before `/issue`. |
-| `POST` | `/issue` | write | Body `domains[]` + `challenge_type` (`dns-01` default, or `http-01`; `tls-alpn-01` → 422) + optional `dns_provider` + `allow_manual` + `activate` (default `true`: make the issued cert the Web UI certificate, which also needs `admin` on `appliance`). Creates a `pending` order + enqueues the task. 201. Requires an account to exist first. |
+| `POST` | `/issue` | write | Body `domains[]` + `challenge_type` (`dns-01` default, or `http-01`; `tls-alpn-01` → 422) + optional `dns_provider` + `allow_manual` + `account` (the `PUT /account` body, see *Phase 2*) + `activate` (default `true`: make the issued cert the Web UI certificate, which also needs `admin` on `appliance`). Creates a `pending` order + enqueues the task. 201. 503 when the task cannot be sent; the order is then `invalid`. Requires an account to exist, or `account` in the body. |
 | `GET` | `/orders` | read | All orders, newest first. |
 | `GET` | `/orders/{id}` | read | One order — poll while `status` ∈ {`pending`, `processing`}. `manual_challenges[]` carries the TXT pairs to add when `allow_manual` left a domain unsolvable automatically. |
 | `POST` | `/orders/{id}/cancel` | write | Local bookkeeping cancel (marks `invalid`); RFC 8555 has no client-driven order recall. Only `pending` / `processing` orders. |
@@ -558,6 +573,16 @@ Web UI cert, or one a DNS group's DoT / DoH listener serves — that falls
 within **30 days of its `valid_to`**. The re-issue reuses the exact
 `POST /issue` machinery (same orchestrator, same self-solve), so a
 renewal is just a normal order against the stored account.
+
+**A try at another CA moves nothing until it succeeds** (#7582). `POST
+/issue` takes the account settings as `account`, and the console sends them
+that way: a refused request writes nothing. At another CA they are stored as
+an account on trial beside the current one; it becomes the current account
+only when an order through it is issued. A certificate renews at the CA that
+issued it for as long as that CA's account is stored. `PUT /account` is the
+deliberate move: it re-points the current account, and renewals of
+certificates whose CA then has no account go to it. Deleting the account
+removes the trial ones too.
 
 **A renewal rewrites the cert in place** (#3061). The renewal order names
 the row it renews, so the new chain lands in that same row: a DNS group's
@@ -596,6 +621,13 @@ advisory lock so two overlapping beat ticks can't both drive the same
 renewal, and a cert already comfortably inside its validity window is
 skipped. A renewal failure is recorded on the order's `last_error`
 and retried on the next 12 h tick — it never crash-loops.
+
+An order whose task was lost does not hold up a renewal for good. An
+order is `pending` only until a worker takes its task. The task first
+ends every order that has been `pending` for more than 6 hours
+(`invalid`, with the reason in `last_error`), also while auto-renew is
+off. The same run then requests the certificates that are due. An order
+that was placed by hand is ended too, but not placed again.
 
 The shipped **`secret_expiring`** alert rule now also watches the
 Let's Encrypt Web-UI cert (subject `appliance_cert_tls:<id>`), so even
@@ -699,3 +731,50 @@ one cert. No per-appliance code is needed or planned.
 - Pass-through of `allowfrom` enforcement to the CNAME-delegation
   side so upstream resolvers can prune queries they're not
   delegated.
+
+---
+
+## Certificate Transparency watch (#4735)
+
+The ACME client issues certificates; the Certificate Transparency (CT) watch
+notices certificates you did not expect. It is the scheduled sibling of the
+on-demand lookup on the TLS certificate monitor, and it catches a certificate
+that was issued for your domain but never deployed, which the endpoint probe
+cannot see.
+
+**Off by default, and off-prem when on.** The `security.ct_watch` feature module
+ships disabled. Every lookup sends each watched **domain name** to `crt.sh`, a
+third-party CT search service, so that service learns which domains you watch
+(see [PRIVACY.md](../PRIVACY.md) section 3.3). Nothing is looked up until you add a
+domain under **Network → Certificate Transparency watch**, by typing it or by
+ticking zones in the picker. No zone is ever watched automatically.
+
+How it works:
+
+- A beat task ticks every 5 minutes and looks up at most three due domains,
+  five seconds apart. Each domain has its own interval (default 24 h, 1 to 168 h)
+  with a little jitter. A failed lookup (crt.sh is often slow or rate-limited)
+  backs off from 15 minutes up to the interval and keeps the last good state.
+- The **first successful lookup of a domain is a baseline**: the certificates
+  already logged are recorded and raise no alert.
+- After that, a certificate that is **new** (not stored before) and whose issuer
+  name contains none of your **expected issuer** patterns raises one alert event
+  under the `ct_unexpected_certificate` rule. Add `Let's Encrypt` if the ACME
+  client is your only CA. With an empty list every new certificate is unexpected.
+- The rule ships disabled; enable it under Alerts. Certificates are keyed on
+  domain, issuer and serial, so a re-run never duplicates or re-alerts.
+- Issuer matching is a case-insensitive substring test against crt.sh's full
+  issuer distinguished name (for example `C=US, O=Let's Encrypt, CN=R11`), so
+  `Let's Encrypt`, `O=Let's Encrypt` or `CN=R11` all match.
+- Anything logged while the module, the domain or the alert rule was off is not
+  baselined: the next lookup records it, and with the rule on it alerts if its
+  issuer is unexpected. Certificates recorded while the rule was off never
+  alert retroactively.
+- Only unexpired certificates are fetched, up to the newest 1000 per domain. A
+  response over 8 MiB is treated as a failed lookup (backoff, last good state
+  kept, never baselined from partial data).
+- The task does nothing while maintenance mode is on.
+
+Permissions ride on the `tls_cert` resource type. Copilot gets two read-only
+tools, `find_ct_watch_domains` and `find_ct_certificates`; they read stored
+state and never query a CT log.

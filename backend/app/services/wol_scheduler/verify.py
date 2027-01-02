@@ -259,7 +259,8 @@ async def probe_liveness(
         return False, probe_method
     try:
         if probe_method == VERIFY_METHOD_TCP:
-            up = await _tcp_alive(address, _TCP_PROBE_PORTS, _TCP_PROBE_TIMEOUT)
+            # None (nothing could be sent) is not an answer either.
+            up = bool(await _tcp_alive(address, _TCP_PROBE_PORTS, _TCP_PROBE_TIMEOUT))
         else:
             result = await run_ping(address, count=_PING_COUNT)
             up = result.exit_code == 0 and not result.timed_out

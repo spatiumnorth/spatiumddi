@@ -8,7 +8,7 @@ when opted in (so existing groups render byte-identical named.conf).
 
 from __future__ import annotations
 
-from spatium_dns_agent.drivers.bind9 import _render_rate_limit_block
+from spatium_dns_agent.drivers.bind9 import _render_notify_block, _render_rate_limit_block
 
 
 def test_default_is_noop() -> None:
@@ -80,6 +80,7 @@ def test_resolver_limits_and_serve_stale_render() -> None:
         }
     )
     assert "    recursive-clients 5000;" in out
+    assert "    stale-cache-enable yes;" in out
     assert "    stale-answer-enable yes;" in out
     assert "    stale-answer-ttl 30;" in out
     assert "    max-stale-ttl 86400;" in out
@@ -90,7 +91,8 @@ def test_serve_stale_ttls_need_serve_stale_on() -> None:
         {"serve_stale_enabled": False, "stale_answer_ttl": 30, "max_stale_ttl": 60}
     )
     assert out == ""
-    assert "stale-answer-enable yes;" in _render_rate_limit_block({"serve_stale_enabled": True})
+    on = _render_rate_limit_block({"serve_stale_enabled": True})
+    assert "    stale-cache-enable yes;\n    stale-answer-enable yes;" in on
     assert "stale-answer-ttl" not in _render_rate_limit_block({"serve_stale_enabled": True})
 
 
@@ -144,3 +146,24 @@ def test_dnsdist_dynblock() -> None:
     assert "dynBlockRulesGroup()" in out
     assert 'dbr:setQueryRate(200, 10, "exceeded query rate", 120)' in out
     assert "function maintenance() dbr:apply() end" in out
+
+
+def test_ixfr_journal_notify_defer_render() -> None:
+    out = _render_notify_block(
+        {"ixfr_from_differences": "yes", "max_journal_size": 10485760, "notify_defer": 30}
+    )
+    assert "    notify-defer 30;\n" in out
+    assert "    ixfr-from-differences yes;\n" in out
+    assert "    max-journal-size 10485760;\n" in out
+
+
+def test_unset_or_bad_transfer_options_render_nothing() -> None:
+    assert _render_notify_block({}) == ""
+    assert (
+        _render_notify_block(
+            {"ixfr_from_differences": None, "max_journal_size": None, "notify_defer": None}
+        )
+        == ""
+    )
+    # A value outside the grammar is dropped, never written into named.conf.
+    assert _render_notify_block({"ixfr_from_differences": "yes; };"}) == ""

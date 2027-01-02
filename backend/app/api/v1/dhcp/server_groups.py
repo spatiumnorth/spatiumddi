@@ -30,7 +30,7 @@ from app.api.v1.dhcp._failover_schemas import (
 from app.api.v1.dhcp.servers import HA_STATE_DESCRIPTION
 from app.core.agent_wake import appliance_channel, collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
-from app.core.update_nulls import changed_keys, snapshot
+from app.core.update_nulls import audit_diff, snapshot
 from app.models.appliance import Appliance
 from app.models.dhcp import HA_MODES, DHCPServerGroup
 from app.services.ai.operations import get_operation
@@ -44,6 +44,7 @@ from app.services.dhcp import windows_failover_manage as fo_manage
 from app.services.dhcp.ha_members import kea_ha_members
 from app.services.dhcp.ha_peer_auth import peer_auth_ready, rotate_credential
 from app.services.dhcp.ha_peer_autofill import HA_GROUP_MODES, autofill_skipped_reason
+from app.services.dhcp.kea_limits import cache_threshold_problem
 from app.services.dhcp.relay_vip import (
     group_ids_behind_relay_vip,
     load_relay_vip,
@@ -267,6 +268,8 @@ async def create_group(body: GroupCreate, db: DB, user: SuperAdmin) -> GroupResp
     existing = await db.execute(select(DHCPServerGroup).where(DHCPServerGroup.name == body.name))
     if existing.scalar_one_or_none():
         raise HTTPException(status_code=409, detail="A DHCP server group with that name exists")
+    if problem := cache_threshold_problem(body.lease_cache_threshold):
+        raise HTTPException(status_code=422, detail=problem)
     g = DHCPServerGroup(**body.model_dump())
     db.add(g)
     await db.flush()
@@ -530,6 +533,10 @@ async def update_group(
         problem = group_name_problem("dhcp", new_name)
         if problem is not None:
             raise HTTPException(status_code=422, detail=problem)
+    # #6543 — only a change: the group dialog sends a stored 1 back on every Save.
+    threshold = changes.get("lease_cache_threshold")
+    if threshold != g.lease_cache_threshold and (problem := cache_threshold_problem(threshold)):
+        raise HTTPException(status_code=422, detail=problem)
     was_ha = g.mode in HA_MODES
     # #2899 — a group behind the MetalLB relay VIP cannot read raw sockets:
     # relays whose flows land on the node announcing the VIP would get no
@@ -562,8 +569,7 @@ async def update_group(
         resource_type="dhcp_server_group",
         resource_id=str(g.id),
         resource_display=g.name,
-        changed_fields=changed_keys(before, changes),
-        new_value=body.model_dump(mode="json", exclude_none=True),
+        **audit_diff(before, changes),
     )
     await db.commit()
     await db.refresh(g)

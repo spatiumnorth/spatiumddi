@@ -27,6 +27,7 @@ import structlog
 
 from app.core.exc_text import describe_http_exc
 from app.models.dns import DNSPool, DNSPoolMember
+from app.services.dns.pool_apply import member_family_refusal
 
 logger = structlog.get_logger(__name__)
 
@@ -46,6 +47,13 @@ async def run_check(pool: DNSPool, member: DNSPoolMember) -> CheckResult:
     a special case that always reports healthy (operator opted out of
     health checks but still wants the pool's record-set semantics).
     """
+    # #5333 — a member of the wrong address family is never rendered; say so
+    # where the operator looks (the member's check state and error) rather
+    # than probe it and report a healthy member that is not in rotation.
+    why = member_family_refusal(pool.record_type, member.address)
+    if why is not None:
+        return CheckResult(healthy=False, error=f"{why}: not served")
+
     hc_type = (pool.hc_type or "tcp").lower()
     timeout = max(1, int(pool.hc_timeout_seconds or 5))
 

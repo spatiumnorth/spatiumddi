@@ -27,23 +27,36 @@ integration reconciler uses too (#1135).
 from __future__ import annotations
 
 import ipaddress
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.permissions import permitted_resource_ids
+from app.models.auth import User
 from app.models.ipam import IPAddress, IPBlock, NATMapping, Subnet
 from app.models.panos import FIREWALL_OBJECT_KINDS, FirewallObject
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_claim import release_vanished
 from app.services.integration_ownership import (
     INTEGRATION_OWNERSHIP_FKS,
+    ResizePlan,
     SpaceRelease,
     drop_wrapper_block,
+    follow_resized_networks,
     gateway_changed,
+    networks_to_mirror,
     owned_addresses_in_space,
     retire_vanished_subnet,
+)
+from app.services.ipam.mirror_rows import (
+    free_registered_rows,
+    release_bindings_of_replaced,
+    takes_another_mac,
+    without_freed_rows,
 )
 from app.services.ipam.subnet_placeholders import sync_mirror_gateway_row
 from app.services.ipam.utilization import recount_subnets_and_blocks
@@ -158,6 +171,14 @@ class MirrorSummary:
 
 
 # ── Parse helpers ────────────────────────────────────────────────────
+
+
+def readable_ranges(user: User, uncovered: list[tuple[uuid.UUID, str]]) -> list[str]:
+    """The ranges, of ``(subnet_id, cidr)`` pairs, whose subnet the caller may
+    read. A drift report is gated on the vendor's type, which says nothing
+    about IPAM: it counts every uncovered subnet but names only these."""
+    readable = permitted_resource_ids(user, "read", "subnet")
+    return [cidr for sid, cidr in uncovered if readable is None or str(sid) in readable]
 
 
 def parse_net(value: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
@@ -405,6 +426,27 @@ def _find_enclosing_operator_block(blocks: list[IPBlock], cidr: str) -> IPBlock 
     return best
 
 
+async def plan_resized_subnets(
+    db: AsyncSession,
+    owner: FirewallOwner,
+    target_id: Any,
+    space_id: Any,
+    desired_subnets: list[MirrorSubnet],
+    summary: MirrorSummary,
+) -> ResizePlan:
+    """#6830 — resize or keep the subnets whose interface network changed its
+    size. Call it before the pass writes anything, then hand the plan to
+    :func:`apply_subnets`."""
+    return await follow_resized_networks(
+        db,
+        owner.fk_attr,
+        target_id,
+        space_id,
+        [ms.cidr for ms in desired_subnets if ms.cidr],
+        summary=summary,
+    )
+
+
 async def apply_subnets(
     db: AsyncSession,
     owner: FirewallOwner,
@@ -413,12 +455,25 @@ async def apply_subnets(
     target_name: str,
     desired_subnets: list[MirrorSubnet],
     summary: MirrorSummary,
+    plan: ResizePlan | None = None,
 ) -> None:
     """Mirror firewall interface / VLAN CIDRs as owner-owned subnets. Each subnet
     is parented on the tightest enclosing operator block, or — failing that — a
     per-CIDR wrapper block (``network == cidr``) so the parent always contains
     the subnet. A single shared wrapper would strand subnets in unrelated ranges
     under a wrong-CIDR parent."""
+    plan = plan or ResizePlan()
+    desired_subnets = [ms for ms in desired_subnets if ms.cidr not in plan.skip]
+    desired_subnets = await networks_to_mirror(
+        db,
+        owner.fk_attr,
+        target_id,
+        space_id,
+        desired_subnets,
+        lambda ms: ms.cidr,
+        summary.warnings,
+        plan.hold,
+    )
     guard = other_ownership_fks(owner)
     all_subnets = (
         (await db.execute(select(Subnet).where(Subnet.space_id == space_id))).scalars().all()
@@ -453,7 +508,7 @@ async def apply_subnets(
     # Delete owner-owned subnets no longer present (un-claim if operator
     # content — addresses, a DHCP scope live or in Trash, … — lives on, #3532).
     for cidr, row in list(fw_subnets.items()):
-        if cidr in desired:
+        if cidr in desired or row.id in plan.hold:
             continue
         if await retire_vanished_subnet(db, row, owner.fk_attr, warnings=summary.warnings):
             summary.subnets_updated += 1
@@ -551,7 +606,9 @@ async def apply_addresses(
     summary: MirrorSummary,
 ) -> None:
     """Mirror DHCP leases / fixed reservations / clients as owner-owned IP rows.
-    Un-claims (rather than deletes) a row an operator has since edited."""
+    Un-claims (rather than deletes) a row an operator has since edited
+    (``integration_claim.release_vanished``), and frees (rather than deletes)
+    one a registry entry names (#6952)."""
     subnets = list(
         (await db.execute(select(Subnet).where(Subnet.space_id == space_id))).scalars().all()
     )
@@ -567,20 +624,15 @@ async def apply_addresses(
             desired[ma.address] = ma
 
     dirty: set[Any] = set()
-    gone: list[IPAddress] = []
-    for addr, row in current.items():
-        if addr not in desired:
-            dirty.add(row.subnet_id)
-            if row.user_modified_at is not None:
-                setattr(row, owner.fk_attr, None)
-                summary.addresses_updated += 1
-            else:
-                gone.append(row)
-                summary.addresses_deleted += 1
+    vanished = [row for addr, row in current.items() if addr not in desired]
+    dirty.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, owner.fk_attr, summary, lease_mirror=True)
+    gone = await without_freed_rows(db, gone)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
-    for row in gone:
+    for row in await free_registered_rows(db, gone, summary.warnings):
         await db.delete(row)
+        summary.addresses_deleted += 1
 
     # Rows at a desired address that this target does not own: the subnet's
     # reserved gateway row (#3347), an operator's row, another integration's.
@@ -597,6 +649,7 @@ async def apply_addresses(
         )
         foreign_at = {(sid, str(a)) for sid, a in held.all()}
 
+    replaced: list[IPAddress] = []
     for addr, ma in desired.items():
         subnet = _find_subnet_for_ip(subnets, addr)
         if subnet is None:
@@ -626,6 +679,11 @@ async def apply_addresses(
             summary.addresses_created += 1
         elif row.user_modified_at is None:
             changed = False
+            if takes_another_mac(row, ma.mac):
+                replaced.append(row)
+            # A row freed above, and reported again.
+            if row.status == "available" and row.static_assignment_id is None:
+                row.auto_from_lease = ma.auto_from_lease
             if row.status != ma.status:
                 row.status, changed = ma.status, True
             if (row.hostname or "") != (ma.hostname or ""):
@@ -638,6 +696,7 @@ async def apply_addresses(
                 dirty.add(subnet.id)
                 summary.addresses_updated += 1
 
+    await release_bindings_of_replaced(db, replaced)
     if dirty:
         await recount_subnets_and_blocks(db, dirty)
 

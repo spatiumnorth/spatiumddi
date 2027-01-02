@@ -101,7 +101,7 @@ describe("role dialogs, a blank name", () => {
   });
 
   it("Clone says it in words", async () => {
-    fireEvent.click(await screen.findByTitle("Clone"));
+    fireEvent.click(await screen.findByLabelText("Clone"));
     const dialog = screen.getAllByRole("dialog").at(-1)!;
     fireEvent.change(within(dialog).getByRole("textbox"), {
       target: { value: "   " },

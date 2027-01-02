@@ -1,8 +1,7 @@
 """Cloud DNS live-pull importer (issue #37, Part B).
 
 Reuses the agentless :class:`CloudDNSDriverBase` read surface that the
-four cloud drivers (Cloudflare / Route 53 / Azure DNS / Google Cloud
-DNS) already expose for the ``sync-from-server`` drift path:
+cloud drivers (:data:`app.drivers.dns.CLOUD_DNS_DRIVERS`) already expose for the ``sync-from-server`` drift path:
 
 * :meth:`CloudDNSDriverBase.pull_zones_from_server` — lists every
   hosted zone visible to the account credentials and returns one
@@ -25,19 +24,18 @@ pipeline rewrites the SOA from the zone's own ``primary_ns`` /
 ``admin_email`` columns when it pushes config back, so the defaults are
 placeholders for the operator-facing preview, not load-bearing values.
 
-**DNSSEC:** providers report ``dnssec_enabled`` on the zone-list dict,
-but the canonical IR can't model DNSKEY / RRSIG / NSEC chains (the
+**DNSSEC:** each driver's ``zone_signed`` says whether the provider signs a
+zone (from the zone list, or one read per zone); the canonical IR can't model DNSKEY / RRSIG / NSEC chains (the
 shared committer drops them, same as the BIND9 archive importer). When
 a source zone is signed we surface a per-zone warning so the operator
 knows online-signing state has to be re-established on the destination
 driver after import.
 
-**Source label:** ``ImportPreview.source`` carries the *provider* name
-(``cloudflare`` / ``route53`` / ``azure_dns`` / ``google_dns``), not a
-generic ``"cloud"`` — that's the same string stamped into every created
-row's ``import_source`` column so provenance stays queryable per
-provider. The :data:`app.services.dns_import.canonical.ImportSource`
-``Literal`` is widened to include all four provider names, so the label
+**Source label:** ``ImportPreview.source`` carries the *provider* name (one of
+:data:`app.drivers.dns.CloudDNSProvider`), not a generic ``"cloud"`` — that's
+the same string stamped into every created row's ``import_source`` column so
+provenance stays queryable per provider. The :data:`app.services.dns_import.canonical.ImportSource`
+``Literal`` includes every cloud provider name, so the label
 is type-honest; ``server.driver`` (a runtime ``str``) is ``cast`` to
 ``ImportSource`` at the assignment site since the column type is plain
 ``String(20)``.
@@ -45,6 +43,7 @@ is type-honest; ``server.driver`` (a runtime ``str``) is ``cast`` to
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import Any, cast
 
@@ -62,6 +61,7 @@ from .canonical import (
     ImportedZone,
     ImportPreview,
     ImportSource,
+    signed_at_source_note,
 )
 from .commit import (
     CommitResult,
@@ -71,6 +71,8 @@ from .commit import (
 )
 
 logger = structlog.get_logger(__name__)
+
+_SIGNING_TIMEOUT_SECONDS = 15.0
 
 
 class CloudDNSImportError(ValueError):
@@ -105,6 +107,20 @@ _DEFAULT_SOA = {
 
 def _normalize_fqdn(name: str) -> str:
     return name if name.endswith(".") else name + "."
+
+
+def _left_out_warning(zone: str, driver: str, left_out: list[tuple[str, str]]) -> str:
+    """Name every record set the import cannot carry (#7577)."""
+    apex = zone.rstrip(".")
+    names = ", ".join(
+        f"{apex if name == '@' else f'{name}.{apex}'} {rtype}" for name, rtype in left_out
+    )
+    count = f"{len(left_out)} record set{'s' if len(left_out) != 1 else ''}"
+    return (
+        f"Zone {zone!r}: {count} not imported: {names}. At {driver} these are aliases "
+        "(they point at another resource and hold no address of their own) or a type "
+        "SpatiumDDI does not read. Make them by hand before you change name servers."
+    )
 
 
 async def preview_cloud_import(
@@ -155,6 +171,8 @@ async def preview_cloud_import(
 
     zones: list[ImportedZone] = []
     overall_warnings: list[str] = []
+    signing_unknown: list[str] = []
+    signing_timed_out = False
 
     for meta in zone_meta_list:
         raw_name = str(meta.get("name") or "").strip()
@@ -184,19 +202,30 @@ async def preview_cloud_import(
         per_zone_warnings: list[str] = [
             "SOA defaults applied; edit primary_ns / admin_email / serial via the zone editor post-import"
         ]
-        if meta.get("dnssec_enabled"):
-            per_zone_warnings.append(
-                f"{raw_name!r} is DNSSEC-signed on the provider; signing state "
-                "is not imported — re-enable online signing on the destination "
-                "driver after commit if required."
-            )
+        # #6670 — bounded, and a failure never fails the preview. After a
+        # timeout the rest are not asked.
+        signed: bool | None = None
+        if not signing_timed_out:
+            try:
+                signed = await asyncio.wait_for(
+                    driver.zone_signed(server, meta), _SIGNING_TIMEOUT_SECONDS
+                )
+            except TimeoutError:
+                signing_timed_out = True
+            except Exception as exc:  # noqa: BLE001 — reported as "could not tell"
+                logger.warning("cloud_dns_import.signing_unknown", zone=fqdn, error=str(exc))
+        if signed:
+            per_zone_warnings.append(signed_at_source_note(fqdn, f"at {server.driver}"))
+        elif signed is None:
+            signing_unknown.append(fqdn)
 
         # Per-zone record pull. Failures here are non-fatal — surface
         # them as warnings on the zone and move on so one bad zone in a
         # large account doesn't abort the whole import.
         records: list[ImportedRecord] = []
+        left_out: list[tuple[str, str]] = []
         try:
-            pulled = await driver.pull_zone_records(server, raw_name)
+            pulled, left_out = await driver.pull_zone_for_import(server, raw_name)
             for r in pulled:
                 records.append(
                     ImportedRecord(
@@ -212,6 +241,10 @@ async def preview_cloud_import(
         except Exception as exc:  # noqa: BLE001 — operator-facing
             per_zone_warnings.append(f"Record pull failed: {exc}")
 
+        if left_out:
+            # Top-level, not on the zone: these warnings also reach the result.
+            overall_warnings.append(_left_out_warning(fqdn, server.driver, left_out))
+
         zones.append(
             ImportedZone(
                 name=fqdn,
@@ -225,10 +258,29 @@ async def preview_cloud_import(
                 forwarders=[],
                 skipped_record_types={},
                 parse_warnings=per_zone_warnings,
+                left_out=[list(x) for x in left_out],
             )
         )
 
-    if not zones:
+    if signing_unknown:
+        overall_warnings.append(
+            "Could not tell whether these zones are DNSSEC-signed at the provider: "
+            f"{', '.join(signing_unknown[:20])}"
+            + (f" and {len(signing_unknown) - 20} more" if len(signing_unknown) > 20 else "")
+            + ". Check there before you change name servers: a DS record left at the parent "
+            "makes a moved zone fail validation."
+        )
+    try:
+        passed_over = await driver.zones_left_out(server)
+    except Exception as exc:  # noqa: BLE001 — a note must not fail the preview
+        logger.warning("cloud_dns_import.zones_left_out_failed", error=str(exc))
+        passed_over = []
+    if passed_over:
+        overall_warnings.append(
+            f"Not imported, because {server.driver} holds them as secondary zones "
+            f"(copies from your own primary server): {', '.join(passed_over)}"
+        )
+    if not zones and not passed_over:
         overall_warnings.append(
             f"No hosted zones reported by the {server.driver} account. Check "
             "that the configured credentials have list-zone permission."

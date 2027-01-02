@@ -107,6 +107,7 @@ _BIND9_PARTIAL: dict[str, str] = {
     "forward_transport": "BIND9 forwards over do53 or tls only (no https or quic)",
 }
 
+_XFR_TLS_BIND9_ONLY = "zone transfers over TLS only (XoT) are rendered by BIND9 only"
 _PDNS_AUTH = "PowerDNS authoritative does not recurse (there is no recursor)"
 _PDNS_NO_FORWARD = (
     "PowerDNS authoritative does not forward client queries (forwarders feed "
@@ -116,6 +117,7 @@ _PDNS_RRL = "PowerDNS has no response rate limiting (use the dnsdist rate limit)
 _PDNS_LOG = "PowerDNS logs queries through its own log, with no channel settings"
 _POWERDNS_NOT_APPLIED: dict[str, str] = {
     **dict.fromkeys(_FIXED_FIELDS, _FIXED),
+    "allow_transfer_tls_only": _XFR_TLS_BIND9_ONLY,
     "forward_policy": _PDNS_NO_FORWARD,
     "forward_tls_hostname": _PDNS_NO_FORWARD,
     "forward_tls_verify": _PDNS_NO_FORWARD,
@@ -123,6 +125,8 @@ _POWERDNS_NOT_APPLIED: dict[str, str] = {
     "is_recursive": _PDNS_AUTH,
     "allow_recursion": _PDNS_AUTH,
     "dnssec_validation": "PowerDNS authoritative does not validate (it does not resolve)",
+    "trust_anchor_telemetry": "PowerDNS authoritative does not validate, so it sends no "
+    "trust-anchor telemetry",
     "allow_notify": "PowerDNS has no allow-notify list rendered from the group",
     "allow_query": "PowerDNS authoritative has no client query ACL",
     "allow_query_cache": "PowerDNS has no cache-access ACL",
@@ -131,6 +135,7 @@ _POWERDNS_NOT_APPLIED: dict[str, str] = {
     "query_log_severity": _PDNS_LOG,
     "query_log_print_category": _PDNS_LOG,
     "query_log_print_severity": _PDNS_LOG,
+    "dnstap": "PowerDNS has no dnstap output",
     "rrl_enabled": _PDNS_RRL,
     "rrl_responses_per_second": _PDNS_RRL,
     "rrl_window": _PDNS_RRL,
@@ -146,6 +151,14 @@ _POWERDNS_NOT_APPLIED: dict[str, str] = {
     "serve_stale_enabled": "PowerDNS authoritative has no resolver cache to serve stale from",
     "stale_answer_ttl": "PowerDNS authoritative has no resolver cache to serve stale from",
     "max_stale_ttl": "PowerDNS authoritative has no resolver cache to serve stale from",
+    "ixfr_from_differences": "the PowerDNS agent does not apply ixfr-from-differences",
+    "max_journal_size": "PowerDNS keeps no BIND-style journal to cap",
+    "notify_defer": "PowerDNS has no NOTIFY deferral setting",
+    "stale_refresh_time": "PowerDNS authoritative has no resolver cache to serve stale from",
+    "max_recursion_queries": "PowerDNS authoritative does not recurse",
+    "max_query_count": "PowerDNS authoritative does not recurse",
+    "allow_update_forwarding": "the PowerDNS agent does not render update forwarding "
+    "(forward-dnsupdate)",
     "doq_enabled": "the PowerDNS dnsdist front has no DNS-over-QUIC listener",
     "doq_port": "the PowerDNS dnsdist front has no DNS-over-QUIC listener",
 }
@@ -158,6 +171,8 @@ _POWERDNS_PARTIAL: dict[str, str] = {
 
 _TECHNITIUM_NOT_APPLIED: dict[str, str] = {
     **dict.fromkeys(_FIXED_FIELDS, _FIXED),
+    "allow_transfer_tls_only": _XFR_TLS_BIND9_ONLY,
+    "doh_path": "Technitium answers DNS-over-HTTPS at /dns-query only",
     **{field: why for field, (_default, why) in TECHNITIUM_UNSUPPORTED.items()},
 }
 _TECHNITIUM_PARTIAL: dict[str, str] = {
@@ -221,18 +236,22 @@ _BIND9_APPLIED = frozenset(
         "is_recursive",
         "allow_recursion",
         "dnssec_validation",
+        "trust_anchor_telemetry",
         "notify_enabled",
         "also_notify",
         "allow_notify",
         "allow_query",
         "allow_query_cache",
         "allow_transfer",
+        "allow_transfer_tls_only",
         "blackhole",
         "query_log_enabled",
         "query_log_severity",
         "query_log_print_category",
         "query_log_print_severity",
+        "dnstap",
         "response_log_enabled",
+        "query_log_sample_rate",
         "rrl_enabled",
         "rrl_responses_per_second",
         "rrl_window",
@@ -248,14 +267,28 @@ _BIND9_APPLIED = frozenset(
         "serve_stale_enabled",
         "stale_answer_ttl",
         "max_stale_ttl",
+        "ixfr_from_differences",
+        "max_journal_size",
+        "notify_defer",
+        "stale_refresh_time",
+        "max_recursion_queries",
+        "max_query_count",
+        "allow_update_forwarding",
     }
 )
 _POWERDNS_APPLIED = frozenset(
-    {*_LISTENER_FIELDS, *_DNSDIST_FIELDS, "notify_enabled", "also_notify", "query_log_enabled"}
+    {
+        *_LISTENER_FIELDS,
+        *_DNSDIST_FIELDS,
+        "notify_enabled",
+        "also_notify",
+        "query_log_enabled",
+        "query_log_sample_rate",
+    }
 )
 _TECHNITIUM_APPLIED = frozenset(
     {
-        *_LISTENER_FIELDS,
+        *(f for f in _LISTENER_FIELDS if f != "doh_path"),
         "doq_enabled",
         "doq_port",
         "forwarders",

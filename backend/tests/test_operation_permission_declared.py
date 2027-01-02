@@ -97,6 +97,7 @@ def test_gates_match_the_rest_endpoints() -> None:
         # conformity/router.py: _require_admin → ("admin", "conformity")
         "create_conformity_policy": ("admin", "conformity"),
         "update_conformity_policy": ("admin", "conformity"),
+        "clone_conformity_policy": ("admin", "conformity"),
         "evaluate_conformity_policy": ("admin", "conformity"),
         # multicast/router.py: require_resource_permission("multicast"),
         # POST/PUT → write, DELETE → delete
@@ -127,6 +128,7 @@ def test_gates_match_the_rest_endpoints() -> None:
         "commit_dns_import",
         "commit_dhcp_import",
         "commit_netbox_import",
+        "commit_phpipam_import",
         "create_alert_rule",
         "grant_temporary_access",
         "restart_service",

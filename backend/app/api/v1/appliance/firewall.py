@@ -42,10 +42,12 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
+from app.core.address_text import parse_network
 from app.core.agent_wake import HOSTCONFIG_ALL, publish_wake
 from app.core.config_text import has_control_chars
 from app.core.permissions import user_has_permission
 from app.core.request_meta import get_trusted_client_ip
+from app.core.update_nulls import resolve_update_changes
 from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
 from app.models.audit import AuditLog
 from app.models.firewall import (
@@ -63,17 +65,21 @@ from app.services.appliance.access import (
     covers,
     effective_doors,
 )
+from app.services.appliance.firewall import _FIREWALL_LOG_RULE
 from app.services.appliance.firewall_lease import upgrade_in_flight
 from app.services.appliance.firewall_merge import (
     MergeContext,
     PolicySet,
     _Policy,
     _Rule,
+    bump_policy_generation,
     compile_firewall_from_policies,
     load_appliance_policy,
     load_policy_set,
     reset_policy_cache,
+    unresolved_overlay_sources,
 )
+from app.services.appliance.trusted_proxy import not_admitted, usable_entries
 
 router = APIRouter()
 
@@ -209,6 +215,45 @@ class RuleIn(BaseModel):
             raise ValueError("source_kind='alias' requires source_alias")
         return self
 
+    @model_validator(mode="after")
+    def _v_zone_index(self) -> RuleIn:
+        # Write-side only, like ``_v_icmp``: ``_v_shape`` also runs on read.
+        if self.source_kind == "cidr":
+            for c in self.source_cidrs or []:
+                parse_network(c)
+        return self
+
+    @model_validator(mode="after")
+    def _v_icmp(self) -> RuleIn:
+        # Write-side only (RuleResponse overrides this): a row stored before
+        # these checks existed must still be listed and rendered.
+        if self.protocol in ("icmp", "icmpv6"):
+            if self.ports:
+                raise ValueError(f"{self.protocol} has no ports; leave ports empty")
+            if (self.protocol == "icmp" and self.family == "v6") or (
+                self.protocol == "icmpv6" and self.family == "v4"
+            ):
+                raise ValueError(
+                    f"{self.protocol} can never match family {self.family!r}; "
+                    f"use {'v4' if self.protocol == 'icmp' else 'v6'} or both"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _v_source_family(self) -> RuleIn:
+        # Write-side only (RuleResponse overrides this), like ``_v_icmp``. A
+        # family filter that removes every listed CIDR leaves the rule with no
+        # source at all.
+        if self.source_kind == "cidr" and self.family != "both":
+            want = 4 if self.family == "v4" else 6
+            if all(
+                ipaddress.ip_network(c, strict=False).version != want for c in self.source_cidrs
+            ):
+                raise ValueError(
+                    f"family {self.family!r} but source_cidrs contains no IPv{want} CIDR"
+                )
+        return self
+
 
 class RuleResponse(RuleIn):
     id: uuid.UUID
@@ -222,6 +267,21 @@ class RuleResponse(RuleIn):
         # Reading a rule back must not fail on a comment stored before the
         # write-side check existed; the renderer cleans those on output.
         return v
+
+    @model_validator(mode="after")
+    def _v_zone_index(self) -> RuleResponse:
+        # A stored row must still be listed; the renderers leave the entry out.
+        return self
+
+    @model_validator(mode="after")
+    def _v_icmp(self) -> RuleResponse:
+        # Reading a stored icmp rule with ports or a dead family must not 500.
+        return self
+
+    @model_validator(mode="after")
+    def _v_source_family(self) -> RuleResponse:
+        # Releases before the check stored such rows; they must still be listed.
+        return self
 
 
 class PolicyCreate(BaseModel):
@@ -304,7 +364,7 @@ class AliasCreate(BaseModel):
         for fam, members, want in (("v4", self.v4_members, 4), ("v6", self.v6_members, 6)):
             for c in members:
                 try:
-                    net = ipaddress.ip_network(c, strict=False)
+                    net = parse_network(c)
                 except (ValueError, TypeError) as exc:
                     raise ValueError(f"invalid {fam} CIDR {c!r}: {exc}") from exc
                 if net.version != want:
@@ -382,6 +442,15 @@ async def list_policies(
     return list((await db.execute(q)).scalars().all())
 
 
+async def _policy_changed() -> None:
+    """After a committed policy / rule / alias write: drop this replica's
+    snapshot, invalidate the other replicas' (#5483), and wake every node's
+    heartbeat hold so the new body lands at once, not on the next beat."""
+    reset_policy_cache()
+    await bump_policy_generation()
+    await publish_wake(HOSTCONFIG_ALL)
+
+
 @router.post("/policies", response_model=PolicyResponse, status_code=status.HTTP_201_CREATED)
 async def create_policy(body: PolicyCreate, db: DB, current_user: CurrentUser) -> FirewallPolicy:
     _require_admin(current_user)
@@ -413,6 +482,7 @@ async def create_policy(body: PolicyCreate, db: DB, current_user: CurrentUser) -
             resource_display=body.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "name": body.name,
@@ -422,7 +492,7 @@ async def create_policy(body: PolicyCreate, db: DB, current_user: CurrentUser) -
         )
     )
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
     return await _get_policy(db, p.id)
 
 
@@ -438,7 +508,9 @@ async def update_policy(
 ) -> FirewallPolicy:
     _require_admin(current_user)
     p = await _get_policy(db, policy_id)
-    payload = body.model_dump(exclude_unset=True)
+    payload = resolve_update_changes(
+        body, clearable={"description"}, non_nullable={"name", "enabled", "priority"}
+    )
     if p.is_builtin:
         offending = sorted(set(payload) - _BUILTIN_MUTABLE_FIELDS)
         if offending:
@@ -465,13 +537,14 @@ async def update_policy(
                 resource_display=p.name,
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=list(changed),
                 new_value=changed,
             )
         )
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
     return await _get_policy(db, policy_id)
 
 
@@ -493,12 +566,13 @@ async def delete_policy(policy_id: uuid.UUID, db: DB, current_user: CurrentUser)
             resource_display=name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
         )
     )
     await db.execute(delete(FirewallPolicy).where(FirewallPolicy.id == policy_id))
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
 
 
 # ── Rule CRUD (rules editable even on builtins) ─────────────────────
@@ -529,13 +603,14 @@ async def replace_rules(
             resource_display=f"{p.name} rules",
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             changed_fields=["rules"],
             new_value={"count": len(body.rules)},
         )
     )
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
     return await _get_policy(db, policy_id)
 
 
@@ -559,13 +634,14 @@ async def add_rule(
             resource_display=f"{p.name} seq {body.seq}",
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={"seq": body.seq, "protocol": body.protocol, "action": body.action},
         )
     )
     await db.commit()
     await db.refresh(rule)
-    reset_policy_cache()
+    await _policy_changed()
     return rule
 
 
@@ -587,13 +663,14 @@ async def update_rule(
             resource_display=f"rule {rule_id}",
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             changed_fields=["rule"],
         )
     )
     await db.commit()
     await db.refresh(rule)
-    reset_policy_cache()
+    await _policy_changed()
     return rule
 
 
@@ -613,12 +690,13 @@ async def delete_rule(
             resource_display=f"rule {rule_id}",
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
         )
     )
     await db.execute(delete(FirewallRule).where(FirewallRule.id == rule_id))
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
 
 
 # ── Alias CRUD ──────────────────────────────────────────────────────
@@ -646,13 +724,14 @@ async def create_alias(body: AliasCreate, db: DB, current_user: CurrentUser) -> 
             resource_display=body.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={"name": body.name, "kind": body.kind},
         )
     )
     await db.commit()
     await db.refresh(a)
-    reset_policy_cache()
+    await _policy_changed()
     return a
 
 
@@ -664,7 +743,11 @@ async def update_alias(
     a = await db.get(FirewallAlias, alias_id)
     if a is None:
         raise HTTPException(status_code=404, detail="Alias not found")
-    payload = body.model_dump(exclude_unset=True)
+    payload = resolve_update_changes(
+        body,
+        clearable={"description"},
+        non_nullable={"port_members", "v4_members", "v6_members"},
+    )
     # Re-validate CIDR family-split on member edits via AliasCreate's validator.
     if any(k in payload for k in ("v4_members", "v6_members", "port_members")):
         AliasCreate(
@@ -684,13 +767,14 @@ async def update_alias(
             resource_display=a.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             changed_fields=list(payload),
         )
     )
     await db.commit()
     await db.refresh(a)
-    reset_policy_cache()
+    await _policy_changed()
     return a
 
 
@@ -711,12 +795,13 @@ async def delete_alias(alias_id: uuid.UUID, db: DB, current_user: CurrentUser) -
             resource_display=name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
         )
     )
     await db.execute(delete(FirewallAlias).where(FirewallAlias.id == alias_id))
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
 
 
 # ── Effective render + staged preview (read-only) ───────────────────
@@ -747,6 +832,7 @@ def _layer_breakdown(body: str) -> dict[str, list[str]]:
         "control_plane": [],
         "overlay": [],
         "firewall_extra": [],
+        "logging": [],
     }
     current = "header"
     for line in body.splitlines():
@@ -754,7 +840,11 @@ def _layer_breakdown(body: str) -> dict[str, list[str]]:
         if hit:
             current = hit
             continue
-        if line.strip() and not line.startswith("#"):
+        if line == _FIREWALL_LOG_RULE:
+            # The drop-log tail has no section header of its own, so without
+            # this it reads as part of whichever layer rendered last (#5483).
+            layers["logging"].append(line)
+        elif line.strip() and not line.startswith("#"):
             layers[current].append(line)
     return layers
 
@@ -807,8 +897,13 @@ def _line_diff(current: str, staged: str) -> tuple[list[str], list[str]]:
 
 def _rule_nets(r: _Rule, ctx: MergeContext) -> tuple[bool, list[Any]]:
     """(matches_all, networks) — source_kind='any' matches everything;
-    a derived kind that resolves empty on this node matches nothing here."""
+    a derived kind that resolves empty on this node matches nothing here.
+    An ``any`` rule for one family matches that family only."""
     if r.source_kind == "any":
+        if r.family == "v4":
+            return False, [ipaddress.ip_network("0.0.0.0/0")]
+        if r.family == "v6":
+            return False, [ipaddress.ip_network("::/0")]
         return True, []
     v4, v6 = ctx.resolve_source(r)
     nets: list[Any] = []
@@ -862,10 +957,11 @@ def _analyze_overlay(rules: list[RuleIn], ctx: MergeContext) -> list[dict[str, A
                         "seqs": [ri.seq, rj.seq],
                     }
                 )
-            elif (ri.source_kind, sorted(ri.source_cidrs), ri.source_alias) == (
+            elif (ri.source_kind, sorted(ri.source_cidrs), ri.source_alias, ri.family) == (
                 rj.source_kind,
                 sorted(rj.source_cidrs),
                 rj.source_alias,
+                rj.family,
             ):
                 out.append(
                     {
@@ -889,6 +985,7 @@ class EffectiveResponse(BaseModel):
     applied_status: str | None
     base_conf_marker: str | None
     drift: bool
+    warnings: list[PreviewWarning] = []
 
 
 class PreviewRequest(BaseModel):
@@ -912,8 +1009,22 @@ class PreviewResponse(BaseModel):
     staging_id: str
 
 
+def _merge_ctx_for(inputs: dict[str, Any], ps: PolicySet) -> MergeContext:
+    return MergeContext.build(
+        inputs["role_assignment"],
+        inputs["cluster_peer_cidrs"],
+        pod_cidrs=inputs["pod_cidrs"],
+        service_cidrs=inputs["service_cidrs"],
+        cp_member_count=inputs["cp_member_count"],
+        vip_configured=inputs["vip_configured"],
+        mgmt_cidrs=inputs.get("mgmt_cidrs") or [],
+        vip_cidrs=inputs.get("vip_cidrs") or [],
+        aliases=ps.aliases,
+    )
+
+
 def _render_for(inputs: dict[str, Any], ps: PolicySet, ap: _Policy | None) -> str:
-    return compile_firewall_from_policies(
+    body = compile_firewall_from_policies(
         inputs["role_assignment"],
         inputs["cluster_peer_cidrs"],
         pod_cidrs=inputs["pod_cidrs"],
@@ -924,7 +1035,13 @@ def _render_for(inputs: dict[str, Any], ps: PolicySet, ap: _Policy | None) -> st
         appliance_policy=ap,
         web_ui_allowed_cidrs=inputs.get("web_ui_allowed_cidrs") or [],
         ssh_scope_cidrs=inputs.get("ssh_scope_cidrs") or [],
+        mgmt_cidrs=inputs.get("mgmt_cidrs") or [],
+        vip_cidrs=inputs.get("vip_cidrs") or [],
     )
+    if inputs.get("firewall_logging_enabled"):
+        # Same tail firewall_bundle appends, so config_hash == what the node gets.
+        body = body.rstrip("\n") + "\n" + _FIREWALL_LOG_RULE + "\n"
+    return body
 
 
 @router.get("/appliances/{appliance_id}/effective", response_model=EffectiveResponse)
@@ -959,6 +1076,10 @@ async def effective(
         applied_status=getattr(state, "applied_status", None),
         base_conf_marker=getattr(state, "base_conf_marker", None),
         drift=bool(state and rendered_hash and rendered_hash != state.applied_hash),
+        warnings=[
+            PreviewWarning(**w)
+            for w in unresolved_overlay_sources(ps.fleet, ap, _merge_ctx_for(inputs, ps))
+        ],
     )
 
 
@@ -974,15 +1095,7 @@ async def preview(body: PreviewRequest, db: DB, current_user: CurrentUser) -> Pr
     inputs = await firewall_render_inputs(db, row)
     ps = await load_policy_set(db)
     ap = await load_appliance_policy(db, row.id)
-    ctx = MergeContext.build(
-        inputs["role_assignment"],
-        inputs["cluster_peer_cidrs"],
-        pod_cidrs=inputs["pod_cidrs"],
-        service_cidrs=inputs["service_cidrs"],
-        cp_member_count=inputs["cp_member_count"],
-        vip_configured=inputs["vip_configured"],
-        aliases=ps.aliases,
-    )
+    ctx = _merge_ctx_for(inputs, ps)
     current_body = _render_for(inputs, ps, ap)
     staged_ps, staged_ap = _apply_staged(ps, ap, body.fleet_rules, body.appliance_rules)
     staged_body = _render_for(inputs, staged_ps, staged_ap)
@@ -1000,7 +1113,10 @@ async def preview(body: PreviewRequest, db: DB, current_user: CurrentUser) -> Pr
         appliance_id=row.id,
         added=added,
         removed=removed,
-        warnings=[PreviewWarning(**w) for w in _analyze_overlay(overlay, ctx)],
+        warnings=[PreviewWarning(**w) for w in _analyze_overlay(overlay, ctx)]
+        + [
+            PreviewWarning(**w) for w in unresolved_overlay_sources(staged_ps.fleet, staged_ap, ctx)
+        ],
         upgrade_in_flight=await upgrade_in_flight(db),
         staging_id=hashlib.sha256(staging_input.encode("utf-8")).hexdigest()[:16],
     )
@@ -1145,6 +1261,7 @@ async def set_enforcement(
                 resource_display="firewall enforcement",
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=["firewall_enabled"],
                 new_value={
@@ -1188,12 +1305,15 @@ async def set_logging(
                 resource_display="firewall logging",
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=["firewall_logging_enabled"],
                 new_value={"firewall_logging_enabled": body.enabled},
             )
         )
     await db.commit()
+    # The log rule is part of the rendered body — wake the fleet so it lands now.
+    await publish_wake(HOSTCONFIG_ALL)
     return await _enforcement_status(db)
 
 
@@ -1290,13 +1410,14 @@ async def apply_posture(
             resource_display=f"fleet posture → {body.preset}",
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             changed_fields=["rules"],
             new_value={"preset": body.preset, "rule_count": len(_POSTURE_PRESETS[body.preset])},
         )
     )
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
     return await _get_policy(db, fleet.id)
 
 
@@ -1334,7 +1455,9 @@ async def apply_posture(
 # the packet source, which is the proxy. The guard would clear an operator who
 # is about to be locked out. ``get_trusted_client_ip`` is nginx's
 # ``$remote_addr`` via X-Real-IP from a trusted proxy peer (#1221), i.e. the
-# address nftables sees.
+# address nftables sees — except behind a trusted reverse proxy (#6129), where
+# ``$remote_addr`` is the client and nftables sees the proxy, so the list is
+# also checked against the configured proxies.
 
 
 class WebUIAccessResponse(BaseModel):
@@ -1354,6 +1477,10 @@ class SetWebUIAccessRequest(BaseModel):
     #: from ``override_lockout`` — that one is a smaller statement, and may
     #: have been ticked for an unrelated reason.
     acknowledge_console_only: bool = False
+    #: Accept that a trusted reverse proxy (#6129) is not in the list: this
+    #: restriction judges the address that connects, so requests through that
+    #: proxy are cut off, whoever sends them.
+    acknowledge_proxy_excluded: bool = False
 
     @field_validator("allowed_cidrs")
     @classmethod
@@ -1368,7 +1495,7 @@ class SetWebUIAccessRequest(BaseModel):
             if not s:
                 continue
             try:
-                net = ipaddress.ip_network(s, strict=False)
+                net = parse_network(s)
             except (ValueError, TypeError) as exc:
                 raise ValueError(f"invalid CIDR {c!r}: {exc}") from exc
             canon = str(net)
@@ -1413,6 +1540,10 @@ async def set_web_ui_access(
     # protect — and re-sending a list that already excludes you has always
     # re-raised tier 1 for the same reason.
     report = effective_doors(cfg, ip, web_ui_cidrs=body.allowed_cidrs)
+    # #6129 — behind a trusted reverse proxy ``ip`` is the real client, but the
+    # door this list closes is judged on the proxy's address.
+    proxies = usable_entries(cfg.trusted_proxy_cidrs if cfg else [])
+    cut_off = not_admitted(proxies, body.allowed_cidrs)
     if report.console_only and not body.acknowledge_console_only:
         raise HTTPException(status_code=422, detail=console_only_detail(report))
     if (
@@ -1440,6 +1571,12 @@ async def set_web_ui_access(
             if report.ssh.restricted
             else "SSH is not source-restricted"
         )
+        behind_proxy = (
+            " If you reach this page through the trusted reverse proxy, the address "
+            "that has to be in the list is the proxy's, not yours."
+            if proxies
+            else ""
+        )
         raise HTTPException(
             status_code=422,
             detail=(
@@ -1447,7 +1584,24 @@ async def set_web_ui_access(
                 "is not covered by the allow-list, so this would lock you out of the very "
                 "session making the change. Add your IP / network to the list, or pass "
                 f"override_lockout=true. {ssh_desc}, and the appliance console recovers "
-                "this either way."
+                f"this either way.{behind_proxy}"
+            ),
+        )
+    if cut_off and not body.acknowledge_proxy_excluded:
+        ssh_too = (
+            ""
+            if report.ssh.admits
+            else " SSH does not admit your address either: if the proxy is your only way "
+            "in, only the appliance console is left."
+        )
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"This list does not include the trusted reverse proxy {', '.join(cut_off)}. "
+                "The Web UI restriction judges the address that connects to the appliance, "
+                "which behind a proxy is the proxy's, so every request through it would be "
+                "refused. Add the proxy to the list, or pass acknowledge_proxy_excluded=true."
+                f"{ssh_too}"
             ),
         )
     if cfg is None:
@@ -1465,6 +1619,7 @@ async def set_web_ui_access(
                 resource_display="web UI source restriction",
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=["web_ui_allowed_cidrs"],
                 old_value={"web_ui_allowed_cidrs": old},
@@ -1473,6 +1628,7 @@ async def set_web_ui_access(
                     "override_lockout": body.override_lockout,
                     "acknowledge_console_only": body.acknowledge_console_only,
                     "console_only_result": report.console_only,
+                    "acknowledge_proxy_excluded": bool(cut_off),
                     "caller_ip": ip,
                 },
             )

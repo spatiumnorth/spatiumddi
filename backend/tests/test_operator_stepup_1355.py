@@ -35,11 +35,19 @@ def _budget(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     async def _blocked(_user_id: object) -> bool:
         return bool(state["blocked"])
 
-    async def _record(user_id: object) -> None:
+    async def _claim(user_id: object) -> str | None:
+        if state["blocked"]:
+            return None
         state["failures"].append(user_id)  # type: ignore[union-attr]
+        return "claim"
+
+    async def _settle(user_id: object, _claim_id: str, *, wrong: bool) -> None:
+        if not wrong:
+            state["failures"].remove(user_id)  # type: ignore[union-attr]
 
     monkeypatch.setattr(stepup, "stepup_password_blocked", _blocked)
-    monkeypatch.setattr(stepup, "record_stepup_password_failure", _record)
+    monkeypatch.setattr(stepup, "claim_stepup_attempt", _claim)
+    monkeypatch.setattr(stepup, "settle_stepup_attempt", _settle)
     return state
 
 
@@ -185,13 +193,13 @@ async def test_resetting_a_superadmins_password_needs_the_step_up(
     r = await client.post(
         url, headers=headers, json={"new_password": _NEW_PW, "stepup_password": _PW}
     )
-    assert r.status_code == 204, r.text
+    assert r.status_code == 200, r.text
 
     plain = await _user(db_session, superadmin=False)
     r = await client.post(
         f"/api/v1/users/{plain.id}/reset-password", headers=headers, json={"new_password": _NEW_PW}
     )
-    assert r.status_code == 204, r.text
+    assert r.status_code == 200, r.text
 
 
 # ── API tokens ──────────────────────────────────────────────────────────────
@@ -237,7 +245,7 @@ async def test_resetting_your_own_password_needs_the_step_up(
     r = await client.post(
         url, headers=headers, json={"new_password": _NEW_PW, "stepup_password": _PW}
     )
-    assert r.status_code == 204, r.text
+    assert r.status_code == 200, r.text
 
 
 @pytest.mark.asyncio

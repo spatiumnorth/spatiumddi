@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -20,7 +21,10 @@ import { HeaderButton } from "@/components/ui/header-button";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { RdapPanel } from "@/components/network/rdap-panel";
 import { cn } from "@/lib/utils";
-import { ListReadError } from "@/components/ui/list-read-error";
+import {
+  ListReadError,
+  RecordReadError,
+} from "@/components/ui/list-read-error";
 import { isRefused } from "@/lib/refusal";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { CommunitiesTab } from "./CommunitiesTab";
@@ -148,6 +152,7 @@ export function AsnDetailPage() {
     data: asn,
     isFetching,
     isError,
+    error,
   } = useQuery({
     queryKey: ["asn", id],
     queryFn: () => asnsApi.get(id),
@@ -200,15 +205,23 @@ export function AsnDetailPage() {
   });
 
   const { data: alertEvents } = useQuery({
-    queryKey: ["alert-events"],
-    queryFn: () => alertsApi.listEvents({ limit: 500 }),
+    queryKey: ["alert-events", { subject: "asn", id }],
+    queryFn: () =>
+      // Asked for by subject: newer alerts of other kinds hide none (#6811).
+      alertsApi.listEvents({ subject_type: "asn", subject_id: id, limit: 500 }),
     enabled: !!id && tab === "alerts",
   });
 
   if (isError) {
     return (
       <div className="p-6">
-        <p className="text-sm text-destructive">ASN not found.</p>
+        <p className="text-sm">
+          <RecordReadError
+            error={error}
+            what="this ASN"
+            notFound="ASN not found."
+          />
+        </p>
         <Link
           to="/network/asns"
           className="mt-2 inline-flex items-center gap-1 text-sm text-primary hover:underline"
@@ -273,9 +286,7 @@ export function AsnDetailPage() {
     (b) => (b as { asn_id?: string | null }).asn_id === id,
   );
 
-  const asnAlerts = (alertEvents ?? []).filter(
-    (e) => e.subject_type === "asn" && e.subject_id === id,
-  );
+  const asnAlerts = alertEvents ?? [];
 
   const TABS: Array<[Tab, string]> = [
     ["whois", "WHOIS"],
@@ -381,11 +392,15 @@ export function AsnDetailPage() {
           </div>
         )}
 
-        <div className="mt-4 -mb-px flex gap-1 border-b">
+        <div
+          className="mt-4 -mb-px flex gap-1 border-b"
+          {...tabListProps("ASN sections")}
+        >
           {TABS.map(([key, label]) => (
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key

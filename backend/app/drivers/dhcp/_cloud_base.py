@@ -183,6 +183,14 @@ class AgentlessDHCPDriverBase(DHCPDriver):
             subnet=subnet_cidr,
         )
 
+    async def scope_is_enabled(self, server: Any, subnet_cidr: str) -> bool:
+        """Whether the provider serves ``subnet_cidr`` now, read live.
+
+        False when it has no DHCP object for the subnet, or a disabled one.
+        Raises when the provider cannot be read.
+        """
+        return await self._scope_enabled(server, self._load_credentials(server), subnet_cidr)
+
     # ── Lease read (plugs into services.dhcp.pull_leases) ───────────────
     async def get_leases(self, server: Any) -> list[dict[str, Any]]:
         creds = self._load_credentials(server)
@@ -229,6 +237,10 @@ class AgentlessDHCPDriverBase(DHCPDriver):
         :class:`CloudDHCPAdoptionError` when an object we don't own already
         exists and ``adopt_existing`` is False.
         """
+
+    @abstractmethod
+    async def _scope_enabled(self, server: Any, creds: dict[str, Any], subnet_cidr: str) -> bool:
+        """Provider read behind :meth:`scope_is_enabled`."""
 
     @abstractmethod
     async def _remove_scope(

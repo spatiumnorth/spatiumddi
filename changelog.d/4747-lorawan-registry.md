@@ -1,0 +1,3 @@
+### Added
+
+- **LoRaWAN registry (`network.lorawan`, off by default).** Record LoRaWAN gateways by their unique EUI-64 and anchor each to an IPAM address, register the 24-bit NetIDs you hold, and plan DevAddr blocks inside the range each NetID's Type owns (LoRa Alliance TS002). The API refuses a block outside its NetID's range or overlapping another block, five conformity checks cover duplicate EUIs, unanchored gateways, out-of-range and overlapping blocks and public NetIDs on reserved values, and Copilot gets `find_lorawan_*` tools and a gateway count. It is a registry only: no network-server traffic, and no root or session keys are ever stored (#4747).

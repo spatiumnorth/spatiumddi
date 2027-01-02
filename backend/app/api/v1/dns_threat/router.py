@@ -83,6 +83,13 @@ class ThreatSummary(BaseModel):
     # difference between "no threats" and "not actually running" — the
     # UI needs to say which, or an idle card reads as an all-clear.
     has_data: bool
+    # Start of the newest scored hour on the whole install, whatever period
+    # was asked for and whoever is muted. None when nothing was ever scored.
+    scored_until: datetime | None
+    # False when that hour is further back than the rollup leaves it while it
+    # runs. The counts above then say nothing about the hours since (#7104):
+    # no queries were logged, or the scoring stands still.
+    up_to_date: bool
 
 
 def _validated_ip(value: str) -> str:
@@ -318,6 +325,7 @@ async def create_mute(body: MuteBody, db: DB, current_user: CurrentUser) -> Mute
             resource_display=ip,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "reason": body.reason,
@@ -352,6 +360,7 @@ async def delete_mute(client_ip: str, db: DB, current_user: CurrentUser) -> None
             resource_display=ip,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             old_value={"reason": row.reason},
         )

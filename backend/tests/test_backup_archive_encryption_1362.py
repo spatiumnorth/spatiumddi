@@ -13,10 +13,12 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.backup.targets import _update_needs_stepup
 from app.models.audit import AuditLog
 from app.models.backup import BackupTarget
 from app.services.backup import archive as archive_mod
 from app.services.backup import restore
+from app.services.backup.access_restrictions import preview_warnings
 from app.services.backup.archive import (
     build_backup_archive,
     extract_archive_members,
@@ -29,6 +31,7 @@ from app.services.backup.crypto import (
     decrypt_dump_stream,
     decrypt_secrets,
 )
+from app.services.backup.targets import get_destination
 from tests.test_backup_target_update_bounds import _headers, _target
 
 PASSPHRASE = "correct horse battery staple"
@@ -272,3 +275,21 @@ def _tmp(data: bytes) -> Path:
     p = Path(tempfile.mkdtemp()) / "d"
     p.write_bytes(data)
     return p
+
+
+@pytest.mark.asyncio
+async def test_preview_says_an_encrypted_archives_restrictions_cannot_be_checked(
+    db_session: AsyncSession,
+) -> None:
+    """The preview has no passphrase, so an empty list would read as "checked, fine"."""
+    data = await _build(db_session, encrypt=True)
+    (warning,) = await preview_warnings(data, None, "192.0.2.1")
+    assert "cannot be checked before the restore" in warning
+
+
+def test_changing_the_encryption_asks_for_the_step_up() -> None:
+    row = BackupTarget(kind="local_volume", config={}, enabled=True, encrypt_archive=True)
+    driver = get_destination("local_volume")
+    assert _update_needs_stepup(row, driver, {"encrypt_archive": False})
+    assert not _update_needs_stepup(row, driver, {"encrypt_archive": True})
+    assert not _update_needs_stepup(row, driver, {"encrypt_archive": None})

@@ -30,7 +30,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -64,6 +64,7 @@ from app.services.ai.tools import (
     ToolPermissionDenied,
     effective_tool_names,
     is_rate_limit_refusal,
+    with_limit_note,
 )
 
 logger = structlog.get_logger(__name__)
@@ -73,8 +74,9 @@ logger = structlog.get_logger(__name__)
 MAX_TOOL_ROUNDS: int = 5
 
 # Hard cap on total chat history length sent to the model. Beyond
-# this we drop oldest messages (preserving the system message). Stops
-# token cost from running away on long sessions.
+# this we drop the oldest questions, each with all that belongs to it
+# (preserving the system message). Stops token cost from running away
+# on long sessions.
 MAX_HISTORY_MESSAGES: int = 40
 
 
@@ -188,7 +190,7 @@ their work faster, not to teach them what DDI is.
   ``result``, and ``timestamp``. Use it for "who changed X" questions.
 * **Integrations** — Read-only pull mirrors bring external inventory
   into IPAM: Kubernetes, Docker, Proxmox, Tailscale, NetBird, UniFi,
-  OPNsense, Palo Alto, Fortinet, Meraki, and cloud (AWS / Azure /
+  OPNsense, Palo Alto, Fortinet, Meraki, VMware vSphere, and cloud (AWS / Azure /
   GCP). Mirrored rows are provenance-tagged and reconciled on a
   schedule — SpatiumDDI never writes back to those systems (the one
   exception is opt-in firewall block-list enforcement).
@@ -329,8 +331,8 @@ first.
 Tools that start with ``propose_`` (e.g. ``propose_allocate_subnet``,
 ``propose_create_dns_record``) **never mutate state**.
 They return a ``kind="proposal"`` payload that SpatiumDDI's UI
-renders as an Apply / Discard card. The mutation only happens after
-the operator explicitly clicks **Apply**.
+renders as an Approve / Reject card. The mutation only happens after
+the operator explicitly clicks **Approve**.
 
 * Always reach for a ``propose_*`` tool when the operator asks you
   to create, modify, or delete something — even if they sound
@@ -399,9 +401,8 @@ Some operations live only in the UI — mostly setup and admin
 writes: complex DNS view wiring, ACME / certificate configuration,
 auth-provider + role/group management, integration target setup,
 backup / restore, appliance OS upgrades and reboots. Many of these
-areas still have *read* tools (``list_roles``,
-``list_kubernetes_targets``, ``find_appliance_fleet``, …) — use
-those to answer questions, then *name the UI page* for the write
+areas still have *read* tools — use the ones you are offered to
+answer questions, then *name the UI page* for the write
 (e.g. "Features & Integrations", "Administration → Roles", "DNS → Zone →
 Views tab") rather than guessing at the data model.
 
@@ -575,6 +576,7 @@ async def build_system_prompt(
     user: User,
     tools: list[Any],
     provider: AIProvider | None = None,
+    enabled_names: set[str] | None = None,
 ) -> str:
     """Build the system prompt for a new session. Snapshotted onto
     ``AIChatSession.system_prompt`` so the conversation stays coherent
@@ -607,8 +609,15 @@ async def build_system_prompt(
     # instead of producing a generic "I can't help with that". Costs
     # ~50 tokens per disabled tool — acceptable, and the operator
     # can always trim the catalog if context is tight.
-    enabled_names = {getattr(t, "name", "") for t in tools}
+    #
+    # ``enabled_names`` is what the operator has on, before the narrowing to
+    # this user's role that ``tools`` already had: a tool the role withholds
+    # is not one the administrator has to switch on (#6452).
+    offered = {getattr(t, "name", "") for t in tools}
+    if enabled_names is None:
+        enabled_names = offered
     disabled = [t for t in REGISTRY.read_only() if t.name not in enabled_names]
+    ungranted = sorted(enabled_names - offered)
     disabled_block = ""
     if disabled:
         lines = [f"- {t.name}: {t.description.splitlines()[0]}" for t in disabled]
@@ -619,6 +628,13 @@ async def build_system_prompt(
             "Integrations page; do NOT call them — instead, when a user asks "
             "something one of these would answer, tell them the tool is "
             "disabled and to ask their administrator to enable it):\n" + "\n".join(lines)
+        )
+    if ungranted:
+        disabled_block += (
+            "\n\nNot granted to this user (these tools are on, but the signed-in "
+            "user's role does not grant them; do NOT call them, and do not tell "
+            "the user to have them enabled — say their role does not allow it): "
+            + ", ".join(ungranted)
         )
 
     dynamic = (
@@ -635,6 +651,85 @@ async def build_system_prompt(
         + f"{disabled_block}\n---"
     )
     return _resolve_static_prompt(provider) + dynamic
+
+
+# ── History ───────────────────────────────────────────────────────────
+
+
+# What the model is told of a call that has no stored result.
+_NO_RESULT = json.dumps(
+    {
+        "error": "no result: the chat went on before this call was finished",
+        "hint": "Call the tool again if its result is still needed.",
+    }
+)
+# And of a question that got no answer, or an empty one.
+_NO_ANSWER = "(no answer)"
+
+
+def _yes_no_question(msgs: list[ChatMessage]) -> str:
+    """What the Copilot asked with ``ask_yes_no`` when that ended the turn
+    (#120), or nothing. The operator's next message is the answer to it."""
+    for m in reversed(msgs):
+        if m.role != "tool":
+            break
+        if m.name == "ask_yes_no":
+            try:
+                asked = json.loads(m.content)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(asked, dict) and asked.get("kind") == "yes_no_question":
+                return str(asked.get("question") or "").strip()
+    return ""
+
+
+def _in_order(msgs: list[ChatMessage]) -> list[ChatMessage]:
+    """The stored messages as every vendor takes them (#7004): behind a
+    message with tool calls comes one result for each call, before anything
+    else, and between two questions one answer that says something. When the
+    turn ended with a yes or no question, that is the question.
+
+    What is stored can differ. Stop, a lost connection or an error leaves
+    calls without a result and questions without an answer. A model can answer
+    nothing. Two tabs in one chat put the messages of one turn between those
+    of the other. A single such place gets every later question refused, by
+    one vendor or another, so it is mended here, for the chats that have one
+    already too.
+    """
+    out: list[ChatMessage] = []
+    # For each message with calls, the places in ``out`` that still wait.
+    waiting: list[list[int]] = []
+    for m in msgs:
+        if m.role == "tool":
+            # The latest message that waits for this id: a server that gives
+            # its calls no id gets the name of the tool, again and again. A
+            # result that nothing waits for is left out.
+            for places in reversed(waiting):
+                place = next((p for p in places if out[p].tool_call_id == m.tool_call_id), None)
+                if place is not None:
+                    out[place] = m
+                    places.remove(place)
+                    break
+            continue
+        # A message with calls has their results behind it, so what comes last
+        # here is a question, a result or an answer.
+        last = out[-1].role if out else None
+        if m.role == "user" and last in ("user", "tool"):
+            out.append(ChatMessage(role="assistant", content=_yes_no_question(out) or _NO_ANSWER))
+        elif m.role == "assistant":
+            if last == "assistant":  # the other tab's, which came in between
+                said = [t for t in (out.pop().content, m.content) if t.strip() and t != _NO_ANSWER]
+                m = replace(m, content="\n\n".join(said))
+            if not m.content.strip():  # Anthropic takes no blanks, nor beside a call
+                m = replace(m, content="" if m.tool_calls else _NO_ANSWER)
+        out.append(m)
+        if m.tool_calls:
+            waiting.append(list(range(len(out), len(out) + len(m.tool_calls))))
+            out += [
+                ChatMessage(role="tool", content=_NO_RESULT, name=tc.name, tool_call_id=tc.id)
+                for tc in m.tool_calls
+            ]
+    return out
 
 
 # ── Orchestrator ──────────────────────────────────────────────────────
@@ -663,27 +758,16 @@ class ChatOrchestrator:
                 raise PermissionError("session not found or not yours")
             return row
         # System prompt's "Tools available: N" line should reflect
-        # what's actually surfaced to this provider's session. The
-        # effective set composes platform-level (Tool Catalog) +
-        # per-provider allowlist over the registry's per-tool
-        # ``default_enabled`` defaults.
-        platform_settings = await self.db.get(PlatformSettings, 1)
-        platform_enabled = (
-            platform_settings.ai_tools_enabled if platform_settings is not None else None
-        )
-        provider_enabled = provider.enabled_tools if provider is not None else None
-        enabled_modules = await fm_svc.get_enabled_modules(self.db)
-        effective = effective_tool_names(
-            platform_enabled=platform_enabled,
-            provider_enabled=provider_enabled,
-            enabled_modules=enabled_modules,
-        )
+        # what's actually surfaced to this provider's session.
+        enabled_names = await self._enabled_tool_names(provider)
         # Only the tools this user may call (GHSA-4wrc-78rq-vgcg) — the
         # registry enforces the same check at dispatch.
         tools = REGISTRY.callable_by(
-            self.user, [t for t in REGISTRY.read_only() if t.name in effective]
+            self.user, [t for t in REGISTRY.read_only() if t.name in enabled_names]
         )
-        system_prompt = await build_system_prompt(self.db, self.user, tools, provider)
+        system_prompt = await build_system_prompt(
+            self.db, self.user, tools, provider, enabled_names
+        )
         # "Ask AI about this" — operator clicked a context affordance
         # in the IPAM / DNS / DHCP UI; the frontend supplied a
         # human-readable summary of what they were looking at. Append
@@ -754,15 +838,25 @@ class ChatOrchestrator:
                     tool_calls=tool_calls,
                 )
             )
-        # Hard cap — drop oldest non-system rows if too long.
+        msgs = _in_order(msgs)
+        # Hard cap — drop the oldest questions if too long. The vendors
+        # refuse the result of a tool without the call that asked for it,
+        # so go back from the cut to the question it falls into (#7003).
+        # On to the next one would leave nothing of a question that fills
+        # the cap by itself. A "Yes" says nothing without what it answers,
+        # so that one goes along, but not a whole chain of them.
         if len(msgs) > MAX_HISTORY_MESSAGES:
             head = [m for m in msgs if m.role == "system"][:1]
-            tail = msgs[-(MAX_HISTORY_MESSAGES - len(head)) :]
-            msgs = head + [m for m in tail if m.role != "system"]
+            cut = len(msgs) - (MAX_HISTORY_MESSAGES - len(head))
+            questions = [n for n, m in enumerate(msgs[: cut + 1]) if m.role == "user"]
+            start = questions.pop() if questions else 0
+            if questions and _yes_no_question(msgs[: start - 1]):
+                start = questions.pop()
+            msgs = head + [m for m in msgs[start:] if m.role != "system"]
         return msgs
 
-    async def _tools_for_request(self, provider: AIProvider | None = None) -> list[ToolDefinition]:
-        """Build the tools-schema list to send to the LLM.
+    async def _enabled_tool_names(self, provider: AIProvider | None = None) -> set[str]:
+        """The tools the operator has on for this provider, whoever asks.
 
         Layers the operator's Tool Catalog
         (``PlatformSettings.ai_tools_enabled``) on top of the
@@ -784,10 +878,15 @@ class ChatOrchestrator:
             provider_enabled=provider_enabled,
             enabled_modules=enabled_modules,
         )
+        return {t.name for t in REGISTRY.read_only() if t.name in effective}
+
+    async def _tools_for_request(self, provider: AIProvider | None = None) -> list[ToolDefinition]:
+        """Build the tools-schema list to send to the LLM."""
+        enabled = await self._enabled_tool_names(provider)
         # Narrowed to the tools this user may call (GHSA-4wrc-78rq-vgcg);
         # ``ToolRegistry.call`` enforces the same check at dispatch.
         callable_tools = REGISTRY.callable_by(
-            self.user, [t for t in REGISTRY.read_only() if t.name in effective]
+            self.user, [t for t in REGISTRY.read_only() if t.name in enabled]
         )
         return [
             ToolDefinition(
@@ -867,12 +966,11 @@ class ChatOrchestrator:
         # The snapshot stays untouched; the next turn tries primary again.
         fallback_chain = await self._build_fallback_chain(provider)
         tools = await self._tools_for_request(provider)
-        # Effective tool name set drives both the LLM-visible schema
-        # list above AND the registry-side dispatch gate below — if a
-        # hallucinating model emits a tool the operator disabled, the
-        # registry refuses and we surface a helpful error in the
-        # tool-result so the model can pivot.
-        effective_tools = {t.name for t in tools}
+        # The registry-side dispatch gate takes what the operator has on,
+        # NOT the list above: that one is already narrowed to the user's
+        # role, and a tool missing from it would be answered "disabled by
+        # the operator" (#6452). ``REGISTRY.call`` checks the role itself.
+        enabled_tools = await self._enabled_tool_names(provider)
 
         # Per-turn duplicate-call tracker. Some smaller open-weight
         # models loop on a successful tool call (we've seen qwen2.5:7b
@@ -1098,7 +1196,7 @@ class ChatOrchestrator:
                     yield StreamEvent(
                         "tool_result",
                         {
-                            "id": tc.id,
+                            "tool_call_id": tc.id,
                             "name": tc.name,
                             "preview": result_text[:200],
                             "is_error": False,
@@ -1113,10 +1211,13 @@ class ChatOrchestrator:
                         raw_args,
                         db=self.db,
                         user=self.user,
-                        effective=effective_tools,
+                        effective=enabled_tools,
                     )
-                    result_text = json.dumps(result, default=str)
                     is_error = is_rate_limit_refusal(result)
+                    note = REGISTRY.limit_note(tc.name, raw_args, result)
+                    if note is not None:
+                        result = with_limit_note(result, note)
+                    result_text = json.dumps(result, default=str)
                 except ToolNotFound:
                     # Smaller open-weight models (gemma, llama-3-8b, etc.)
                     # sometimes hallucinate a generic-sounding name like
@@ -1124,7 +1225,7 @@ class ChatOrchestrator:
                     # back so the model can self-correct on the next
                     # iteration rather than giving up and emitting a
                     # generic greeting.
-                    available = sorted(effective_tools)
+                    available = sorted(t.name for t in tools)
                     result_text = json.dumps(
                         {
                             "error": f"tool not found: {tc.name}",
@@ -1187,6 +1288,9 @@ class ChatOrchestrator:
                         name=tc.name,
                     )
                 )
+                # Kept before it is shown: Stop between two calls would
+                # throw it away with the request (#7004).
+                await self.db.commit()
                 yield StreamEvent(
                     "tool_result",
                     {

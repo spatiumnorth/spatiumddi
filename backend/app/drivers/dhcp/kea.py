@@ -12,6 +12,7 @@ for *shape* (valid JSON) and *auditing*, not daemon transport.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 from collections.abc import Iterable
@@ -19,7 +20,9 @@ from typing import Any
 
 import structlog
 
+from app.core.dhcp_pool_segments import served_segments
 from app.drivers.dhcp.base import (
+    IPXE_USER_CLASS_TEST,
     ClientClassDef,
     ConfigBundle,
     DevicePolicyClassDef,
@@ -270,6 +273,29 @@ _DHCP4_ONLY_OPTION_NAMES: frozenset[str] = frozenset(
 )
 
 
+# #6538: the options whose value is one string. Kea splits ``data`` at every
+# comma and a string option keeps the first piece, so theirs are escaped (see
+# ``_escape_string``). In every other option the comma separates list items.
+_STRING_OPTION_NAMES: frozenset[str] = frozenset(
+    {"tftp-server-name", "boot-file-name", "bootfile-url"}
+)
+_STRING_OPTION_CODES: frozenset[int] = frozenset(
+    code for code, spec in _KEA_VENDOR_OPTION_DEFS.items() if spec["type"] == "string"
+)
+
+
+def _escape_string(value: str) -> str:
+    """``value`` as Kea ``data`` that reaches the client as it was typed (#6538).
+
+    Kea (``isc::util::str::tokens``) splits at an unescaped ``,``, and reads
+    ``\\,`` as a comma and ``\\\\`` as one backslash. A ``\\,`` already in the
+    value is an operator's hand escape, which has always meant a comma and
+    still does. Mirrors ``_escape_string`` in the agent's renderer.
+    """
+    value = value.replace("\\,", ",")
+    return value.replace("\\", "\\\\").replace(",", "\\,")
+
+
 def _render_option_data(
     options: dict[str, Any], *, address_family: str = "ipv4"
 ) -> list[dict[str, Any]]:
@@ -317,17 +343,123 @@ def _render_option_data(
                 code_int = int(key[5:])
             except ValueError:
                 continue
+            if code_int in _STRING_OPTION_CODES:
+                data = _escape_string(data)
             out.append({"code": code_int, "data": data})
             continue
         kea_name = name_map.get(key, key)
+        if kea_name in _STRING_OPTION_NAMES:
+            data = _escape_string(data)
         out.append({"name": kea_name, "data": data})
     return out
 
 
+def _render_dynamic_pools(
+    pools: Iterable[PoolDef], *, address_family: str = "ipv4"
+) -> list[dict[str, Any]]:
+    """Kea's ``pools``. Kea has no exclusions, so the scope's ``excluded`` and
+    ``reserved`` ranges are cut out of the dynamic pools (#6198); each part
+    keeps the pool's class and options. A pool nothing overlaps renders as
+    stored."""
+    pools = list(pools)
+    out: list[dict[str, Any]] = []
+    for pool in pools:
+        if pool.pool_type != "dynamic":
+            continue
+        rendered = _render_pool(pool, address_family=address_family)
+        segments = served_segments(pool, pools)
+        if segments is None:
+            out.append(rendered)
+            continue
+        address = type(ipaddress.ip_address(pool.start_ip))
+        out.extend({**rendered, "pool": f"{address(s)} - {address(e)}"} for s, e in segments)
+    return out
+
+
+# Codes of the options emitted by name, so that one option given by name and by
+# code (``tftp-server-address`` / ``code:150``) is one option (#6540).
+_CODE_BY_OPTION_NAME: dict[str, int] = {
+    "time-offset": 2,
+    "routers": 3,
+    "domain-name-servers": 6,
+    "domain-name": 15,
+    "interface-mtu": 26,
+    "broadcast-address": 28,
+    "ntp-servers": 42,
+    "tftp-server-name": 66,
+    "boot-file-name": 67,
+    "domain-search": 119,
+    "tftp-server-address": 150,
+}
+
+
+def _option_ident(entry: dict[str, Any]) -> int | str | None:
+    """Which option an ``option-data`` entry sets."""
+    code = entry.get("code")
+    if isinstance(code, int):
+        return code
+    name = entry.get("name")
+    return _CODE_BY_OPTION_NAME.get(name, name) if isinstance(name, str) else None
+
+
+def _apply_device_policy_precedence(
+    subnets: list[dict[str, Any]], policy_classes: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Give a device policy's options precedence over a scope's and pool's (#6540).
+
+    Kea takes an option from the pool and the subnet before it looks at any
+    class, so a class's ``option-data`` alone never reaches a client of a
+    subnet that sets the same option. Each subnet and pool that sets an option
+    some policy also sets therefore gets the policy's value too, tagged with
+    the policy's class (Kea "option class tagging"). An untagged entry, the
+    scope's own, is what every other client gets; a host reservation's option
+    still comes before both.
+
+    Where several policies set one option, the first of ``policy_classes``
+    (priority, then name) wins, as it does for the class options and the lease
+    time. Kea does not say in which order it tries tagged entries, so the tags
+    must not overlap: a later policy's entry is tagged with a class of its own,
+    ``member()`` of its policy and of none before it. Those classes depend on
+    the policies alone, so editing a scope does not change the class list.
+
+    Returns those extra classes; they must be declared after the policies'.
+    Mirrors ``_apply_device_policy_precedence`` in the agent's renderer.
+    """
+    tagged: dict[int | str, list[dict[str, Any]]] = {}
+    setters: dict[int | str, list[str]] = {}
+    extra: dict[str, dict[str, Any]] = {}
+    for cls in policy_classes:
+        name = cls["name"]
+        for entry in cls.get("option-data") or []:
+            ident = _option_ident(entry)
+            if ident is None:
+                continue
+            higher = setters.setdefault(ident, [])
+            if name in higher:
+                continue
+            tag = name
+            if higher:
+                digest = hashlib.sha256("\n".join(higher).encode()).hexdigest()[:8]
+                tag = f"{name}-over-{digest}"
+                test = [f"member('{name}')"] + [f"not member('{h}')" for h in higher]
+                extra[tag] = {"name": tag, "test": " and ".join(test)}
+            higher.append(name)
+            tagged.setdefault(ident, []).append({**entry, "client-classes": [tag]})
+
+    if tagged:
+        for subnet in subnets:
+            for node in [subnet, *(subnet.get("pools") or [])]:
+                own = node.get("option-data")
+                if not own:
+                    continue
+                idents = dict.fromkeys(_option_ident(e) for e in own)
+                first = [t for i in idents if i is not None for t in tagged.get(i, [])]
+                if first:
+                    node["option-data"] = first + own
+    return list(extra.values())
+
+
 def _render_pool(pool: PoolDef, *, address_family: str = "ipv4") -> dict[str, Any]:
-    # Kea expresses "excluded" / "reserved" pools indirectly via
-    # reservations + pool boundaries. We emit dynamic pools only; excluded
-    # ranges are conveyed to the agent as metadata for boundary splitting.
     d: dict[str, Any] = {"pool": f"{pool.start_ip} - {pool.end_ip}"}
     if pool.class_restriction:
         d["client-class"] = pool.class_restriction
@@ -382,14 +514,17 @@ def _render_reservation(s: StaticAssignmentDef, *, address_family: str = "ipv4")
         else:
             r = {"hw-address": s.mac_address, "ip-addresses": [s.ip_address]}
     else:
-        r = {
-            "hw-address": s.mac_address,
-            "ip-address": s.ip_address,
-        }
+        # #6199 — Kea takes exactly ONE identifier per reservation and refuses
+        # the whole config otherwise. The MAC wins: it is what Kea's default
+        # ``host-reservation-identifiers`` looks up first, and what a v4
+        # reservation always has.
+        r = {"ip-address": s.ip_address}
+        if s.mac_address:
+            r = {"hw-address": s.mac_address, **r}
+        elif s.client_id:
+            r["client-id"] = s.client_id
     if s.hostname:
         r["hostname"] = s.hostname
-    if s.client_id and address_family != "ipv6":
-        r["client-id"] = s.client_id
     if s.options_override:
         r["option-data"] = _render_option_data(s.options_override, address_family=address_family)
     return r
@@ -410,7 +545,6 @@ def _render_scope(scope: ScopeDef) -> dict[str, Any]:
         serve_addresses = True
         serve_options = True
 
-    dynamic_pools = [p for p in scope.pools if p.pool_type == "dynamic"] if serve_addresses else []
     # DHCPv6 prefix delegation (issue #368) — pd-pools render only on a
     # stateful v6 subnet6. v4 / stateless / slaac never carry them.
     pd_pools = (
@@ -422,7 +556,7 @@ def _render_scope(scope: ScopeDef) -> dict[str, Any]:
         # Kea names the CIDR field "subnet" and the pool list "pools" in
         # both Dhcp4 and Dhcp6 modes.
         "subnet": scope.subnet_cidr,
-        "pools": [_render_pool(p, address_family=af) for p in dynamic_pools],
+        "pools": (_render_dynamic_pools(scope.pools, address_family=af) if serve_addresses else []),
         # A pure-SLAAC subnet has no DHCP role, so host reservations (which
         # assign addresses / host-specific options) are dropped too.
         "reservations": (
@@ -454,8 +588,12 @@ def _render_scope(scope: ScopeDef) -> dict[str, Any]:
     # ``only-in-additional-list``, so Kea evaluates them for the subnets that
     # list them and no other. Dhcp4 only, like the classes. #3404: each rule's
     # boot class; the rule's own name is its selector (``_render_pxe_classes``).
-    if scope.pxe_class_names and af != "ipv6":
-        out["evaluate-additional-classes"] = [pxe_boot_class_name(n) for n in scope.pxe_class_names]
+    # #6420: then the options of its phone profiles without a match.
+    additional = [pxe_boot_class_name(n) for n in scope.pxe_class_names] + [
+        phone_options_class_name(n) for n in scope.phone_class_names
+    ]
+    if additional and af != "ipv6":
+        out["evaluate-additional-classes"] = additional
     # Prefix-delegation pools (issue #368) — drop malformed rows rather than
     # failing the whole render.
     if pd_pools:
@@ -478,22 +616,37 @@ def _render_client_class(c: ClientClassDef, *, address_family: str = "ipv4") -> 
     return d
 
 
-def _render_phone_class(p: PhoneClassDef) -> dict[str, Any]:
-    """Render a VoIP phone client-class for Dhcp4 ``client-classes``
+def _render_phone_class(p: PhoneClassDef) -> list[dict[str, Any]]:
+    """Render a VoIP phone profile as its Dhcp4 ``client-classes``
     (issue #112).
 
-    Same shape as a regular client-class — ``name``, ``test``,
-    ``option-data`` — but option-data goes through the
-    ``code:NN`` aware renderer so vendor options that Kea doesn't know
-    by name (160 / 161 / 242 / etc) emit with ``"code": NN`` form
-    instead of producing a load-time error.
+    With a vendor-class match: one class, ``name``, ``test``, ``option-data``.
+    The option-data goes through the ``code:NN`` aware renderer so vendor
+    options that Kea doesn't know by name (160 / 161 / 242 / etc) emit with
+    ``"code": NN`` form instead of producing a load-time error.
+
+    Without a match the profile answers every client of the scopes it is
+    attached to (#6420). Kea never assigns an ordinary class with no test, so
+    it is two classes, like a PXE rule (``_render_pxe_classes``): a selector
+    that keeps the profile's class name, tests ``member('ALL')`` and carries
+    no option (a pool can be restricted to it), and an options class that is
+    ``only-in-additional-list``, so only the scopes that list it in
+    ``evaluate-additional-classes`` send the options. Mirrors
+    ``_phone_classes`` in the agent's renderer.
     """
-    d: dict[str, Any] = {"name": p.name}
+    options = (
+        {"option-data": _render_option_data(p.options, address_family="ipv4")} if p.options else {}
+    )
     if p.match_expression:
-        d["test"] = p.match_expression
-    if p.options:
-        d["option-data"] = _render_option_data(p.options, address_family="ipv4")
-    return d
+        return [{"name": p.name, "test": p.match_expression, **options}]
+    return [
+        {"name": p.name, "test": "member('ALL')"},
+        {
+            "name": phone_options_class_name(p.name),
+            "only-in-additional-list": True,
+            **options,
+        },
+    ]
 
 
 def _render_device_policy_class(p: DevicePolicyClassDef) -> dict[str, Any]:
@@ -505,8 +658,8 @@ def _render_device_policy_class(p: DevicePolicyClassDef) -> dict[str, Any]:
     that expires and one that never does.
 
     The ``test`` key is emitted unconditionally: the assembler never
-    produces a device-policy class with an empty expression, since a Kea
-    class with no ``test`` matches every packet — which for this feature
+    produces a device-policy class with an empty expression. Kea assigns a
+    class with no ``test`` to no packet (#3404), and an always-true stand-in
     would apply a quarantine policy to the whole network.
     """
     d: dict[str, Any] = {"name": p.name, "test": p.match_expression}
@@ -520,6 +673,16 @@ def _render_device_policy_class(p: DevicePolicyClassDef) -> dict[str, Any]:
 # #3404: the suffix of the class that carries a PXE rule's boot fields. Mirrors
 # ``PXE_BOOT_CLASS_SUFFIX`` in the agent's ``spatium_dhcp_agent/render_kea.py``.
 PXE_BOOT_CLASS_SUFFIX = "-boot"
+
+# #6420: the suffix of the class that carries the options of a phone profile
+# without a match. Mirrors ``PHONE_OPTIONS_CLASS_SUFFIX`` in the agent's
+# renderer.
+PHONE_OPTIONS_CLASS_SUFFIX = "-options"
+
+
+def phone_options_class_name(name: str) -> str:
+    """The name of the class that carries phone class ``name``'s options (#6420)."""
+    return f"{name}{PHONE_OPTIONS_CLASS_SUFFIX}"
 
 
 def pxe_boot_class_name(name: str) -> str:
@@ -560,13 +723,32 @@ def _render_pxe_classes(p: PXEClassDef) -> list[dict[str, Any]]:
     selector: dict[str, Any] = {"name": p.name, "test": p.match_expression or "member('ALL')"}
     boot: dict[str, Any] = {
         "name": pxe_boot_class_name(p.name),
-        "next-server": p.next_server,
+        # Empty when the stored value is no IPv4 address (#6554): the agent
+        # sends none, so the Config tab shows none.
+        **({"next-server": p.next_server} if p.next_server else {}),
         "boot-file-name": p.boot_file_name,
         "only-in-additional-list": True,
     }
     if p.match_expression:
         boot["test"] = f"member('{p.name}')"
+    # #6539: a first-stage rule of a profile that has a chain rule gives iPXE
+    # no boot fields. Only the boot class says so: the selector still matches
+    # iPXE, so a pool restricted to the rule keeps serving it.
+    if p.excludes_ipxe:
+        boot["test"] = f"member('{p.name}') and not ({IPXE_USER_CLASS_TEST})"
     return [selector, boot]
+
+
+def _relay_info_retention(bundle: ConfigBundle) -> dict[str, Any]:
+    """``stash-agent-options`` + ``store-extended-info`` for the Dhcp4 preview (#54).
+
+    Both or neither: measured on kea-dhcp4 3.0.3, a unicast renewal from a
+    pool restricted to an option-82 class is NAKed with either key alone.
+    ``{}`` when the group has no such class, so its preview is unchanged.
+    """
+    if not bundle.relay_info_retention:
+        return {}
+    return {"stash-agent-options": True, "store-extended-info": True}
 
 
 def _packet_logging_override(bundle: ConfigBundle, daemon: str) -> dict[str, Any]:
@@ -593,6 +775,7 @@ class KeaDriver(DHCPDriver):
     """Kea DHCPv4 driver — emits a ``Dhcp4`` JSON config structure."""
 
     name = "kea"
+    enforces_mac_blocks = True
 
     def render_config(self, bundle: ConfigBundle) -> str:
         # Split scopes by address family. The Kea daemons Dhcp4 and Dhcp6
@@ -604,6 +787,9 @@ class KeaDriver(DHCPDriver):
 
         out: dict[str, Any] = {}
         if v4_scopes or not v6_scopes:
+            subnet4 = [_render_scope(s) for s in v4_scopes]
+            policy_classes = [_render_device_policy_class(p) for p in bundle.device_policy_classes]
+            policy_classes += _apply_device_policy_precedence(subnet4, policy_classes)
             out["Dhcp4"] = {
                 "valid-lifetime": bundle.options.lease_time,
                 # #637 — group-wide Kea lease cache, rendered explicitly because
@@ -631,19 +817,20 @@ class KeaDriver(DHCPDriver):
                     "persist": True,
                     "name": "/var/lib/kea/kea-leases4.csv",
                 },
-                "subnet4": [_render_scope(s) for s in v4_scopes],
+                "subnet4": subnet4,
                 "client-classes": [
                     _render_client_class(c, address_family="ipv4")
                     for c in bundle.client_classes
                     if c.in_family("ipv4")
                 ]
                 + [cls for p in bundle.pxe_classes for cls in _render_pxe_classes(p)]
-                + [_render_phone_class(p) for p in bundle.phone_classes]
+                + [cls for p in bundle.phone_classes for cls in _render_phone_class(p)]
                 # #700 — last, so an operator's hand-written class of the
                 # same shape is evaluated first. Kea stops at the first
                 # match, so declaration order is precedence.
-                + [_render_device_policy_class(p) for p in bundle.device_policy_classes],
+                + policy_classes,
                 "option-data": _render_option_data(bundle.options.options, address_family="ipv4"),
+                **_relay_info_retention(bundle),
                 **_packet_logging_override(bundle, "kea-dhcp4"),
             }
             # #856 — ship definitions for any non-standard option emitted above.
@@ -697,7 +884,8 @@ class KeaDriver(DHCPDriver):
         for family in ("Dhcp4", "Dhcp6"):
             if family in out and not out[family].get("client-classes", True):
                 del out[family]["client-classes"]
-        return json.dumps(out, indent=2, sort_keys=True)
+        # #6543 — as the agent writes it: Kea reads no ``\uXXXX`` above 00ff.
+        return json.dumps(out, indent=2, sort_keys=True, ensure_ascii=False)
 
     async def apply_config(self, server: Any, bundle: ConfigBundle) -> None:
         logger.info(

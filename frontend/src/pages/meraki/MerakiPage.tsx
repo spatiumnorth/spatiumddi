@@ -39,6 +39,8 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
+import { uncoveredTitle } from "@/lib/driftTitle";
 
 // ── Page ─────────────────────────────────────────────────────────────
 
@@ -107,7 +109,7 @@ export function MerakiPage() {
               <Network className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">Cisco Meraki</h1>
               <span className="text-xs text-muted-foreground">
-                {orgs.length} configured
+                {listError ? "count unavailable" : `${orgs.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">
@@ -314,7 +316,7 @@ export function MerakiPage() {
                               syncMut.isPending && syncMut.variables === o.id
                             }
                             className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-50"
-                            title="Sync Now"
+                            title="Queue a sync of this Meraki organization now instead of waiting for its interval. It only reads from it and updates the rows mirrored from it."
                             aria-label="Sync Now"
                             {...superadminGate}
                           >
@@ -413,11 +415,7 @@ function DriftBadge({ org }: { org: MerakiOrg }) {
   return (
     <span
       className="inline-flex rounded bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-400"
-      title={
-        data.subnets_uncovered_cidrs.length > 0
-          ? `Uncovered: ${data.subnets_uncovered_cidrs.join(", ")}`
-          : undefined
-      }
+      title={uncoveredTitle(data)}
     >
       {data.objects_unlinked} unlinked · {data.subnets_uncovered} uncovered
     </span>
@@ -435,7 +433,11 @@ function ObjectsModal({
 }) {
   // #5099 — Sync Now takes a superadmin (its route does too).
   const { isSuperadmin } = usePermissions();
-  const { data: objects = [], isLoading } = useQuery<FirewallObject[]>({
+  const {
+    data: objects = [],
+    isLoading,
+    error: objectsError,
+  } = useQuery<FirewallObject[]>({
     queryKey: ["meraki-objects", org.id],
     queryFn: () => merakiApi.listObjects(org.id),
   });
@@ -449,9 +451,11 @@ function ObjectsModal({
           </p>
         ) : objects.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            {isSuperadmin
-              ? "No policy objects mirrored from this organization yet. Run a sync first."
-              : "No policy objects mirrored from this organization yet. A superadmin can run a sync."}
+            <ListEmpty error={objectsError} what="the mirrored objects">
+              {isSuperadmin
+                ? "No policy objects mirrored from this organization yet. Run a sync first."
+                : "No policy objects mirrored from this organization yet. A superadmin can run a sync."}
+            </ListEmpty>
           </p>
         ) : (
           <div className="max-h-[60vh] overflow-auto rounded-md border">
@@ -591,8 +595,6 @@ function OrgModal({ org, onClose }: { org?: MerakiOrg; onClose: () => void }) {
   );
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<MerakiTestResult | null>(null);
-
   // Comma / whitespace separated network-id allow-list → string[].
   function parseNetworkIds(): string[] {
     return networkIds
@@ -601,15 +603,18 @@ function OrgModal({ org, onClose }: { org?: MerakiOrg; onClose: () => void }) {
       .filter(Boolean);
   }
 
+  const testBody = {
+    org_id_pk: org?.id,
+    base_url: baseUrl || undefined,
+    org_id: orgId || undefined,
+    api_key: apiKey || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<MerakiTestResult>(testBody);
+
   const testMut = useMutation({
-    mutationFn: () =>
-      merakiApi.test({
-        org_id_pk: org?.id,
-        base_url: baseUrl || undefined,
-        org_id: orgId || undefined,
-        api_key: apiKey || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => merakiApi.test(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

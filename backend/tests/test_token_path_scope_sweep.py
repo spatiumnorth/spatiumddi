@@ -840,6 +840,9 @@ _SERVES_A_BOUND_TOKEN = {
     "/api/v1/search",
     "/api/v1/search/types",
     "/api/v1/ai/mcp",
+    # @honours_token_binding: withholds every section the token cannot read
+    # with a type-wide grant (reason ``token_scoped``), never instance data.
+    "/api/v1/summary",
 }
 
 #: Responses that stream until the client goes away.
@@ -1257,7 +1260,9 @@ _CONTAINER_BODY_FIELDS = {
 }
 
 #: Calls that hold a token to the zones named in a body.
-_ZONE_CHECKS = ("_enforce_zone_token_scope(",)
+#: ``_bulk_edit_refusal`` is the per-row gate of the bulk address edit and its
+#: preview; it calls ``token_scope_allows`` and ``_enforce_zone_token_scope``.
+_ZONE_CHECKS = ("_enforce_zone_token_scope(", "_bulk_edit_refusal(")
 #: Calls that hold a token to the subnet, block or space named in a body.
 _CONTAINER_CHECKS = (
     "_enforce_subnet_token_binding(",
@@ -1268,6 +1273,11 @@ _CONTAINER_CHECKS = (
     "_token_subnet_scope_uuids(",
     "token_scope_allows(",
     "_enforce_zone_token_scope(",
+    # Bulk address delete (#717): per row, ``token_scope_allows`` drops an id
+    # outside a subnet-bound token's grant from what is gated or frozen, and the
+    # delete itself skips it with a reason (the documented bulk behaviour).
+    "_ids_user_may_delete(",
+    "_bulk_edit_refusal(",
 )
 
 #: Routes whose body carries such an id and that need no handler check, with
@@ -1321,6 +1331,16 @@ def _ipam_endpoints() -> dict[str, object]:
         for name, obj in vars(mod).items():
             if callable(obj) and getattr(obj, "__module__", None) == mod.__name__:
                 found.setdefault(name, obj)
+    # Subnet holds (#4492) are mounted under /ipam/holds from their own package.
+    import inspect
+
+    # The package re-exports ``router`` (the APIRouter), which shadows the
+    # submodule as an attribute, so import it by name.
+    holds = importlib.import_module("app.api.v1.subnet_holds.router")
+
+    for name, obj in vars(holds).items():
+        if inspect.isfunction(obj) and obj.__module__ == holds.__name__:
+            found.setdefault(name, obj)
     return found
 
 

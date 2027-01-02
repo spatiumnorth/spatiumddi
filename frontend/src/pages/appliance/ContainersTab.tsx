@@ -215,6 +215,7 @@ function ContainerCard({
             <ActionButton
               icon={RotateCcw}
               label="Restart"
+              title="Deletes this pod so its controller recreates it. Its service is briefly down on this node; you confirm first."
               onClick={() => setConfirmRestart(true)}
               disabled={busy}
               {...applianceGate}

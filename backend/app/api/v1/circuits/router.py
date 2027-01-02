@@ -101,7 +101,7 @@ class CircuitCreate(BaseModel):
 
 class CircuitUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
-    ckt_id: str | None = None
+    ckt_id: str | None = Field(default=None, max_length=128)
     provider_id: uuid.UUID | None = None
     customer_id: uuid.UUID | None = None
     transport_class: TransportClass | None = None

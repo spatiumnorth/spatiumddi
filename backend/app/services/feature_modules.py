@@ -155,7 +155,7 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         id="network.domains",
         label="Domains",
         group="Network",
-        description="Domain registration records — registrar, expiry, DNSSEC and nameserver drift. Each row is refreshed from public RDAP registries (an off-prem lookup of the domain name) on creation and every 24 h. Off on a fresh install (nothing is sent), but on by default wherever Domain records already exist; turn this off to stop all of that traffic and hide the Domains pages and API.",
+        description="Domain registration records — registrar, expiry, DNSSEC and nameserver drift. Each row is refreshed from the public registry (RDAP, or port-43 WHOIS where the TLD has no usable RDAP service: an off-prem lookup of the domain name) on creation and every 24 h (.edu only when you press Refresh WHOIS). Off on a fresh install (nothing is sent), but on by default wherever Domain records already exist; turn this off to stop all of that traffic and hide the Domains pages and API.",
         default_enabled=False,
         default_on_if_rows_in="domain",
     ),
@@ -251,6 +251,13 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="Industrial device descriptors and Purdue-level zoning for OT networks — PROFINET / EtherNet-IP / Modbus TCP / OPC UA role + vendor + criticality per address, per-subnet zone records, and CSV import of engineering-tool exports. Read-only identification: no tag reads, no control-protocol writes, ever.",
         default_enabled=False,
     ),
+    ModuleSpec(
+        id="network.lorawan",
+        label="LoRaWAN registry",
+        group="Network",
+        description="LoRaWAN gateway + address-planning registry — gateways anchored to an IPAM address, operator-assigned 24-bit NetIDs, and the DevAddr blocks carved out of each one's Type-derived prefix range (LoRa Alliance Backend Interfaces TS002). Registry only: no DevEUI/device rows, no root or session keys stored, no join-server or network-server traffic.",
+        default_enabled=False,
+    ),
     # BGP Looking Glass (#566) — a receive-only GoBGP collector peers with the
     # operator's routers and mirrors the live Adj-RIB-In, linking every learned
     # prefix / origin ASN / community back into IPAM. Default-OFF (#1069):
@@ -261,7 +268,7 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         id="network.looking_glass",
         label="BGP Looking Glass",
         group="Network",
-        description="Receive-only BGP collector that peers with your routers and surfaces the live routing table — every learned prefix, origin ASN and community linked back into IPAM / the ASN + community catalogs, RPKI-validated. Never advertises routes to your network. Discovery toggle only; the collector does nothing until you configure a peer.",
+        description="Receive-only BGP collector that peers with your routers and surfaces the live routing table, also from routers reporting over BMP — every learned prefix, origin ASN and community linked back into IPAM / the ASN + community catalogs, RPKI-validated. Never advertises routes to your network. Discovery toggle only; the collector does nothing until you configure a peer or a BMP router.",
         default_enabled=False,
     ),
     ModuleSpec(
@@ -310,6 +317,13 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         label="Top-N Reports",
         group="Compliance",
         description="Fixed Top-N reports (subnet utilization, owner IP counts, most-modified resources, noisiest DNS clients) derived from existing tables.",
+    ),
+    # Read-only and started by hand, like the reports above (#6031).
+    ModuleSpec(
+        id="reports.handbook",
+        label="Network Handbook",
+        group="Compliance",
+        description="A readable description of this network (sites, subnets, DNS, DHCP, contacts) as PDF or Markdown, made from live data.",
     ),
     # Tools. ``tools.network`` (ping / traceroute / dig / port test) stays ON:
     # it is the everyday read-only diagnostic, invoked by hand, and it is the
@@ -407,6 +421,28 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="One-shot import from BIND9 / Windows DNS / PowerDNS into SpatiumDDI's native zones + records. Run it from Administration → Import → DNS; each source asks for its own credentials or file upload.",
         requires=("core.dns",),
     ),
+    # Per-service content filtering (#3298): YouTube / TikTok / gaming ...
+    # toggles that materialise as ordinary blocklist entries. Default-OFF:
+    # the service domain lists come from an OPTIONAL runtime fetch of
+    # AdGuard's HostlistsRegistry (an outbound call, docs/PRIVACY.md), and
+    # a domain-specific policy surface most installs will not use.
+    ModuleSpec(
+        id="dns.content_filtering",
+        label="Content filtering",
+        group="DNS",
+        description=(
+            "Per-service blocking on the DNS Blocklists page — pick YouTube, "
+            "TikTok, Roblox, Discord and so on from a grouped toggle grid and "
+            "the services' domains are kept in a blocklist you scope to DNS "
+            "views or server groups. The service lists come from AdGuard's "
+            "HostlistsRegistry (GPL-3.0), downloaded at runtime and never "
+            "bundled; that download is a separate opt-in inside the page, off "
+            "until you turn it on. No new enforcement path: it renders "
+            "through the existing RPZ blocklists."
+        ),
+        default_enabled=False,
+        requires=("core.dns",),
+    ),
     # Dynamic-update (RFC 2136) ACLs on zones (issue #641). Lets an
     # operator authorize third-party DDNS writers (an AD DC, a DHCP
     # server registering A/PTR) to a managed zone by TSIG key or source
@@ -485,11 +521,37 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="Guided migration from Windows DNS / DHCP onto managed BIND9 / PowerDNS / Kea — parity verification, parallel-run shadow queries, per-zone and per-scope cutover with rollback, and the decommission checklist. Configuration → Import → Windows cutover; superadmin-only.",
         default_enabled=False,
     ),
+    # Commercial-DDI live mirror (#4729): a read-only, continuously refreshed
+    # copy of an Infoblox (BlueCat / EfficientIP later) estate to rehearse a
+    # cutover against while the old system still serves. One-shot migration
+    # tooling that calls out to the operator's own infrastructure with a stored
+    # credential, so default-OFF (#1069). Deliberately NOT an ``integrations.*``
+    # module: it mirrors into its own store, never into live IPAM, and so has
+    # no IP-space binding or Settings → Integrations flag.
+    ModuleSpec(
+        id="migration.ddi_mirror",
+        label="Commercial DDI mirror",
+        group="Tools",
+        description="Read-only live mirror of an Infoblox estate (networks, ranges, fixed addresses, host / A / PTR records, zones, views) into a separate store, with a cutover-rehearsal view showing what an import would create and what differs. Nothing is written to the source or to live IPAM / DNS / DHCP. Configuration → Import → DDI mirror; superadmin writes.",
+        default_enabled=False,
+    ),
     ModuleSpec(
         id="ipam.import.netbox",
         label="NetBox import",
         group="IPAM",
         description="One-shot migration import of prefixes / IP addresses / VLANs / VRFs / tenants / sites from a NetBox instance into native IPAM rows. Run it from Administration → Import → NetBox; the connection and token are supplied per import and never stored.",
+    ),
+    # IPAM — phpIPAM read-only one-shot migration importer (issue #4734).
+    # Sister to ``ipam.import.netbox``: same preview -> commit pipeline, same
+    # day-one-importer rationale for shipping default-ON (#1069) — a fresh
+    # install is exactly when a phpIPAM estate gets loaded, and the toggle has
+    # no blast radius (superadmin-only, nothing is stored or called until an
+    # operator runs a preview against a URL they type).
+    ModuleSpec(
+        id="ipam.import.phpipam",
+        label="phpIPAM import",
+        group="IPAM",
+        description="One-shot migration import of sections / subnets / addresses / VLANs / VRFs / custom fields from a phpIPAM instance into native IPAM rows, through its REST API. Run it through the API (POST /ipam/import/phpipam/preview, then /commit); the URL and credentials are supplied per import and never stored.",
     ),
     # IPAM — NAT mappings (#2100). Operator-curated 1:1 / PAT / hide-NAT
     # cross-reference data: the NAT Mappings page, the /ipam/nat-mappings
@@ -511,6 +573,25 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
     # mirrors: they keep writing ``nat_mapping`` provenance rows while this is
     # off, so turning it on later shows a current picture rather than a gap.
     # Disabling is allowed with rows present — the data is hidden, not lost.
+    # Multi-tenancy phase 1 (#4263). The module gates the management surface
+    # (Tenants page, /tenants routes, sidebar row); it is NOT what enforces the
+    # boundary: a group bound to a tenant stays confined while the module is
+    # off, so switching it off can never widen anyone's access. Off on a fresh
+    # install, on wherever a tenant already exists.
+    ModuleSpec(
+        id="ipam.tenants",
+        label="Tenants",
+        group="IPAM",
+        description=(
+            "Multi-tenancy for managed-service use: a tenant owns IP spaces, and groups "
+            "bound to it confine their members to that tenant's spaces on every IPAM page, "
+            "search and export. Off on a fresh install, but on wherever a tenant already "
+            "exists. Turning it off hides the Tenants page; it does not lift the "
+            "confinement of groups already bound to a tenant."
+        ),
+        default_enabled=False,
+        default_on_if_rows_in="tenant",
+    ),
     ModuleSpec(
         id="ipam.nat",
         label="NAT mappings",
@@ -614,6 +695,13 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="Read-only mirror of a Meraki organization's appliance VLANs → subnets, DHCP fixed-IP reservations → IPAM, org policy objects/groups → firewall objects, and 1:1 NAT / port-forward → NAT mappings (+ optional network clients). Optional per-client Blocked enforcement (move a client to a restrictive device policy via the Dashboard API — no on-prem deploy) is a separate, default-off master switch gated by the Active block sync module. Connect an org from the Meraki page once enabled.",
         default_enabled=False,
     ),
+    ModuleSpec(
+        id="integrations.vsphere",
+        label="VMware vSphere",
+        group="Integrations",
+        description="Read-only mirror of VMware vCenter VM guest addresses (through VMware Tools) and ESXi hosts into IPAM, over the vSphere Automation REST API (vCenter 7.0 U2 or later). Mirrors into subnets you already have; creates none. Connect a vCenter from the vSphere page once enabled.",
+        default_enabled=False,
+    ),
     # Appliance — the declarative fleet-firewall policy surface (#285
     # Phase 3). One of the few kept ON by #1069, and deliberately: on an
     # appliance a per-role nftables policy is ALREADY filtering traffic
@@ -658,13 +746,24 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="Watch external TLS endpoints for expiry / chain validity / SAN drift; auto-discover probe targets from DNS A/AAAA records; alert on approaching expiry, broken chains, unreachable endpoints, and unexpected cert changes. Read-only monitoring — distinct from the ACME client that issues the appliance's own cert.",
         default_enabled=False,
     ),
+    # Default-OFF (#1069, #4735): armed, this sends the operator's watched
+    # domain names to a third-party CT search service (crt.sh) on a schedule,
+    # which discloses them. Nothing is sent until the operator both turns the
+    # module on and adds a domain to watch; no zone is ever sent automatically.
+    ModuleSpec(
+        id="security.ct_watch",
+        label="Certificate Transparency watch",
+        group="Security",
+        description="Scheduled lookup of your chosen domains in public Certificate Transparency logs (via crt.sh), alerting on a certificate newly logged by an issuer you did not expect — including certificates issued but never deployed, which the endpoint probe cannot see. OFF-PREM: every lookup sends the watched domain name to crt.sh. Nothing is looked up until you add a domain.",
+        default_enabled=False,
+    ),
     # Governance — change-gating + approval workflows. Default-off so
     # existing installs see zero behaviour change until opted in (#62).
     ModuleSpec(
         id="governance.approvals",
         label="Approval workflows",
         group="Security",
-        description="Two-person approval gating for high-blast-radius operations (deletes, bulk ops, factory reset, large imports). A risky action submitted by one operator is queued as a change request and only executes after a *different* eligible approver accepts it — the operation then runs under the approver's identity with the audit log carrying both user IDs. Default-off: when disabled (or no policy matches) every covered handler executes inline exactly as today.",
+        description="Two-person approval gating for high-blast-radius operations (deletes and block sync; bulk changes, a factory reset and imports cannot be put under a policy yet). A risky action submitted by one operator is queued as a change request and only executes after a *different* eligible approver accepts it — the operation then runs under the approver's identity with the audit log carrying both user IDs. Default-off: when disabled (or no policy matches) every covered handler executes inline exactly as today.",
         default_enabled=False,
     ),
     ModuleSpec(
@@ -801,6 +900,7 @@ INTEGRATION_SETTINGS_MIRROR: Final[dict[str, str]] = {
     "integrations.paloalto": "integration_panos_enabled",
     "integrations.fortinet": "integration_fortinet_enabled",
     "integrations.meraki": "integration_meraki_enabled",
+    "integrations.vsphere": "integration_vsphere_enabled",
 }
 
 # The reverse view: settings-API field name -> module id.

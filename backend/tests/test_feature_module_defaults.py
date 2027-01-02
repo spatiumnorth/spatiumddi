@@ -64,6 +64,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     "network.e911": False,
     "network.dicom": False,
     "network.ot": False,
+    "network.lorawan": False,
     "network.looking_glass": False,
     "ipam.address_sets": True,
     "ipv6.router_advertisements": False,
@@ -72,6 +73,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     # ── Compliance ──────────────────────────────────────────────────
     "compliance.conformity": False,
     "reports.top_n": True,
+    "reports.handbook": True,
     # ── Tools ───────────────────────────────────────────────────────
     "tools.nmap": False,
     "tools.network": True,
@@ -79,18 +81,22 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     "tools.wake_scheduler": False,
     # ── DNS ─────────────────────────────────────────────────────────
     "dns.import": True,
+    "dns.content_filtering": False,
     "dns.dynamic_update_acl": True,
     # ── DHCP ────────────────────────────────────────────────────────
     "dhcp.import": True,
     # ── Tools ───────────────────────────────────────────────────────
     "migration.cutover": False,
+    "migration.ddi_mirror": False,
     # ── IPAM ────────────────────────────────────────────────────────
     "ipam.import.netbox": True,
+    "ipam.import.phpipam": True,
     # #2100 — off on a FRESH install, but ``default_on_if_rows_in`` resolves
     # it on (without seeding a row) wherever ``nat_mapping`` already holds
     # data, so an upgraded install that uses NAT keeps it. This file pins
     # the fresh-install value; ``test_feature_module_nat_2100.py`` pins the rest.
     "ipam.nat": False,
+    "ipam.tenants": False,
     # ── Integrations ────────────────────────────────────────────────
     "integrations.kubernetes": False,
     "integrations.docker": False,
@@ -100,6 +106,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     "integrations.cloud": False,
     "integrations.opnsense": False,
     "integrations.netbird": False,
+    "integrations.vsphere": False,
     "integrations.paloalto": False,
     "integrations.fortinet": False,
     "integrations.meraki": False,
@@ -108,6 +115,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     # ── Security ────────────────────────────────────────────────────
     "security.certificates": True,
     "security.tls_certs": False,
+    "security.ct_watch": False,
     "governance.approvals": False,
     "governance.requests": False,
     # ── UI ──────────────────────────────────────────────────────────

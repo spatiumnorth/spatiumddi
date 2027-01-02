@@ -104,6 +104,7 @@ UNGATED_BEAT_TASKS: Final[dict[str, str]] = {
     # ── Core platform: no feature module owns these ──────────────────
     "app.tasks.heartbeat.beat_tick": "core: the beat/worker liveness round trip /health reads",
     "app.tasks.schema_check.check_schema_at_head": "core: Alembic-head health check",
+    "app.tasks.secrets_health.check_stored_secrets": "core: whether stored secrets still open",
     "app.tasks.alerts.evaluate_alerts": (
         "core: alerting is not a module; the evaluator already skips rules whose "
         "module is disabled (services/alerts.py, get_enabled_modules)"
@@ -112,6 +113,11 @@ UNGATED_BEAT_TASKS: Final[dict[str, str]] = {
     "app.tasks.audit_chain_verify.verify_audit_chain": "core: audit-log tamper evidence",
     "app.tasks.backup_sweep.sweep_backup_targets": "core: scheduled backups",
     "app.tasks.backup_drill.sweep_restore_drills": "core: scheduled restore drills",
+    "app.tasks.secret_rotation.rotate_due_secrets": (
+        "core auth hygiene (#4738): API tokens and webhooks exist without any optional "
+        "module; per-secret policy is the opt-in, and the sweep also closes overlap "
+        "windows, so skipping it would leave a retired secret valid past its end"
+    ),
     "app.tasks.time_bound_grant_sweep.sweep_expired_grants": (
         "core RBAC: expiring a grant late would leave a permission live past its end"
     ),
@@ -132,6 +138,9 @@ UNGATED_BEAT_TASKS: Final[dict[str, str]] = {
     ),
     "app.tasks.upgrade_orchestrator.release_lingering_shared_tag_hold": (
         "core appliance upgrade orchestration"
+    ),
+    "app.tasks.upgrade_orchestrator.release_expired_lb_exclusions": (
+        "core appliance upgrade orchestration: removes a drain's leftover MetalLB exclusion label"
     ),
     "app.tasks.firewall_lint_scan.scan_firewall_extra": (
         "one-time advisory audit of stored firewall_extra values; DB-only, writes "

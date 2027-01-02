@@ -24,6 +24,23 @@ vi.mock("@/lib/api", async () => {
   };
 });
 
+// The "delete the row" sentence is worded by the reader's write gate (#5391);
+// this test reads it as a user who may write.
+vi.mock("@/hooks/usePermissions", async () => {
+  const actual = await vi.importActual<typeof import("@/hooks/usePermissions")>(
+    "@/hooks/usePermissions",
+  );
+  return {
+    ...actual,
+    usePermissions: () => ({
+      can: () => true,
+      hasAnyGrantFor: () => true,
+      isSuperadmin: true,
+      isLoading: false,
+    }),
+  };
+});
+
 const { StaleIPReportPage } = await import("./StaleIPReportPage");
 
 afterEach(cleanup);

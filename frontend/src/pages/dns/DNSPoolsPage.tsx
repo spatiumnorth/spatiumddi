@@ -19,6 +19,7 @@ import {
   type DNSServerGroup,
   type DNSZone,
 } from "@/lib/api";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { FormError } from "@/components/ui/form-error";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
@@ -29,6 +30,7 @@ import {
 } from "@/hooks/usePermissions";
 import { useStickyLocation } from "@/lib/stickyLocation";
 import { PoolModal } from "./PoolsView";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 /**
  * Top-level DNS Pools admin page (sidebar entry under DNS).
@@ -70,7 +72,7 @@ export function DNSPoolsPage() {
   } = useQuery({
     queryKey: ["dns-pools-all"],
     queryFn: () => dnsApi.listAllPools(),
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
   const pools = poolsData ?? [];
 
@@ -275,6 +277,14 @@ function PoolRow({
       <td className="px-3 py-2">
         <div className="flex items-center gap-1.5 text-xs">
           {healthIcon}
+          {pool.ttl_warning && (
+            <span title={pool.ttl_warning}>
+              <AlertCircle
+                className="h-3.5 w-3.5 text-amber-500"
+                aria-label={pool.ttl_warning}
+              />
+            </span>
+          )}
           <span>
             {pool.live_count}/{pool.member_count} live
             {pool.healthy_count !== pool.live_count && (
@@ -296,7 +306,7 @@ function PoolRow({
             type="button"
             onClick={onCheckNow}
             className="rounded p-1 text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-            title="Check now"
+            title="Queues a health check of this pool's members at the next dispatcher tick, instead of waiting for the interval."
             aria-label="Check now"
             {...gate}
           >
@@ -328,7 +338,7 @@ function PoolRow({
 
 // ── Picker modal — pick group + zone before launching PoolModal ───────────
 
-function PickGroupZoneModal({
+export function PickGroupZoneModal({
   onPick,
   onClose,
 }: {
@@ -357,6 +367,9 @@ function PickGroupZoneModal({
       z.kind !== "reverse" &&
       !z.tailscale_tenant_id,
   );
+
+  // #5428: two zones of one name in two views read the same by name alone.
+  const zoneLabel = useZoneLabeler(eligibleZones);
 
   const group = groups.find((g) => g.id === groupId);
   const zone = eligibleZones.find((z) => z.id === zoneId);
@@ -411,7 +424,7 @@ function PickGroupZoneModal({
             </option>
             {eligibleZones.map((z) => (
               <option key={z.id} value={z.id}>
-                {z.name.replace(/\.$/, "")} ({z.zone_type})
+                {zoneLabel(z).replace(/\.(?= \(|$)/, "")} ({z.zone_type})
               </option>
             ))}
           </select>

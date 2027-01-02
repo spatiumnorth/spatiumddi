@@ -99,10 +99,19 @@ class _FakeCloudDriver:
     async def pull_zones_from_server(self, server):  # noqa: ARG002 — signature parity
         return [dict(z) for z in _FAKE_ZONES]
 
+    async def zone_signed(self, server, zone):  # noqa: ARG002
+        return zone["dnssec_enabled"]
+
     async def pull_zone_records(self, server, zone_name):  # noqa: ARG002
         # Normalise to the trailing-dot key the importer passes in.
         key = zone_name if zone_name.endswith(".") else zone_name + "."
         return list(_FAKE_RECORDS.get(key, []))
+
+    async def pull_zone_for_import(self, server, zone_name):
+        return await self.pull_zone_records(server, zone_name), []
+
+    async def zones_left_out(self, server):  # noqa: ARG002
+        return []
 
 
 @pytest.fixture
@@ -230,7 +239,7 @@ async def test_preview_empty_account_warns(
         async def pull_zones_from_server(self, server):  # noqa: ARG002
             return []
 
-        async def pull_zone_records(self, server, zone_name):  # noqa: ARG002
+        async def zones_left_out(self, server):  # noqa: ARG002
             return []
 
     monkeypatch.setattr(cloud_import, "get_driver", lambda _name: _EmptyDriver())
@@ -241,3 +250,27 @@ async def test_preview_empty_account_warns(
     assert preview.zones == []
     assert preview.total_records == 0
     assert any("No hosted zones" in w for w in preview.warnings)
+
+
+@pytest.mark.asyncio
+async def test_preview_says_once_when_signing_cannot_be_told(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#6670 — a failed read never fails the preview."""
+
+    class _Refused(_FakeCloudDriver):
+        async def zone_signed(self, server, zone):  # noqa: ARG002
+            raise RuntimeError("AccessDenied")
+
+    monkeypatch.setattr(cloud_import, "get_driver", lambda _name: _Refused())
+    group = await _make_group(db_session)
+    server = await _make_cloud_server(db_session, group)
+    await db_session.commit()
+
+    preview = await cloud_import.preview_cloud_import(
+        db_session, server_id=server.id, target_group_id=group.id
+    )
+
+    told = [w for w in preview.warnings if "Could not tell" in w]
+    assert len(told) == 1
+    assert "example.com." in told[0] and "10.in-addr.arpa." in told[0]

@@ -1,0 +1,13 @@
+[Unit]
+Description=Look for trigger files no host runner picked up (#6253)
+Documentation=https://github.com/spatiumnorth/spatiumddi/issues/6253
+ConditionKernelCommandLine=!boot=live
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=20s
+# The default accuracy is one minute, which would make this up to 80 s.
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

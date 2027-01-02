@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -196,6 +197,11 @@ async def test_each_poll_is_its_own_transaction(monkeypatch: pytest.MonkeyPatch)
     node = _Node(last_upgrade_state="in-flight", last_upgrade_progress={"step": "writing"})
     db = _db()
     monkeypatch.setattr(per_node, "_POLL_INTERVAL_S", 0.0)
+    # A fake clock, so the number of polls does not depend on how fast the
+    # runner is (#5489): each reading advances 10 ms, so a 50 ms timeout
+    # polls four times on any machine.
+    ticks = iter(i * 0.01 for i in range(1000))
+    monkeypatch.setattr(per_node, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
     with patch.object(per_node, "_resolve_appliance", AsyncMock(return_value=node)):
         await per_node._step_reboot(db, "node-1", TARGET, stamped_at=None, timeout_s=0.05)
     assert db.commit.await_count == db.refresh.await_count >= 2

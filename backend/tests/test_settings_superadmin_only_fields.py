@@ -43,6 +43,9 @@ SUPERADMIN_ONLY_VALUES: dict[str, Any] = {
     "github_release_check_enabled": False,
     "reverse_dns_enabled": True,
     "reverse_dns_interval_minutes": 120,
+    # #4736: probes parent nameservers / queries public DNS (off-prem).
+    "dns_delegation_check_enabled": True,
+    "dns_delegation_public_lookup_enabled": True,
     "reverse_dns_resolvers": ["192.0.2.53"],
     "audit_forward_syslog_enabled": True,
     "audit_forward_syslog_host": "192.0.2.10",
@@ -168,9 +171,15 @@ DELEGATE_VALUES: dict[str, Any] = {
     "vrf_strict_rd_validation": True,
 }
 
-# Not plain fields: acknowledgements, and integration switches (a delegate
-# is refused only a real flip; tests/test_integration_module_gates.py).
-_NOT_FIELDS = {"ssh_lockdown_force", "acknowledge_console_only"}
+# Not plain fields: acknowledgements, the operator's confirmation, and
+# integration switches (a delegate is refused only a real flip;
+# tests/test_integration_module_gates.py).
+_NOT_FIELDS = {
+    "ssh_lockdown_force",
+    "acknowledge_console_only",
+    "stepup_password",
+    "stepup_totp_code",
+}
 
 
 async def _settings_editor(db: AsyncSession) -> dict[str, str]:

@@ -42,21 +42,19 @@ export function isDefaultGatewayHostname(
 }
 
 /** True for a hostname being TYPED that the API will store as "gateway".
- * ``validate_hostname`` trims, lower-cases and drops one trailing root dot,
- * so " Gateway." is saved as "gateway" and skipped all the same. */
+ * ``validate_hostname`` trims and drops one trailing root dot, and keeps the
+ * case as typed (#5335), so " gateway." is saved as "gateway" and skipped,
+ * while "Gateway" is a name of its own and gets its A record. */
 export function isDefaultGatewayHostnameInput(
   hostname: string | null | undefined,
 ): boolean {
-  return (
-    (hostname ?? "").trim().replace(/\.$/, "").toLowerCase() ===
-    GATEWAY_HOSTNAME
-  );
+  return (hostname ?? "").trim().replace(/\.$/, "") === GATEWAY_HOSTNAME;
 }
 
 const STALE_REASON_TEXT: Record<string, string> = {
   "ip-deleted": "The IPAM address this record belonged to no longer exists.",
   "ip-orphan":
-    "The IPAM address is an orphan (no longer inside any managed subnet), so IPAM no longer publishes DNS for it.",
+    "The IPAM address was deleted (marked as orphan), so IPAM no longer publishes DNS for it.",
   "no-hostname":
     "The IPAM address has no hostname, so IPAM no longer publishes DNS for it.",
   "dynamic-lease-untracked":

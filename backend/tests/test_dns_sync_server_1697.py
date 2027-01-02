@@ -20,6 +20,7 @@ from app.models.auth import User
 from app.models.dns import DNSServer, DNSServerGroup, DNSZone
 from app.services.dns import pull_from_server as pfs
 from app.services.dns.pull_from_server import sync_zone_with_server
+from tests.dns_sync_job_helpers import sync_and_wait
 
 _ZONE = "example.com."
 
@@ -126,19 +127,19 @@ async def test_group_sync_reports_each_servers_own_result(
     fake = _PerServerDriver()
     monkeypatch.setattr(pfs, "get_driver", lambda name: fake)
 
-    resp = await client.post(
+    job = await sync_and_wait(
+        client,
+        monkeypatch,
         f"/api/v1/dns/groups/{group.id}/sync-with-servers",
-        params={"import_new_zones": "false"},
-        headers=headers,
+        headers,
+        {"import_new_zones": "false"},
     )
-    assert resp.status_code == 200, resp.text
-    by_server = {i["server_name"]: i["result"] for i in resp.json()["items"]}
+    by_server = {i["server_name"]: i["result"] for i in job["result"]["servers"]}
     assert sorted(fake.pulled_from) == ["down", "primary"]
 
-    (down_zone,) = by_server["down"]["items"]
+    (down_zone,) = by_server["down"]["failed_items"]
     assert "connection refused" in (down_zone["error"] or "")
     assert by_server["down"]["zones_succeeded"] == 0
 
-    (primary_zone,) = by_server["primary"]["items"]
-    assert primary_zone["error"] is None
-    assert primary_zone["imported"] == 1
+    assert by_server["primary"]["failed_items"] == []
+    assert by_server["primary"]["total_imported"] == 1

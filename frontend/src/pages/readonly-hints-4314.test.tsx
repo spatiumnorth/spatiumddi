@@ -51,6 +51,7 @@ vi.mock("@/hooks/usePermissions", async () => {
     ...actual,
     usePermissions: () => ({
       can: (action: string) => writer || action === "read",
+      canExplicit: (action: string) => writer || action === "read",
       isSuperadmin: writer,
     }),
   };
@@ -145,7 +146,7 @@ const cases: Array<
     () => {
       answers.conformityApi = {
         listPolicies: empty,
-        listResults: empty,
+        listResults: () => Promise.resolve({ items: [], total: 0 }),
         listCheckKinds: empty,
       };
     },
@@ -158,7 +159,7 @@ const cases: Array<
     () => {
       answers.conformityApi = {
         listPolicies: empty,
-        listResults: empty,
+        listResults: () => Promise.resolve({ items: [], total: 0 }),
         listCheckKinds: empty,
       };
     },

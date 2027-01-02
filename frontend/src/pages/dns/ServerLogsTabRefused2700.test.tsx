@@ -99,7 +99,7 @@ async function show(superadmin: boolean) {
 describe("DNS server Logs tab", () => {
   it("says a refused read was refused and does not ask again", async () => {
     await show(false);
-    fireEvent.click(screen.getByRole("button", { name: /^Logs/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Logs/ }));
     await act(async () => {});
     await act(async () => {
       await vi.advanceTimersByTimeAsync(61_000);

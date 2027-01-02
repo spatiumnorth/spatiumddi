@@ -4,8 +4,8 @@ Walks every IPBlock in the space (or, when ``parent_block_id`` is set, just
 the subtree rooted at that block), computes the set of CIDRs that are
 "allocated" inside it (the union of direct child blocks and direct child
 subnets — nested children are accounted for inside their own parent), and
-slides a window of the requested prefix length through the resulting free
-gaps to surface candidate CIDRs.
+takes aligned CIDRs of the requested prefix length out of the resulting free
+gaps as candidates.
 
 Design choices worth recording:
 
@@ -26,13 +26,11 @@ Design choices worth recording:
   the existing-subnet branch is rarely useful — but operators who want
   "find me a subnet that already exists and has at least N free hosts"
   get exact semantics with this opt-in.
-* **Sliding-window enumeration.** ``ipaddress.IPv4Network.subnets(new_prefix=)``
-  iterates every aligned sub-CIDR of the parent. We filter out the ones
-  that overlap any allocated child. ``summarize_address_range`` would be
-  cheaper for huge sweeps but the result is canonical-form supernets
-  rather than aligned candidates of the requested prefix. The sliding-
-  window form is what the caller expects — they asked for /24s, they
-  should get aligned /24s.
+* **Aligned candidates from free ranges.** The occupied CIDRs are swept
+  once into the block's free ranges (``free_networks``), and each range
+  large enough yields its aligned sub-CIDRs of the requested size lazily.
+  The caller asked for /24s and gets aligned /24s, and the work does not
+  grow with the number of candidates that are taken.
 * **Cap.** Hard cap of 100 candidates regardless of caller ``count``;
   enumeration over a /8 looking for /29s would otherwise emit millions
   of rows. The dataclass result honours the caller's lower cap when
@@ -42,6 +40,7 @@ Design choices worth recording:
 from __future__ import annotations
 
 import ipaddress
+import itertools
 import uuid
 from dataclasses import dataclass, field
 
@@ -49,6 +48,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ipam import IPBlock, Subnet
+from app.services.ipam.holds import active_hold_networks
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -160,7 +160,7 @@ def _block_matches_family(block: IPBlock, address_family: int) -> bool:
 async def _direct_child_cidrs(
     db: AsyncSession, block: IPBlock
 ) -> tuple[list[IPNetwork], dict[str, Subnet]]:
-    """Return the (direct child blocks ∪ direct child subnets) CIDR list
+    """Return the (direct child blocks ∪ direct child subnets ∪ active holds) CIDR list
     and a dict keyed by canonical CIDR string mapping to the Subnet row
     when the CIDR corresponds to an existing subnet (used for the
     ``min_free_addresses`` opt-in).
@@ -190,7 +190,50 @@ async def _direct_child_cidrs(
         occupants.append(net)
         subnet_by_cidr[str(net)] = cs
 
+    # A CIDR held for a future project (#4492) is not free: create_subnet
+    # refuses it, so Find Free must not offer it (#5696).
+    occupants += [
+        ipaddress.ip_network(n, strict=False)
+        for n in await active_hold_networks(db, block.space_id, str(block.network))
+    ]
+
     return occupants, subnet_by_cidr
+
+
+def free_networks(block_network: str, child_networks: list[str]) -> list[IPNetwork]:
+    """Every free CIDR inside ``block_network``, sorted by address, uncapped.
+
+    One sweep over the children sorted by address (O(n log n + output)): merge
+    the occupied intervals, then split each gap into its maximal aligned CIDRs.
+    The earlier repeated ``address_exclude`` was O(children x pieces), which
+    for a few thousand children in a /8 or an IPv6 /16 ran for minutes. Same
+    set and order of ranges as that algorithm (pinned by a fuzz test).
+    """
+    block = ipaddress.ip_network(block_network, strict=False)
+    lo = int(block.network_address)
+    hi = int(block.broadcast_address)
+    version = block.version
+    spans: list[tuple[int, int]] = []
+    for raw in child_networks:
+        child = ipaddress.ip_network(raw, strict=False)
+        if child.version != version:
+            continue
+        c_lo, c_hi = int(child.network_address), int(child.broadcast_address)
+        if c_hi < lo or c_lo > hi:
+            continue
+        spans.append((max(c_lo, lo), min(c_hi, hi)))
+    spans.sort()
+
+    addr = ipaddress.IPv4Address if version == 4 else ipaddress.IPv6Address
+    out: list[IPNetwork] = []
+    cursor = lo  # first address not yet known to be occupied
+    for s_lo, s_hi in spans:
+        if s_lo > cursor:
+            out.extend(ipaddress.summarize_address_range(addr(cursor), addr(s_lo - 1)))
+        cursor = max(cursor, s_hi + 1)
+    if cursor <= hi:
+        out.extend(ipaddress.summarize_address_range(addr(cursor), addr(hi)))
+    return out
 
 
 def _candidates_for_block(
@@ -214,14 +257,17 @@ def _candidates_for_block(
         # if there are no occupants at all.
         return [block_net] if not occupants else []
 
+    # Walk the FREE ranges, as ``available-subnets`` does (#3849), not every
+    # candidate of this size: the number of candidates that are taken can be
+    # far too large to step through. A candidate is free iff it sits inside
+    # one free range, so this gives the same networks in the same order.
     out: list[IPNetwork] = []
-    # ``subnets(new_prefix=)`` raises ValueError when the new prefix is
-    # smaller than the parent — already guarded above.
-    for candidate in block_net.subnets(new_prefix=prefix_length):
-        # Skip candidates that overlap any occupant.
-        if any(candidate.overlaps(occ) for occ in occupants):  # type: ignore[arg-type]
+    for free_net in free_networks(str(block_net), [str(o) for o in occupants]):
+        if free_net.prefixlen > prefix_length:
             continue
-        out.append(candidate)
+        out.extend(
+            itertools.islice(free_net.subnets(new_prefix=prefix_length), remaining - len(out))
+        )
         if len(out) >= remaining:
             break
     return out

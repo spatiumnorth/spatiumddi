@@ -9,13 +9,45 @@ them takes its locks in ONE order:
 
 1. ``dhcp_lease`` rows, ascending ``id``;
 2. ``ip_address`` rows (the lease mirrors and any other address the work
-   touches), ascending ``id``;
+   touches), ascending ``id``. A writer of a reservation takes its address
+   rows here, before it writes the reservation row
+   (``static_ipam.lock_reservation_rows``, #6208), as an address delete does;
 3. ``dns_zone`` rows, ascending ``id``, forward and reverse alike. A DNS
    write bumps its zone's serial, an UPDATE that holds the zone row until
    commit, so "locking a zone" and "writing a record into it" are the same
    event as far as other writers are concerned;
 4. the audit-chain advisory lock, at commit (#3389, #3503 — see
-   ``app.services.audit_chain.LOCKED_BEFORE_AUDIT_TABLES``).
+   ``app.services.audit_chain.LOCKED_BEFORE_AUDIT_TABLES``);
+5. ``dhcp_server`` rows. They come last: a commit that changes anything an
+   agent bundle reads bumps every agent server's row, in id order
+   (``services.dhcp.agent_bundle``, #4980), after its audit row is written. So
+   no transaction may hold a server row and then wait for anything above: a
+   lease pull writes its server's columns as its last statements, and a writer
+   of an agent server's row that also audits takes the chain lock first
+   (#6480).
+
+A reservation row (``dhcp_static_assignment``) has no step of its own: it is
+written by whoever holds its address rows (step 2), since an address delete
+takes them and then, through the ``ip_address_id`` foreign key, the
+reservation.
+
+The **reservation gate** of a server group (#6208,
+:func:`lock_reservation_gate`) is step 0 too: shared for a create or an edit
+of one reservation (held over the push to the server) and for each scope of a
+DHCP import, exclusive for the Windows lease pull. The writers that share it
+run beside each other (#6829). A pull that reads a reservation off the server
+before its create has committed waits here, holding no row, instead of inserting a twin and waiting on the unique index with rows
+the create wants. It comes before the scope gates (below), which a create or
+an edit takes next, and the Windows pull takes them shared for the scopes it
+may write: a delete of a scope holds the scope row before the address rows,
+and the pull writes that row with the addresses in hand. The per-server pull
+lock and the MAC block sync lock (#6281) are only ever tried, never waited
+for, so they are in no order.
+
+A permanent delete of many addresses also marks its zones, before it locks
+their rows (``services.dns.zone_delete_hold``): a shared advisory lock that
+nothing takes exclusively, so it makes no one wait and has no place in the
+order. It is read after a timeout, to answer 423.
 
 A zone's **sync gate** (#3724, :func:`lock_zone_gate`) comes before all four:
 a transaction-scoped advisory lock per zone, shared by a long writer that
@@ -59,8 +91,68 @@ UPDATE``, the lock the serial-bump UPDATE takes anyway: a concurrent record
 insert's foreign-key check (``FOR KEY SHARE`` on its zone) is not blocked by
 it.
 
+An IP space's **write lock** (#6273, :func:`lock_ipam_spaces`) is also step 0:
+a transaction-scoped advisory lock per space, held over "does this range
+overlap a live subnet, block or hold?" and the insert that follows, so two
+requests cannot both pass the check. Every writer that adds or widens a range
+takes it (create, resize, block move, holds, planner, templates, imports, Trash
+restore, multicast auto-block), and so does the delete of a block or space: it
+reads what is under it, so a create or import that commits after the read would
+otherwise stay live under a block in the Trash (#6383). Split and merge do not,
+since their results lie inside rows that stay committed until they commit. The permanent delete of a
+block or space takes it too (#6312): its "is it empty?" check cannot see rows a
+create or an import has not committed. A writer that *waits* for
+it must hold no row lock. An integration mirror reaches its subnet step with
+rows already written, so it only tries the lock (:func:`claim_mirror_subnets`)
+and leaves a new subnet to its next pass when the lock is busy.
+
+Two more per-space advisory locks keep a request that **restructures** IPAM
+(deletes, splits, merges, resizes or moves a subnet or block, or deletes a
+space) apart from the ones it would deadlock with or silently undo. All are
+taken before the transaction's first row lock, in this order:
+
+* the **structure hold** (:func:`share_ipam_hold`): shared by a DHCP import
+  writing a scope into a subnet, exclusive for a restructure, so the subnet
+  cannot be deleted, merged or split under the import (#6396);
+* the space write lock above, taken by every restructure that also needs it
+  (a block or space delete, a resize, a block move, a block create that takes
+  others under it);
+* the **tree gate** (:func:`share_ipam_tree`): shared by a request that creates
+  or deletes addresses, exclusive for a restructure and for a subnet edit of
+  the gateway or the automatic rows. Those write ``subnet`` / ``ip_block`` rows
+  before their audit row,
+  while a create or delete takes the audit-chain lock first and then recounts
+  those same rows: two orders, one deadlock (#6448).
+
+:func:`lock_ipam_restructure` takes the three in that order. One of these, or
+the allocation gate below, that is not free
+within ``IPAM_SPACE_LOCK_TIMEOUT`` answers 423. After the tree gate comes
+the subnet's **allocation gate** (:func:`lock_subnet_allocation`): a request
+that creates, edits or deletes addresses takes it shared
+(:func:`share_address_write`), and "Next available" and the bulk allocate take
+it exclusively. "Next available" holds the subnet row ``FOR UPDATE``, and a
+delete holds the audit-chain lock and then recounts that row: without the gate
+each could wait on the other (#6448). The bulk allocate holds the row
+``FOR KEY SHARE`` only (#6334): it writes its audit rows last, and writers that
+take no gate (a lease mirror, a reservation) recount the subnet under the
+audit-chain lock while it is still working. A subnet edit, and the resize,
+split, merge, block move and deletes after their own locks, take the gate
+exclusively too, before their first row lock.
+
+A server group's **names lock** (#7485, :func:`lock_dns_group_names`) keeps
+apart the two halves of "DNS objects cite an ACL or a TSIG key by name": a
+request that stores a citation (a zone, a view, the group's options, a zone
+moving in or coming back from the Trash) takes it shared, and one that takes a
+name away or changes the ACL graph (an ACL create, edit or delete, a TSIG key
+rename or delete) takes it exclusively. Both take it BEFORE they read what they
+check, as the transaction's first lock: no row lock and no gate above is held
+while waiting for it, except the IP space write locks of a Trash restore, and
+no holder of the names lock ever takes one of those. A lock not free within
+``IPAM_SPACE_LOCK_TIMEOUT`` answers 423.
+
 A scope's **gate** (#3748, :func:`lock_scope_gates`) sits beside it at step 0,
-ahead of the zone gate: shared for a lease-events batch, exclusive for every
+ahead of the zone gate: shared for a lease-events batch, for a create or edit
+of a reservation and for the Windows lease pull, exclusive for every
 delete that takes scope rows ``FOR UPDATE`` or deletes them — the scope delete,
 and the subnet, block and space deletes, for every live scope their cascade
 reaches (soft: before ``_lock_scope_batch_rows``; a permanent subnet delete:
@@ -77,6 +169,23 @@ a ``FOR KEY SHARE`` does not block. A DHCP server-group delete needs none
 either: it refuses a group that still has servers, so no agent can post a
 batch for its scopes. Any new delete that takes scope rows ``FOR UPDATE`` must
 take their gates exclusive before its first row lock.
+
+A create or edit of a pool (#7483, :func:`lock_scope_for_pool_write`) takes
+the tree gate shared and then its scope row ``FOR NO KEY UPDATE``, before its
+range and overlap checks, and no scope gate and no lease or address row after
+it. A restructure waits at the tree gate; a second pool write, an import's
+Overwrite and a scope delete wait at the row.
+
+A reservation's row (``dhcp_static_assignment``) comes after its address rows
+and before the zones: an edit takes the addresses, then the reservation, before
+it writes it (#6828), and an import's Overwrite takes the addresses, then every
+reservation it replaces, ``FOR UPDATE``, and deletes only those, so one added
+while it runs is kept (#6829). A create takes the row at its address before it
+inserts the reservation. Both take the scope's gate shared first
+(``hold_scope_for_reservation``): a delete of the scope takes the scope row
+before the address rows, and the insert's foreign key takes it after them. The
+Windows lease pull takes the same gates, shared, for the scopes it may write
+(#6208): it writes the scope row with their address rows in hand.
 
 A scope row (``dhcp_scope``) sits between steps 1 and 2 for the lease writers
 that must not write into a scope in the Trash and the delete that puts it there
@@ -112,6 +221,24 @@ a claim another batch holds means that batch is inserting the same row, and
 this one leaves the address to it rather than wait on its uncommitted insert
 until its commit.
 
+The same holds for a new mirror row whose INSERT finds another transaction's
+committed one (#6290). Locking it then is outside step 2's one id-ordered
+pass, and waiting for it closed a cycle: its holder, the other member's DDNS
+publish, was waiting in id order for a row the batch already held. A writer
+that inserts while it holds address rows (a lease-events batch, the lease
+pull) takes the incumbent only if nothing holds it
+(``insert_ipam_mirror_row``, ``incumbent="skip"``). The pull leaves a held one
+to its holder: its next run reads the whole lease table again. A lease batch
+is rolled back and run again, and then meets the row in step 2's ordered pass:
+a release or a decline is reported once, so it cannot be left out.
+
+Two writers that only stamp sightings on many rows take step 2 up front as
+well, because their per-row MAC observations flush one row at a time in the
+order the addresses came: the L2 sniffer's ``mac-sightings`` batch and the
+discovery sweep (:func:`lock_address_rows`, #6290). The sniffer also commits
+the rows it has to create before that lock, so it waits for no row while it
+holds an uncommitted address another writer may be inserting.
+
 ``tests/_row_lock_order_guard.py`` asserts the order for the whole test suite.
 """
 
@@ -120,12 +247,17 @@ from __future__ import annotations
 import ipaddress
 import uuid
 import zlib
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
+from contextlib import asynccontextmanager
 from typing import Any
 
-from sqlalchemy import select, text
+import structlog
+from fastapi import HTTPException
+from sqlalchemy import or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = structlog.get_logger(__name__)
 
 # Bind parameters per lock statement; asyncpg refuses more than 32,767.
 _CHUNK = 1000
@@ -147,11 +279,18 @@ async def lock_lease_rows(db: AsyncSession, *conds: Any) -> list[uuid.UUID]:
 
 
 async def lock_mirror_rows(
-    db: AsyncSession, keys: set[tuple[Any, str]], *, chunk: int = _CHUNK
+    db: AsyncSession,
+    keys: set[tuple[Any, str]],
+    *,
+    chunk: int = _CHUNK,
+    discovered: bool = False,
 ) -> list[Any]:
     """Step 2 for lease mirrors: the ``auto_from_lease`` rows at ``keys``
     ((subnet id, normalised address)), row-locked in ascending id order, with
     their subnets loaded.
+
+    ``discovered`` adds the ``discovered`` rows there, for a writer that may
+    take them over (#6392); one ascending pass over both.
 
     The ids are read first and locked in ascending chunks, which keeps the
     whole lock order ascending however many chunks it takes (#3605). A row
@@ -162,6 +301,10 @@ async def lock_mirror_rows(
 
     from app.models.ipam import IPAddress  # noqa: PLC0415
     from app.services.dhcp.normalize import norm_ip  # noqa: PLC0415
+
+    wanted: Any = IPAddress.auto_from_lease.is_(True)
+    if discovered:
+        wanted = or_(wanted, IPAddress.status == "discovered")
 
     by_subnet: dict[Any, list[str]] = {}
     for subnet_id, address in keys:
@@ -174,7 +317,7 @@ async def lock_mirror_rows(
                 select(IPAddress.id).where(
                     IPAddress.subnet_id == subnet_id,
                     IPAddress.address.in_(addresses[i : i + chunk]),
-                    IPAddress.auto_from_lease.is_(True),
+                    wanted,
                 )
             )
             ids.update(id_res.scalars().all())
@@ -185,7 +328,7 @@ async def lock_mirror_rows(
             select(IPAddress)
             .where(
                 IPAddress.id.in_(ordered[i : i + chunk]),
-                IPAddress.auto_from_lease.is_(True),
+                wanted,
             )
             .options(selectinload(IPAddress.subnet))
             .order_by(IPAddress.id)
@@ -196,6 +339,336 @@ async def lock_mirror_rows(
             r for r in res.scalars().all() if (r.subnet_id, norm_ip(str(r.address))) in keys
         )
     return rows
+
+
+#: Advisory-lock namespace of the per-space write lock (#6273), "IPSP".
+IPAM_SPACE_NS = 0x49505350
+
+#: How long a request waits for another write to the same space. Below the
+#: engine's 30 s ``command_timeout``, so the caller gets an answer it can retry.
+IPAM_SPACE_LOCK_TIMEOUT = "20s"
+
+
+def _space_key(space_id: Any) -> int:
+    """Signed 32-bit crc32 of the space id: the second int of the lock's key."""
+    key = zlib.crc32(str(space_id).encode("utf-8"))
+    return key - 2**32 if key >= 2**31 else key
+
+
+async def lock_ipam_spaces(db: AsyncSession, space_ids: Iterable[Any]) -> None:
+    """Step 0 (#6273): take the write lock of each space in ``space_ids``, in
+    ascending key order, to the end of the transaction.
+
+    Call it before the overlap check that guards an insert (or a wider
+    ``network``), and before the transaction's first row lock: the holder may
+    wait for rows, so a waiter must hold none. Under READ COMMITTED every
+    statement after it sees what the previous holder committed. Raises 423 when
+    another write keeps the space for ``IPAM_SPACE_LOCK_TIMEOUT``. Two spaces
+    whose ids collide on the crc32 share a lock, which only costs a wait."""
+    keys = sorted({_space_key(s) for s in space_ids if s is not None})
+    if not keys:
+        return
+    previous = await db.scalar(text("SELECT current_setting('lock_timeout')"))
+    set_timeout = text("SELECT set_config('lock_timeout', :value, true)")
+    await db.execute(set_timeout, {"value": IPAM_SPACE_LOCK_TIMEOUT})
+    for key in keys:
+        try:
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(:ns, :key)"), {"ns": IPAM_SPACE_NS, "key": key}
+            )
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", None) != "55P03":  # lock_not_available
+                raise
+            raise HTTPException(
+                status_code=423,
+                detail=(
+                    "Another change to this IP space (an import or a large update) is still "
+                    "running. Try again shortly."
+                ),
+            ) from exc
+    await db.execute(set_timeout, {"value": previous})
+
+
+#: Advisory-lock namespaces of the structure hold (#6396, "IPHD") and the tree
+#: gate (#6448, "IPTR"). The key is Postgres's ``hashtext`` of the space id, so
+#: that :func:`share_address_write` can take the gate in the statement that
+#: finds the space.
+IPAM_HOLD_NS = 0x49504844
+IPAM_TREE_NS = 0x49505452
+
+_IPAM_STRUCTURE_BUSY = (
+    "A change to the blocks and subnets of this IP space, or a DHCP import into it, "
+    "is still running. Try again shortly."
+)
+
+
+@asynccontextmanager
+async def _bounded_lock_wait(db: AsyncSession, busy: str) -> AsyncIterator[None]:
+    """Wait at most ``IPAM_SPACE_LOCK_TIMEOUT`` for the locks taken inside;
+    423 with ``busy`` after it, not the driver's timeout and a 500."""
+    previous = await db.scalar(text("SELECT current_setting('lock_timeout')"))
+    set_timeout = text("SELECT set_config('lock_timeout', :value, true)")
+    await db.execute(set_timeout, {"value": IPAM_SPACE_LOCK_TIMEOUT})
+    try:
+        yield
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) != "55P03":  # lock_not_available
+            raise
+        raise HTTPException(status_code=423, detail=busy) from exc
+    await db.execute(set_timeout, {"value": previous})
+
+
+async def _lock_ipam_keys(
+    db: AsyncSession, ns: int, space_ids: Iterable[Any], *, exclusive: bool
+) -> None:
+    """Take the ``ns`` lock of each space, ascending key, waiting at most
+    ``IPAM_SPACE_LOCK_TIMEOUT`` (423 after it)."""
+    keys = sorted({str(s) for s in space_ids if s is not None})
+    if not keys:
+        return
+    fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    async with _bounded_lock_wait(db, _IPAM_STRUCTURE_BUSY):
+        for key in keys:
+            await db.execute(text(f"SELECT {fn}(:ns, hashtext(:key))"), {"ns": ns, "key": key})
+
+
+async def share_ipam_hold(db: AsyncSession, space_ids: Iterable[Any]) -> None:
+    """Keep the blocks and subnets of each space as they are until this
+    transaction ends (#6396): a restructure waits. Take it before reading the
+    subnet the transaction writes into, and before any row lock."""
+    await _lock_ipam_keys(db, IPAM_HOLD_NS, space_ids, exclusive=False)
+
+
+async def share_ipam_tree(db: AsyncSession, space_ids: Iterable[Any]) -> None:
+    """The tree gate, shared (#6448), for a request that creates or deletes
+    addresses: before its first row lock and its first audit row."""
+    await _lock_ipam_keys(db, IPAM_TREE_NS, space_ids, exclusive=False)
+
+
+async def _ipam_spaces_of(db: AsyncSession, model: Any, ids: Iterable[Any]) -> set[Any]:
+    """The spaces of the subnets or blocks ``ids``, trashed ones included."""
+    wanted = [i for i in ids if i is not None]
+    if not wanted:
+        return set()
+    found = await db.scalars(
+        select(model.space_id)
+        .where(model.id.in_(wanted))
+        .distinct()
+        .execution_options(include_deleted=True)
+    )
+    return set(found.all())
+
+
+async def share_ipam_tree_of_subnets(db: AsyncSession, subnet_ids: Iterable[Any]) -> None:
+    """:func:`share_ipam_tree` for the spaces of ``subnet_ids``."""
+    from app.models.ipam import Subnet  # noqa: PLC0415
+
+    await share_ipam_tree(db, await _ipam_spaces_of(db, Subnet, subnet_ids))
+
+
+async def share_address_write(db: AsyncSession, subnet_ids: Iterable[Any]) -> None:
+    """For a request that creates, edits or deletes addresses of ``subnet_ids``
+    (#6448), before its first row lock and its first audit row: the tree gate of
+    their spaces, then their allocation gates, both shared. Writers do not hold
+    each other up; "Next available" takes the allocation gate exclusively, so
+    it never holds a subnet's row while one of them holds the audit-chain lock."""
+    wanted = list({i for i in subnet_ids if i is not None})
+    if len(wanted) == 1:
+        # One round trip for the ordinary create, edit or delete: both gates
+        # without waiting, in order. ``false`` (one of them is held) or no row
+        # falls through to the waiting path, which may take a gate twice.
+        taken = await db.scalar(
+            text(
+                "SELECT CASE WHEN pg_try_advisory_xact_lock_shared(:tree, "
+                "hashtext(space_id::text)) THEN pg_try_advisory_xact_lock_shared(:ns, :key) "
+                "ELSE false END FROM subnet WHERE id = CAST(:subnet AS uuid)"
+            ),
+            {
+                "tree": IPAM_TREE_NS,
+                "ns": SUBNET_ALLOCATION_NS,
+                "key": _allocation_keys(wanted)[0],
+                "subnet": str(wanted[0]),
+            },
+        )
+        if taken:
+            return
+    await share_ipam_tree_of_subnets(db, wanted)
+    await share_subnet_allocation(db, *wanted)
+
+
+async def share_address_write_of_addresses(db: AsyncSession, address_ids: Iterable[Any]) -> None:
+    """:func:`share_address_write` for the subnets holding ``address_ids``. The
+    rows are not locked and nothing is loaded into the session."""
+    from app.models.ipam import IPAddress  # noqa: PLC0415
+
+    wanted = [i for i in address_ids if i is not None]
+    subnet_ids: set[Any] = set()
+    for i in range(0, len(wanted), _CHUNK):
+        found = await db.scalars(
+            select(IPAddress.subnet_id).where(IPAddress.id.in_(wanted[i : i + _CHUNK])).distinct()
+        )
+        subnet_ids.update(found.all())
+    await share_address_write(db, subnet_ids)
+
+
+async def lock_ipam_restructure(
+    db: AsyncSession,
+    *,
+    subnet_ids: Iterable[Any] = (),
+    block_ids: Iterable[Any] = (),
+    space_ids: Iterable[Any] = (),
+    hold: bool = True,
+    write_lock: bool = False,
+) -> None:
+    """The locks of a request that rewrites blocks or subnets, for the spaces
+    named or holding the named rows: the structure hold (``hold``), the space
+    write lock (``write_lock``) and the tree gate, exclusive. Call it before
+    reading the rows the request changes, and before any row lock.
+
+    An edit passes ``hold=False``: it keeps the subnet, so a DHCP import need
+    not refuse it. 409 when a row was moved to another space while this
+    waited."""
+    from app.models.ipam import IPBlock, Subnet  # noqa: PLC0415
+
+    subnets, blocks, named = list(subnet_ids), list(block_ids), list(space_ids)
+
+    async def spaces() -> set[Any]:
+        found = set(named)
+        found |= await _ipam_spaces_of(db, Subnet, subnets)
+        found |= await _ipam_spaces_of(db, IPBlock, blocks)
+        return found
+
+    wanted = await spaces()
+    if hold:
+        await _lock_ipam_keys(db, IPAM_HOLD_NS, wanted, exclusive=True)
+    if write_lock:
+        await lock_ipam_spaces(db, wanted)
+    await _lock_ipam_keys(db, IPAM_TREE_NS, wanted, exclusive=True)
+    if await spaces() - wanted:
+        raise HTTPException(
+            status_code=409, detail="It was moved to another IP space meanwhile; try again."
+        )
+
+
+async def require_live_target(db: AsyncSession, space_id: Any, block_id: Any = None) -> None:
+    """404 unless the space, and the block a new range goes under, are still live.
+
+    For a writer that read them before :func:`lock_ipam_spaces`: the wait can
+    last seconds, and a delete committed meanwhile would otherwise leave a live
+    row under a trashed block."""
+    from app.models.ipam import IPBlock, IPSpace  # noqa: PLC0415
+
+    space = select(IPSpace.id).where(IPSpace.id == space_id, IPSpace.deleted_at.is_(None))
+    if await db.scalar(space) is None:
+        raise HTTPException(status_code=404, detail="IP space not found")
+    if block_id is None:
+        return
+    block = select(IPBlock.id).where(
+        IPBlock.id == block_id, IPBlock.space_id == space_id, IPBlock.deleted_at.is_(None)
+    )
+    if await db.scalar(block) is None:
+        raise HTTPException(status_code=404, detail="Block not found in this space")
+
+
+async def claim_mirror_subnets[T](
+    db: AsyncSession,
+    space_id: Any,
+    desired: Sequence[T],
+    cidr_of: Callable[[T], str],
+    warnings: list[str],
+) -> list[T]:
+    """The space write lock for an integration mirror pass (#6273), never
+    waiting; call it before the pass reads the space's blocks and subnets.
+
+    A pass that has no new subnet to add takes nothing, so creates do not wait
+    on steady-state mirroring. One that has takes the lock to its commit, so it
+    cannot insert a twin of a subnet being created by hand. When the lock is
+    busy, the new subnets are left out of the returned list for the next pass."""
+    if not desired:
+        return list(desired)
+    have = {
+        str(n)
+        for (n,) in (
+            await db.execute(
+                text(
+                    "SELECT network FROM subnet "
+                    "WHERE space_id = CAST(:space_id AS uuid) AND deleted_at IS NULL"
+                ),
+                {"space_id": str(space_id)},
+            )
+        ).all()
+    }
+    new: set[str] = set()
+    for item in desired:
+        cidr = cidr_of(item)
+        if not cidr:
+            continue
+        try:
+            canonical = str(ipaddress.ip_network(cidr, strict=False))
+        except ValueError:
+            continue  # the pass reports it
+        if canonical not in have:
+            new.add(cidr)
+    if not new:
+        return list(desired)
+    if await db.scalar(
+        text("SELECT pg_try_advisory_xact_lock(:ns, :key)"),
+        {"ns": IPAM_SPACE_NS, "key": _space_key(space_id)},
+    ):
+        return list(desired)
+    logger.info("ipam_mirror_subnets_deferred", space_id=str(space_id), count=len(new))
+    warnings.append(
+        f"{len(new)} new subnet(s) deferred to the next pass: the IP space is being changed"
+    )
+    return [item for item in desired if cidr_of(item) not in new]
+
+
+#: Advisory-lock namespace of the per-group reservation gate (#6208), "DRSV".
+RESERVATION_GATE_NS = 0x44525356
+
+
+async def lock_reservation_gate(db: AsyncSession, group_id: Any, *, exclusive: bool) -> None:
+    """Step 0 (#6208): take the reservation gate of a DHCP server group, shared
+    (a reservation's create or edit, a DHCP import) or ``exclusive`` (a lease
+    pull), to the end of the transaction. Call it before
+    any row lock. A group with no id takes nothing."""
+    if group_id is None:
+        return
+    key = zlib.crc32(str(group_id).encode("utf-8"))
+    fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    await db.execute(
+        text(f"SELECT {fn}(:ns, :key)"),
+        {"ns": RESERVATION_GATE_NS, "key": key - 2**32 if key >= 2**31 else key},
+    )
+
+
+#: Advisory-lock namespace of a server group's names lock (#7485), "DNSN".
+DNS_GROUP_NAMES_NS = 0x444E534E
+
+
+async def lock_dns_group_names(
+    db: AsyncSession, group_ids: Iterable[Any], *, exclusive: bool
+) -> None:
+    """Take the names lock (#7485) of each server group in ``group_ids``, in
+    ascending key order, to the end of the transaction: ``exclusive`` to take
+    an ACL / TSIG key name away or to change which ACLs name each other,
+    shared to store a citation of one.
+
+    Call it before reading anything the check depends on, and before the
+    transaction's first row lock. Under READ COMMITTED every statement after it
+    sees what the previous holder committed; an object loaded earlier does not.
+    423 when the lock is not free within ``IPAM_SPACE_LOCK_TIMEOUT``."""
+    fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
+    async with _bounded_lock_wait(
+        db,
+        "Another change to this server group's zones, views, options, ACLs or TSIG "
+        "keys is still running. Try again shortly.",
+    ):
+        for key in sorted({str(g) for g in group_ids if g is not None}):
+            await db.execute(
+                text(f"SELECT {fn}(:ns, hashtext(:key))"),
+                {"ns": DNS_GROUP_NAMES_NS, "key": key},
+            )
 
 
 #: Advisory-lock namespace of the per-zone sync gate (#3724), "ZSYN".
@@ -217,6 +690,43 @@ async def lock_zone_gate(db: AsyncSession, zone_ids: Iterable[Any], *, exclusive
     fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
     for key in sorted({_zone_gate_key(z) for z in zone_ids if z is not None}):
         await db.execute(text(f"SELECT {fn}(:ns, :key)"), {"ns": ZONE_SYNC_GATE_NS, "key": key})
+
+
+#: Advisory-lock namespace of the per-subnet allocation gate (#6334), "BALC".
+SUBNET_ALLOCATION_NS = 0x42414C43
+
+
+async def lock_subnet_allocation(db: AsyncSession, *subnet_ids: Any) -> None:
+    """Take the allocation gate of each subnet (#6334), in ascending key order,
+    to the end of the transaction. Call it before any row lock. Two subnets
+    whose ids collide on the crc32 share a gate, which only costs a wait.
+    423 when a gate is not free within ``IPAM_SPACE_LOCK_TIMEOUT``."""
+    async with _bounded_lock_wait(db, _SUBNET_BUSY):
+        for key in _allocation_keys(subnet_ids):
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(:ns, :key)"),
+                {"ns": SUBNET_ALLOCATION_NS, "key": key},
+            )
+
+
+_SUBNET_BUSY = (
+    "Another allocation or bulk change in this subnet is still running. Try again shortly."
+)
+
+
+def _allocation_keys(subnet_ids: Iterable[Any]) -> list[int]:
+    keys = {zlib.crc32(str(s).encode("utf-8")) for s in subnet_ids}
+    return sorted(k - 2**32 if k >= 2**31 else k for k in keys)
+
+
+async def share_subnet_allocation(db: AsyncSession, *subnet_ids: Any) -> None:
+    """The allocation gates of :func:`lock_subnet_allocation`, shared (#6448)."""
+    async with _bounded_lock_wait(db, _SUBNET_BUSY):
+        for key in _allocation_keys(subnet_ids):
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock_shared(:ns, :key)"),
+                {"ns": SUBNET_ALLOCATION_NS, "key": key},
+            )
 
 
 #: Advisory-lock namespace of the provider zone-name gate (#3888), "DPZN".
@@ -281,6 +791,51 @@ async def lock_scope_gates(db: AsyncSession, scope_ids: Iterable[Any], *, exclus
     fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
     for key in sorted({_scope_gate_key(s) for s in scope_ids if s is not None}):
         await db.execute(text(f"SELECT {fn}(:ns, :key)"), {"ns": SCOPE_GATE_NS, "key": key})
+
+
+_SCOPE_BUSY = (
+    "Another change to this DHCP scope (a pool save, or an import) is still running. "
+    "Try again shortly."
+)
+
+
+async def lock_scope_for_pool_write(db: AsyncSession, scope_id: uuid.UUID) -> bool:
+    """For a request that creates or edits a pool of ``scope_id`` (#7483),
+    before it reads anything it checks the range against: the tree gate of the
+    scope's space, shared, then the scope's row, ``FOR NO KEY UPDATE``, both to
+    the end of the transaction. False when there is no live scope.
+
+    The tree gate keeps a split, resize or merge out, and the row lock a second
+    pool write (and an import's Overwrite), so the range and overlap checks see
+    what they committed. Read the scope, subnet and pools after it. A lease
+    batch and a reservation hold the row ``FOR KEY SHARE`` and are not held up.
+    423 when either is not free within ``IPAM_SPACE_LOCK_TIMEOUT``."""
+    from app.models.dhcp import DHCPScope  # noqa: PLC0415
+    from app.models.ipam import Subnet  # noqa: PLC0415
+
+    # Columns only: nothing read before the locks stays in the session.
+    space = (
+        select(Subnet.space_id)
+        .join(DHCPScope, DHCPScope.subnet_id == Subnet.id)
+        .where(DHCPScope.id == scope_id, DHCPScope.deleted_at.is_(None))
+    )
+    space_id = await db.scalar(space)
+    if space_id is None:
+        return False
+    await share_ipam_tree(db, [space_id])
+    row = (
+        select(DHCPScope.id)
+        .where(DHCPScope.id == scope_id, DHCPScope.deleted_at.is_(None))
+        .with_for_update(key_share=True)
+    )
+    async with _bounded_lock_wait(db, _SCOPE_BUSY):
+        if await db.scalar(row) is None:
+            return False
+    if await db.scalar(space) != space_id:
+        raise HTTPException(
+            status_code=409, detail="It was moved to another IP space meanwhile; try again."
+        )
+    return True
 
 
 #: Advisory-lock namespace of a new lease mirror's insert claim (#3789), "DMIR".
@@ -653,6 +1208,7 @@ async def lock_zones_for_addresses(
     zone_id: Any = None,
     ddns: bool = False,
     extra_zone_ids: Iterable[Any] = (),
+    large_delete: bool = False,
 ) -> None:
     """Lock, in one id-ordered pass, every zone the DNS syncs of a unit of
     work may write (:func:`zone_ids_for_addresses`).
@@ -671,6 +1227,13 @@ async def lock_zones_for_addresses(
         extra_zone_ids=extra_zone_ids,
     )
     if zones:
+        if large_delete:
+            # Before the rows, so a writer waiting for one finds the marker.
+            from app.services.dns.zone_delete_hold import (  # noqa: PLC0415
+                mark_zones_held_by_delete,
+            )
+
+            await mark_zones_held_by_delete(db, zones)
         await lock_zone_rows(db, zones)
 
 

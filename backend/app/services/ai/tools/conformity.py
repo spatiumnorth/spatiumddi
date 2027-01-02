@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.auth import User
 from app.models.conformity import ConformityPolicy, ConformityResult
 from app.services.ai.tools.base import register_tool
-from app.services.conformity.current import current_status_counts
+from app.services.conformity.current import current_results_page, current_status_counts
 
 
 class ListConformityPoliciesArgs(BaseModel):
@@ -107,6 +107,14 @@ class FindConformityResultsArgs(BaseModel):
         default=None,
         description="Filter by resource kind (``subnet`` / ``ip_address`` / ``platform`` / …).",
     )
+    current: bool = Field(
+        default=True,
+        description=(
+            "True (the default) = only what holds now: the most recent evaluation of each "
+            "ENABLED policy. False = the history: every evaluation ever, with failures that "
+            "were put right since and the results of disabled policies."
+        ),
+    )
     limit: int = Field(default=100, ge=1, le=500)
 
 
@@ -114,10 +122,13 @@ class FindConformityResultsArgs(BaseModel):
     name="find_conformity_results",
     permission=("read", "conformity"),
     description=(
-        "List recent conformity evaluation results — append-only "
-        "history of every (policy × resource × pass). Operator uses "
-        "this to answer 'which PCI subnets are failing right now?' "
-        "or 'show every failure in the last 24h'. Most recent first. "
+        "List conformity evaluation results per resource. By default the "
+        "CURRENT ones, failures first: the most recent evaluation of each "
+        "enabled policy, the same rows ``get_conformity_summary`` counts. "
+        "Operator uses this to answer 'which PCI subnets are failing right "
+        "now?'. With ``current=false`` it lists the append-only history of "
+        "every (policy × resource × pass), most recent first: 'show every "
+        "failure in the last 24h', 'when did this subnet start to fail?'. "
         "Read-only."
     ),
     args_model=FindConformityResultsArgs,
@@ -127,15 +138,24 @@ class FindConformityResultsArgs(BaseModel):
 async def find_conformity_results(
     db: AsyncSession, user: User, args: FindConformityResultsArgs
 ) -> list[dict[str, Any]]:
-    stmt = select(ConformityResult)
-    if args.policy_id:
-        stmt = stmt.where(ConformityResult.policy_id == args.policy_id)
-    if args.status:
-        stmt = stmt.where(ConformityResult.status == args.status)
-    if args.resource_kind:
-        stmt = stmt.where(ConformityResult.resource_kind == args.resource_kind)
-    stmt = stmt.order_by(ConformityResult.evaluated_at.desc()).limit(args.limit)
-    rows = (await db.execute(stmt)).scalars().all()
+    if args.current:
+        rows, _ = await current_results_page(
+            db,
+            policy_id=args.policy_id,
+            status=args.status,
+            resource_kind=args.resource_kind,
+            limit=args.limit,
+        )
+    else:
+        stmt = select(ConformityResult)
+        if args.policy_id:
+            stmt = stmt.where(ConformityResult.policy_id == args.policy_id)
+        if args.status:
+            stmt = stmt.where(ConformityResult.status == args.status)
+        if args.resource_kind:
+            stmt = stmt.where(ConformityResult.resource_kind == args.resource_kind)
+        stmt = stmt.order_by(ConformityResult.evaluated_at.desc()).limit(args.limit)
+        rows = list((await db.execute(stmt)).scalars().all())
     return [
         {
             "id": str(r.id),
@@ -170,8 +190,8 @@ class GetConformitySummaryArgs(BaseModel):
         "evaluation pass of each ENABLED policy, one result per "
         "resource — targets deleted or moved out of scope since are "
         "not in that pass, and disabled policies contribute no "
-        "results. Same numbers as the Conformity dashboard. For "
-        "per-resource history, query ``find_conformity_results``. "
+        "results. Same numbers as the Conformity dashboard. For the "
+        "resources behind them, query ``find_conformity_results``. "
         "Read-only."
     ),
     args_model=GetConformitySummaryArgs,

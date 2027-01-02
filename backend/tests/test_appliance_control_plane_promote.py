@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import encrypt_str
@@ -244,6 +245,148 @@ async def test_demote_even_remaining_refused(db_session: AsyncSession, client: A
         json={"appliance_ids": [str(m1.id)]},
         headers=_hdr(token),
     )
+    assert resp.status_code == 422
+    assert "ODD" in resp.text
+
+
+async def _set_sync(db: AsyncSession, **kw: object) -> None:
+    from app.models.settings import PlatformSettings
+
+    row = await db.get(PlatformSettings, 1)
+    if row is None:
+        row = PlatformSettings(id=1)
+        db.add(row)
+    row.postgres_synchronous = {
+        "enabled": True,
+        "method": "any",
+        "number": 1,
+        "data_durability": "required",
+    } | kw
+    await db.flush()
+
+
+async def _three_node_demote(
+    db: AsyncSession, client: AsyncClient, n_demote: int
+) -> tuple[object, list[Appliance]]:
+    token = await _admin(db)
+    seed = await _seed(db)
+    now = datetime.now(UTC)
+    seed.last_seen_at = now
+    members = [
+        await _appliance(db, f"m{i}", cluster_role=CLUSTER_ROLE_MEMBER, last_seen_at=now)
+        for i in range(2)
+    ]
+    await db.commit()
+    resp = await client.post(
+        "/api/v1/appliance/fleet/control-plane/demote",
+        json={"appliance_ids": [str(m.id) for m in members[:n_demote]]},
+        headers=_hdr(token),
+    )
+    return resp, members
+
+
+async def test_demote_below_sync_replicas_refused_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """#1261 — 3 -> 1 with synchronous replication on (number 1) would leave
+    CloudNativePG unable to shrink (its webhook wants number < instances) and,
+    with ``required``, every commit waiting on a standby that is gone."""
+    await _set_sync(db_session)
+    resp, members = await _three_node_demote(db_session, client, 2)
+    assert resp.status_code == 422, resp.text
+    assert "synchronous" in resp.text and "at least 2 members" in resp.text
+    await db_session.refresh(members[0])
+    assert members[0].desired_cluster_role != "none"
+
+
+async def test_demote_preferred_sync_allowed_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """``preferred`` is not refused: the supervisor lowers the block as soon
+    as the demote is accepted (``control_plane_size_target``), so 3 -> 1 is
+    allowed."""
+    await _set_sync(db_session, data_durability="preferred")
+    resp, _ = await _three_node_demote(db_session, client, 2)
+    assert resp.status_code == 200, resp.text
+
+
+async def test_demote_wakes_the_seed_and_the_leavers_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """The seed's heartbeat long-poll returns at once with the demote's target
+    (the lowering no longer waits for its next ~30 s tick), and so do the
+    leavers' (each lowers the block before it leaves)."""
+    from unittest.mock import AsyncMock, patch
+
+    from app.api.v1.appliance import supervisor as sup
+    from app.core.agent_wake import appliance_channel
+
+    await _set_sync(db_session, data_durability="preferred")
+    wake = AsyncMock()
+    with patch.object(sup, "publish_wake", new=wake):
+        resp, members = await _three_node_demote(db_session, client, 2)
+    assert resp.status_code == 200, resp.text
+    seed_id = (
+        await db_session.execute(
+            select(Appliance.id).where(Appliance.cluster_role == CLUSTER_ROLE_PRIMARY)
+        )
+    ).scalar_one()
+    wake.assert_awaited_once()
+    assert set(wake.await_args.args) == {
+        appliance_channel(i) for i in (seed_id, members[0].id, members[1].id)
+    }
+
+
+async def test_refused_demote_wakes_nothing_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from app.api.v1.appliance import supervisor as sup
+
+    await _set_sync(db_session)  # required: 3 -> 1 is refused
+    wake = AsyncMock()
+    with patch.object(sup, "publish_wake", new=wake):
+        resp, _ = await _three_node_demote(db_session, client, 2)
+    assert resp.status_code == 422
+    wake.assert_not_awaited()
+
+
+async def test_demote_required_sync_five_to_three_allowed_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """5 -> 3 keeps number + 1 members for number 2, so it is not refused."""
+    await _set_sync(db_session, number=2)
+    token = await _admin(db_session)
+    seed = await _seed(db_session)
+    now = datetime.now(UTC)
+    seed.last_seen_at = now
+    ms = [
+        await _appliance(db_session, f"x{i}", cluster_role=CLUSTER_ROLE_MEMBER, last_seen_at=now)
+        for i in range(4)
+    ]
+    await db_session.commit()
+    resp = await client.post(
+        "/api/v1/appliance/fleet/control-plane/demote",
+        json={"appliance_ids": [str(m.id) for m in ms[:2]]},
+        headers=_hdr(token),
+    )
+    assert resp.status_code == 200, resp.text
+
+
+async def test_demote_above_sync_replicas_allowed_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    await _set_sync(db_session, enabled=False)
+    resp, _ = await _three_node_demote(db_session, client, 2)
+    assert resp.status_code == 200, resp.text
+
+
+async def test_demote_even_rule_still_first_with_sync_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    await _set_sync(db_session)
+    resp, _ = await _three_node_demote(db_session, client, 1)
     assert resp.status_code == 422
     assert "ODD" in resp.text
 
@@ -746,6 +889,37 @@ async def test_etcd_snapshots_lists_seed_inventory(
     assert body["seed_hostname"] == "seed"
     assert len(body["snapshots"]) == 1
     assert body["snapshots"][0]["name"] == "on-demand-seed-1700000000"
+
+
+async def test_etcd_snapshot_sizes_are_kubernetes_quantities_7066(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    token = await _admin(db_session)
+    seed = await _seed(db_session)
+    seed.last_seen_at = datetime.now(UTC)
+    sizes: dict[str, object] = {
+        "20820k": 20_820_000,
+        "12M": 12_000_000,
+        "2G": 2_000_000_000,
+        "1T": 10**12,
+        "4Ki": 4096,
+        "3Mi": 3 * 1024**2,
+        "1Gi": 1024**3,
+        "1Ti": 1024**4,
+        "8273952": 8_273_952,
+        "2e7": 20_000_000,
+        "1234567": 1_234_567,
+        "lots": None,
+        "inf": None,
+        "": None,
+    }
+    seed.etcd_snapshots = [{"name": text, "size": text} for text in sizes]
+    seed.etcd_snapshots += [{"name": "number", "size": 5}, {"name": "none"}]
+    await db_session.commit()
+    resp = await client.get(_SNAP_URL, headers=_hdr(token))
+    assert resp.status_code == 200, resp.text
+    got = {s["name"]: s["size"] for s in resp.json()["snapshots"]}
+    assert got == {**sizes, "number": 5, "none": None}
 
 
 async def test_restore_stamps_desired_snapshot(

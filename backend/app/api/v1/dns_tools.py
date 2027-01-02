@@ -13,24 +13,33 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
+from typing import Annotated
 
 import dns.asyncresolver
 import dns.exception
 import dns.name
 import dns.resolver
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser
 from app.api.token_binding import honours_token_binding
 from app.core.permissions import require_route_types
+from app.db import get_db
 from app.services.api_token_scopes import token_write
-from app.services.nettools.schemas import assert_target_allowed
+from app.services.dns.simulate import Simulation, SimulationError, simulate_query
+from app.services.nettools.schemas import assert_resolver_ip
 
 # Route templates relative to the ``/dns`` mount, as the DNS router's map.
 _DNS_TOOLS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /tools/propagation-check": ("dns_record",),
     "GET /tools/default-resolvers": ("dns_record",),
+    # #4726: reads the group's views + ACLs, zones, records and blocklists; the
+    # response names blocklist rules, which ``dns_blocklist`` read gates
+    # everywhere else.
+    "GET /tools/simulate": ("dns_group", "dns_zone", "dns_record", "dns_blocklist"),
 }
 _DNS_TOOLS_GATE = require_route_types(_DNS_TOOLS_ROUTE_TYPES, "/dns")
 
@@ -55,6 +64,8 @@ DEFAULT_RESOLVERS: list[dict[str, str]] = [
 # an ad-hoc query tool aren't asking for OPENPGPKEY.
 _VALID_RECORD_TYPES: frozenset[str] = frozenset(
     {"A", "AAAA", "CNAME", "MX", "TXT", "NS", "SOA", "PTR", "SRV", "CAA", "TLSA"}
+    # The rest of what the record form offers (#6560).
+    | {"SSHFP", "NAPTR", "LOC", "SVCB", "HTTPS", "DNAME"}
 )
 
 
@@ -96,7 +107,7 @@ class PropagationCheckRequest(BaseModel):
         """
         if v is None:
             return v
-        return [assert_target_allowed(entry.strip()) for entry in v]
+        return [assert_resolver_ip(entry.strip()) for entry in v]
 
     @field_validator("record_type")
     @classmethod
@@ -112,7 +123,8 @@ class PropagationCheckRequest(BaseModel):
 class ResolverResult(BaseModel):
     resolver: str  # e.g. "1.1.1.1" — the IP that was queried
     name: str | None = None  # display name from the curated list, if known
-    status: str  # "ok" | "nxdomain" | "timeout" | "error"
+    # "nodata": the name exists and has no record of the asked type (#6560).
+    status: str  # "ok" | "nodata" | "nxdomain" | "timeout" | "error"
     rtt_ms: float | None = None
     answers: list[str] = []  # rendered RDATA strings
     error: str | None = None
@@ -151,7 +163,7 @@ async def _query_one(
             return ResolverResult(
                 resolver=resolver_ip,
                 name=display_name,
-                status="nxdomain",
+                status="nodata",
                 rtt_ms=rtt_ms,
                 answers=[],
             )
@@ -199,7 +211,6 @@ async def _query_one(
 
 
 @router.post("/propagation-check", response_model=PropagationCheckResult)
-@honours_token_binding
 @token_write("Sends DNS queries to public resolvers (outbound)")
 async def propagation_check(
     body: PropagationCheckRequest, current_user: CurrentUser
@@ -208,8 +219,11 @@ async def propagation_check(
 
     Surfaces propagation drift after a record edit — Cloudflare and
     Google often serve different versions during the TTL window after
-    a change. Returns per-resolver status (ok / nxdomain / timeout /
-    error), RTT, and the answer RDATA. All queries fire in parallel.
+    a change. Returns per-resolver status (ok / nodata / nxdomain /
+    timeout / error), RTT, and the answer RDATA. All queries fire in parallel.
+
+    A token bound to subnets or zones is refused: the name and the resolvers
+    are the caller's to choose, so the answer cannot be held to the binding.
     """
     # Resolve which resolver list to query. When the operator passes an
     # explicit list, we honour it; otherwise default to the curated set.
@@ -250,3 +264,38 @@ async def list_default_resolvers(
     request returns, so the user sees what's about to happen.
     """
     return DEFAULT_RESOLVERS
+
+
+@router.get("/simulate", response_model=Simulation)
+async def simulate_dns_query(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    current_user: CurrentUser,
+    client_ip: Annotated[str, Query(min_length=2, max_length=45)],
+    name: Annotated[str, Query(min_length=1, max_length=253)],
+    record_type: Annotated[str, Query(max_length=10)] = "A",
+    group_id: uuid.UUID | None = None,
+    tsig_key: Annotated[str | None, Query(max_length=255)] = None,
+    destination_ip: Annotated[str | None, Query(max_length=45)] = None,
+) -> Simulation:
+    """What does this client see? (#4726)
+
+    Works out, from the control plane's configuration alone, which view the
+    client lands in, which response-policy rule acts first, and the answer the
+    group would give. Sends no query: it is safe to run against production.
+    ``group_id`` may be left out when there is exactly one server group.
+    """
+    # A resource-bound token is refused before this point (the route does not
+    # declare it honours the binding), so no per-zone narrowing is needed.
+    del current_user
+    try:
+        return await simulate_query(
+            db,
+            group_id=group_id,
+            client_ip=client_ip,
+            qname=name,
+            qtype=record_type,
+            tsig_key=tsig_key,
+            destination_ip=destination_ip,
+        )
+    except SimulationError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc

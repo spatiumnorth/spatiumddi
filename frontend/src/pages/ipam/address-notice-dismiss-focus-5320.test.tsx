@@ -134,7 +134,9 @@ describe("address list notices (#5320)", () => {
     await open();
     answer("ipamApi", "updateAddress", refused("mac_address is required"));
     const user = userEvent.setup();
-    await user.click(screen.getAllByTitle("Click to change status")[0]);
+    await user.click(
+      screen.getAllByTitle(/^Click to pick a different status/)[0],
+    );
     await user.selectOptions(screen.getByLabelText("Status"), "static_dhcp");
     await dismissKeepsFocus("Dismiss error", /mac_address is required/);
   });
@@ -143,7 +145,7 @@ describe("address list notices (#5320)", () => {
     await open();
     answer("ipamApi", "updateAddress", refused("Restore refused"));
     const user = userEvent.setup();
-    await user.click(screen.getByTitle("Restore (mark as allocated)"));
+    await user.click(screen.getByLabelText("Restore (mark as allocated)"));
     await dismissKeepsFocus("Dismiss", /Restore refused/);
   });
 });

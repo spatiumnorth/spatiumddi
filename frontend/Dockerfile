@@ -10,12 +10,6 @@
 # was the failure mode on the 2026.04.22-1 release build.
 FROM --platform=$BUILDPLATFORM node:24.22.2-alpine AS builder
 
-# Release-pipeline version stamp. The release workflow passes the git
-# tag (e.g. ``2026.04.22-1``); local builds default to ``dev`` so
-# unversioned images are obvious in the sidebar.
-ARG VITE_APP_VERSION=dev
-ENV VITE_APP_VERSION=${VITE_APP_VERSION}
-
 WORKDIR /app
 
 # The build context is the REPO ROOT (not ``frontend/``): the About page serves
@@ -35,7 +29,7 @@ RUN npm run build
 
 
 # ── Stage 2: serve via nginx ──────────────────────────────────────────────────
-FROM nginx:1.31.10-alpine AS runtime
+FROM nginx:1.31.11-alpine AS runtime
 
 # Refresh the Alpine package set against the current index before copying
 # anything in. The nginx-alpine tag is rebuilt on nginx's cadence, not on

@@ -14,6 +14,7 @@ import {
   type BACnetDeviceUpdate,
   type BACnetSegmentation,
 } from "@/lib/api";
+import { readWholeNumber } from "@/lib/wholeNumber";
 import { HeaderButton } from "@/components/ui/header-button";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
@@ -252,6 +253,7 @@ export function BACnetDevicesPage() {
               <Pager
                 page={page}
                 total={total}
+                answered={devicesQ.data !== undefined && !devicesQ.isFetching}
                 pageSize={PAGE_SIZE}
                 onChange={setPage}
               />
@@ -614,23 +616,26 @@ function DeviceModal({
       setError(formatApiError(e, "Failed to suggest a device instance")),
   });
 
-  const numOrNull = (v: string): number | null =>
-    v.trim() === "" ? null : Number(v.trim());
-
   const mut = useMutation({
     mutationFn: () => {
       const shared = {
-        vendor_id: numOrNull(vendorId),
+        vendor_id: readWholeNumber("Vendor ID", vendorId, 0, 65535),
         vendor_name: vendorName,
         device_name: deviceName,
         model_name: modelName,
         firmware_rev: firmware,
         location,
-        max_apdu: numOrNull(maxApdu),
+        max_apdu: readWholeNumber("Max APDU", maxApdu, 50, 65535),
         segmentation_supported: (segmentation ||
           null) as BACnetSegmentation | null,
-        network_number: numOrNull(networkNumber),
-        udp_port: Number(udpPort.trim() || BACNET_DEFAULT_PORT),
+        network_number: readWholeNumber(
+          "BACnet network number",
+          networkNumber,
+          1,
+          65534,
+        ),
+        udp_port:
+          readWholeNumber("UDP port", udpPort, 1, 65535) ?? BACNET_DEFAULT_PORT,
         is_bbmd: isBbmd,
         is_foreign_device: isForeign,
         seen_via: seenVia as BACnetDeviceSource,

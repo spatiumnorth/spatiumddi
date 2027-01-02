@@ -30,6 +30,7 @@ import {
   type BlockRevealResult,
   type BlockUnifiAuthKind,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import {
   handleApprovalQueued,
   APPROVAL_QUEUED_MESSAGE,
@@ -108,6 +109,11 @@ export function BlockSyncPage() {
     for (const t of targets) m.set(t.target_id, t.name);
     return m;
   }, [targets]);
+
+  // Where a lift leaves the value: the device had it before the block (#6991).
+  const olderOn = (liftTarget?.pushes ?? [])
+    .filter((p) => p.there_before)
+    .map((p) => targetNames.get(p.target_id) ?? p.target_kind);
 
   function invalidateAll() {
     qc.invalidateQueries({ queryKey: ["block-sync"] });
@@ -528,6 +534,13 @@ export function BlockSyncPage() {
             <span className="font-mono">{liftTarget?.value}</span>? This
             disables it and pushes the removal to every target it landed on. The
             row is kept (disabled) as audit history.
+            {olderOn.length > 0 && (
+              <>
+                {" "}
+                It stays blocked on {olderOn.join(", ")}, where it was blocked
+                before this block was made.
+              </>
+            )}
           </>
         }
         tone="destructive"
@@ -1055,7 +1068,6 @@ function NewBlockModal({
   const [value, setValue] = useState("");
   const [reason, setReason] = useState("quarantine");
   const [description, setDescription] = useState("");
-  const [diff, setDiff] = useState<BlockTargetDiff[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   function body() {
@@ -1067,13 +1079,26 @@ function NewBlockModal({
     };
   }
 
+  // #6913 — the preview is about one kind and value only.
+  const [preview, beginPreview] = usePreviewResult<
+    { kind: BlockKind; value: string },
+    BlockTargetDiff[]
+  >({ kind, value: value.trim() });
+  const diff = preview?.value ?? null;
+
   const previewMut = useMutation({
-    mutationFn: () => blockSyncApi.previewBlock(body()),
-    onSuccess: (d) => {
-      setDiff(d);
-      setError(null);
+    mutationFn: (
+      req: PreviewRequest<
+        { kind: BlockKind; value: string },
+        BlockTargetDiff[]
+      >,
+    ) => blockSyncApi.previewBlock({ ...body(), ...req.settings }),
+    onSuccess: (d, req) => {
+      if (req.accept(d)) setError(null);
     },
-    onError: (e) => setError(errMsg(e, "Preview failed")),
+    onError: (e, req) => {
+      if (req.current()) setError(errMsg(e, "Preview failed"));
+    },
   });
 
   const createMut = useMutation({
@@ -1102,7 +1127,6 @@ function NewBlockModal({
               value={kind}
               onChange={(e) => {
                 setKind(e.target.value as BlockKind);
-                setDiff(null);
               }}
             >
               <option value="ip">IP address</option>
@@ -1115,7 +1139,6 @@ function NewBlockModal({
               value={value}
               onChange={(e) => {
                 setValue(e.target.value);
-                setDiff(null);
               }}
               placeholder={kind === "ip" ? "192.0.2.10" : "aa:bb:cc:dd:ee:ff"}
             />
@@ -1148,7 +1171,7 @@ function NewBlockModal({
             </span>
             <button
               type="button"
-              onClick={() => previewMut.mutate()}
+              onClick={() => previewMut.mutate(beginPreview())}
               disabled={!value.trim() || previewMut.isPending}
               className="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs hover:bg-muted disabled:opacity-40"
             >

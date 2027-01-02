@@ -112,11 +112,12 @@ spec:
 
   # #2878: how long an instance's smart shutdown may turn new connections
   # away before the instance manager fast-shuts it. One instance has no
-  # replica to switch to, so a spec change that rolls it (the Postgres
-  # limit a demote to one node moves, #2156) restarts it in place, and
-  # CNPG's default 180 s was the whole outage: the services' pooled
-  # sessions never end on their own. Rendered at every instance count, so
-  # a Cluster already carries it when a demote leaves it one instance.
+  # replica to switch to, so a spec change that rolls it (a release that
+  # changes a parameter, a limit re-sized to the node's new RAM) restarts
+  # it in place, and CNPG's default 180 s was the whole outage: the
+  # services' pooled sessions never end on their own. Rendered at every
+  # instance count, so a Cluster already carries it when a demote leaves
+  # it one instance.
   smartShutdownTimeout: {{ .Values.postgresql.cnpg.smartShutdownTimeout }}
   {{- if .Values.postgresql.cnpg.nodeLocalApiServer.enabled }}
 
@@ -144,6 +145,35 @@ spec:
       {{- $_ := set $params "max_connections" (include "spatiumddi.postgresMaxConnections" . | trim) }}
       {{- end }}
       {{- toYaml $params | nindent 6 }}
+    {{- $sync := .Values.postgresql.cnpg.synchronous | default dict }}
+    {{- if $sync.enabled }}
+    {{- /* #1261: opt-in synchronous replication. ``number`` standbys must
+           confirm each commit, so it has to leave at least the primary out
+           of the count: number >= instances can never be satisfied and
+           would block every write under ``required``. */}}
+    {{- if lt (int .Values.postgresql.cnpg.instances) 2 }}
+    {{- fail "postgresql.cnpg.synchronous.enabled needs postgresql.cnpg.instances >= 2: a single instance has no replica to confirm a commit" }}
+    {{- end }}
+    {{- $num := int ($sync.number | default 1) }}
+    {{- if or (lt $num 1) (ge $num (int .Values.postgresql.cnpg.instances)) }}
+    {{- fail (printf "postgresql.cnpg.synchronous.number must be between 1 and instances-1 (%d), got %d" (sub (int .Values.postgresql.cnpg.instances) 1 | int) $num) }}
+    {{- end }}
+    {{- $method := $sync.method | default "any" }}
+    {{- if not (has $method (list "any" "first")) }}
+    {{- fail (printf "postgresql.cnpg.synchronous.method must be any or first, got %q" $method) }}
+    {{- end }}
+    {{- $dur := $sync.dataDurability | default "required" }}
+    {{- if not (has $dur (list "required" "preferred")) }}
+    {{- fail (printf "postgresql.cnpg.synchronous.dataDurability must be required or preferred, got %q" $dur) }}
+    {{- end }}
+    # #1261 — synchronous replication (CNPG spec.postgresql.synchronous,
+    # operator 1.25+). ``required`` blocks writes when too few sync replicas
+    # are available; ``preferred`` drops to async instead.
+    synchronous:
+      method: {{ $method }}
+      number: {{ $num }}
+      dataDurability: {{ $dur }}
+    {{- end }}
 
   bootstrap:
     initdb:
@@ -158,12 +188,14 @@ spec:
   # which only fires on first bootstrap), so both grants below reach
   # installs that predate them. CNPG also reverts a hand-run GRANT.
   #
-  # createdb (#702): restore-verification drills create a throwaway
-  # ``spatiumddi_drill_*`` database, replay the newest backup archive
-  # into it, assert, and drop it again. ``initdb.owner`` is a plain
-  # LOGIN role with no CREATEDB and ``enableSuperuserAccess`` is off,
-  # so without it every drill dies at "permission denied to create
-  # database". Withhold with ``postgresql.cnpg.appRoleCreateDb: false``.
+  # createdb + createrole (#702): restore-verification drills create a
+  # throwaway ``spatiumddi_drill_*`` database and a role of the same name
+  # that owns it and nothing else, replay the newest backup archive as
+  # that role, assert, and drop both. ``initdb.owner`` is a plain LOGIN
+  # role with neither right and ``enableSuperuserAccess`` is off, so
+  # without them no drill runs. CREATEROLE on PostgreSQL 16 reaches only
+  # the roles this one creates. Withhold both with
+  # ``postgresql.cnpg.appRoleCreateDb: false``.
   #
   # pg_monitor (#4610): the rolling-upgrade preflight and the Cluster
   # screen read ``pg_stat_replication`` as this role, and Postgres hides
@@ -179,6 +211,7 @@ spec:
         login: true
         {{- if .Values.postgresql.cnpg.appRoleCreateDb }}
         createdb: true
+        createrole: true
         {{- end }}
         {{- if .Values.postgresql.cnpg.appRoleMonitor }}
         inRoles:

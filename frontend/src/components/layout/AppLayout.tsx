@@ -6,9 +6,11 @@ import { Sidebar } from "./Sidebar";
 import { Header } from "./Header";
 import { DemoBanner } from "./DemoBanner";
 import { EnvironmentBanner } from "./EnvironmentBanner";
+import { ForwardingFailureBanner } from "./ForwardingFailureBanner";
 import { MaintenanceBanner } from "./MaintenanceBanner";
 import { MaintenanceModeBanner } from "./MaintenanceModeBanner";
 import { SetupBanner } from "./SetupBanner";
+import { UnreadableSecretsBanner } from "./UnreadableSecretsBanner";
 import { IdleLogout } from "./IdleLogout";
 import { CopilotButton } from "@/components/copilot/CopilotButton";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
@@ -45,6 +47,8 @@ export function AppLayout() {
         <SetupBanner />
         <MaintenanceBanner />
         <MaintenanceModeBanner />
+        <ForwardingFailureBanner />
+        <UnreadableSecretsBanner />
         <Header
           onMobileMenu={() => setMobileOpen(true)}
           mobileNavOpen={mobileOpen}

@@ -1,4 +1,4 @@
-"""Supervisor — starts gobgpd, then runs sync + RIB-poll + heartbeat threads.
+"""Supervisor — starts gobgpd, then runs sync + RIB-poll + heartbeat + BMP threads.
 
 Mirrors the DNS agent's ``supervisor.py``: the Python agent process owns
 the daemon subprocess directly (``gobgp.start_daemon`` — there is exactly
@@ -12,18 +12,20 @@ last-known-good on-disk config (non-negotiable #5).
 
 from __future__ import annotations
 
-import signal
+import subprocess
 import sys
 import threading
-import time
+from contextlib import suppress
 
 import structlog
 
 from . import gobgp
+from .bmp.station import BMPStation
 from .bootstrap import ensure_token
 from .config import AgentConfig
 from .heartbeat import HeartbeatClient
 from .rib import RibPoller
+from .stop_signal import StopSignal
 from .sync import SyncLoop
 
 log = structlog.get_logger(__name__)
@@ -60,32 +62,26 @@ def run(cfg: AgentConfig) -> int:
 
     heartbeat = HeartbeatClient(cfg, token_ref)
     rib = RibPoller(cfg, token_ref, heartbeat)
-    syncer = SyncLoop(cfg, token_ref, heartbeat, rib, proc)
+    # #4625 — listens only while the bundle names a BMP router. Built before
+    # the sync loop, whose cached-bundle preload hands it the allow list.
+    bmp = BMPStation(cfg, token_ref)
+    syncer = SyncLoop(cfg, token_ref, heartbeat, rib, proc, bmp=bmp)
 
     threads = [
         threading.Thread(target=syncer.run, name="sync", daemon=True),
         threading.Thread(target=rib.run, name="rib-poll", daemon=True),
         threading.Thread(target=heartbeat.run, name="heartbeat", daemon=True),
+        threading.Thread(target=bmp.run, name="bmp", daemon=True),
     ]
     for t in threads:
         t.start()
 
-    stopping = threading.Event()
+    # #6687: the handler only leaves a note. Everything a stop needs is done
+    # below, once the loop has seen it.
+    stopping = StopSignal()
+    stopping.install()
 
-    def _sig(_signum, _frame):  # noqa: ANN001
-        log.info("lg_agent_signal_received")
-        stopping.set()
-        heartbeat.stop()
-        syncer.stop()
-        rib.stop()
-        if gobgp.daemon_running(proc):
-            proc.terminate()
-
-    signal.signal(signal.SIGTERM, _sig)
-    signal.signal(signal.SIGINT, _sig)
-
-    while not stopping.is_set():
-        time.sleep(1.0)
+    while not stopping.wait(1.0):
         if not gobgp.daemon_running(proc):
             log.error("lg_gobgpd_exited")
             return 2
@@ -96,6 +92,18 @@ def run(cfg: AgentConfig) -> int:
         if dead:
             log.error("lg_agent_thread_died", threads=dead)
             return 2
+
+    log.info("lg_agent_signal_received")
+    heartbeat.stop()
+    syncer.stop()
+    rib.stop()
+    bmp.stop()
+    if gobgp.daemon_running(proc):
+        proc.terminate()
+        # The container ends with this process, and gobgpd with it: give it the
+        # moment it needs to close its sessions.
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=1.0)
 
     log.info("lg_agent_exiting")
     return 0

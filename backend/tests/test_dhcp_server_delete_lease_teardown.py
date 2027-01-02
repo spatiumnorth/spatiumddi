@@ -5,6 +5,9 @@ rows and strand the ``status="dhcp"`` / ``auto_from_lease`` mirrors (and their
 DDNS records) with nothing left to drive the expiry sweep. An HA peer that
 still holds the lease must keep the shared mirror; already-stranded rows are
 healed by the orphan sweep.
+
+The delete marks the server and a worker does this (#6977), so it is done for
+every lease, however many there are.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer, DHCPServerGroup
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from tests.test_appliance_delete_dependents import finish_removals
 
 
 async def _token(db: AsyncSession) -> dict[str, str]:
@@ -128,7 +132,8 @@ async def test_server_delete_frees_mirrors_and_retracts_ddns(
     await db_session.commit()
 
     resp = await client.delete(f"/api/v1/dhcp/servers/{srv.id}", headers=headers)
-    assert resp.status_code == 204, resp.text
+    assert resp.status_code == 202, resp.text
+    await finish_removals(db_session)
 
     assert await _addrs(db_session, sid) == set()
     assert sorted(revoked) == ["10.77.1.10", "10.77.1.11"]
@@ -149,7 +154,8 @@ async def test_server_delete_spares_mirror_an_ha_peer_still_holds(
     await db_session.commit()
 
     resp = await client.delete(f"/api/v1/dhcp/servers/{a.id}", headers=headers)
-    assert resp.status_code == 204, resp.text
+    assert resp.status_code == 202, resp.text
+    await finish_removals(db_session)
 
     assert await _addrs(db_session, sid) == {"10.77.1.20"}
     assert revoked == ["10.77.1.21"]
@@ -192,77 +198,3 @@ async def test_orphan_sweep_heals_already_stranded_mirrors(
     assert freed == 1
     assert revoked == ["10.77.1.30"]
     assert await _addrs(db_session, sid) == {"10.77.1.31", "10.77.1.32", "10.77.1.33"}
-
-
-@pytest.mark.asyncio
-async def test_inline_teardown_is_capped_and_sweep_heals_the_rest(
-    db_session: AsyncSession, revoked: list[str]
-) -> None:
-    """Request time is bounded: past the cap the sweep finishes the job."""
-    from app.services.dhcp.lease_cleanup import (
-        delete_leases_for_server,
-        sweep_orphaned_lease_mirrors,
-    )
-
-    subnet, scope, (srv,) = await _world(db_session)
-    sid, subid = srv.id, subnet.id
-    for i in range(5):
-        await _lease(db_session, srv, scope, f"10.77.1.{10 + i}", subnet=subnet)
-    removed, _ = await delete_leases_for_server(db_session, sid, max_leases=2)
-    assert removed == 2
-    assert len(await _addrs(db_session, subid)) == 3
-    # Cascade drops the remaining lease rows; backdate sightings past the grace.
-    old = datetime.now(UTC) - timedelta(hours=3)
-    for row in (
-        await db_session.execute(select(IPAddress).where(IPAddress.subnet_id == subid))
-    ).scalars():
-        row.last_seen_at = old
-    await db_session.delete(await db_session.get(DHCPServer, sid))
-    await db_session.flush()
-    assert await sweep_orphaned_lease_mirrors(db_session) == 3
-    assert await _addrs(db_session, subid) == set()
-
-
-@pytest.mark.asyncio
-async def test_inline_teardown_stops_at_the_deadline(
-    db_session: AsyncSession, revoked: list[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#2338 case 6 — with DDNS on a teardown costs ~100 ms, so the count cap
-    alone ran a 1,600-lease delete past the proxy timeout. Time bounds it."""
-    from app.services.dhcp import lease_cleanup as lc
-
-    subnet, scope, (srv,) = await _world(db_session)
-    sid, subid = srv.id, subnet.id
-    for i in range(6):
-        await _lease(db_session, srv, scope, f"10.77.1.{10 + i}", subnet=subnet)
-
-    clock = {"t": 0.0}
-    real_purge = lc.purge_lease
-
-    async def _slow_purge(*a, **kw):  # type: ignore[no-untyped-def]
-        clock["t"] += 10.0  # each teardown "costs" 10 s
-        return await real_purge(*a, **kw)
-
-    monkeypatch.setattr(lc, "purge_lease", _slow_purge)
-    monkeypatch.setattr(lc.time, "monotonic", lambda: clock["t"])
-
-    removed, mirrors = await lc.delete_leases_for_server(db_session, sid, deadline_s=25.0)
-    # t=0 start; checks at 0, 10, 20 pass; 30 >= 25 stops: 3 torn down.
-    assert removed == 3
-    assert mirrors == 3
-    assert len(await _addrs(db_session, subid)) == 3  # rest left for the sweep
-
-
-@pytest.mark.asyncio
-async def test_teardown_under_deadline_is_not_capped(
-    db_session: AsyncSession, revoked: list[str]
-) -> None:
-    from app.services.dhcp.lease_cleanup import delete_leases_for_server
-
-    subnet, scope, (srv,) = await _world(db_session)
-    sid, subid = srv.id, subnet.id
-    for i in range(3):
-        await _lease(db_session, srv, scope, f"10.77.1.{10 + i}", subnet=subnet)
-    removed, _ = await delete_leases_for_server(db_session, sid)
-    assert removed == 3
-    assert await _addrs(db_session, subid) == set()

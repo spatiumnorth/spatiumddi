@@ -7,13 +7,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 
@@ -37,7 +31,7 @@ vi.mock("@/lib/api", async () => {
       listPolicies: () => m.policies(),
       summary: vi.fn().mockResolvedValue(null),
       listCheckKinds: vi.fn().mockResolvedValue([]),
-      listResults: vi.fn().mockResolvedValue([]),
+      listResults: vi.fn().mockResolvedValue({ items: [], total: 0 }),
       exportPdf: (f?: string) => m.exportPdf(f),
     },
     e911Api: {
@@ -98,11 +92,9 @@ describe("Conformity Export PDF", () => {
     m.exportPdf.mockRejectedValue(
       refusal("Permission denied: need 'read' on 'conformity'"),
     );
-    const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
     show(<ConformityPage />);
     fireEvent.click(await screen.findByRole("button", { name: /Export PDF/ }));
-    await waitFor(() => expect(alert).toHaveBeenCalled());
-    const text = String(alert.mock.calls[0][0]);
+    const text = (await screen.findByRole("alert")).textContent ?? "";
     expect(text).toMatch(/not permitted/);
     expect(text).toMatch(/need 'read' on 'conformity'/);
     expect(text).not.toMatch(/status code/);
@@ -114,11 +106,11 @@ describe("Conformity Export PDF", () => {
       response: { status: 503, data: {} },
       message: "Request failed with status code 503",
     });
-    const alert = vi.spyOn(window, "alert").mockImplementation(() => {});
     show(<ConformityPage />);
     fireEvent.click(await screen.findByRole("button", { name: /Export PDF/ }));
-    await waitFor(() => expect(alert).toHaveBeenCalled());
-    expect(String(alert.mock.calls[0][0])).toMatch(/unavailable/);
+    expect((await screen.findByRole("alert")).textContent).toMatch(
+      /unavailable/,
+    );
   });
 });
 

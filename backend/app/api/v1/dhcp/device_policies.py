@@ -46,14 +46,20 @@ from app.api.v1.dhcp.client_classes import refuse_if_name_referenced
 from app.api.v1.dhcp.scopes import validate_dhcp_options
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
-from app.core.update_nulls import changed_keys, snapshot
-from app.models.dhcp import DHCPServerGroup
+from app.core.update_nulls import audit_diff, snapshot
+from app.models.dhcp import DHCPClientClass, DHCPServerGroup
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.dhcp_fingerprint import DHCPFingerprint
+from app.services.dhcp.class_refs import is_generated
 from app.services.dhcp.device_policy import (
     MAX_SIGNATURE_TERMS,
     compile_device_policy,
     slugify_class_name,
+)
+from app.services.dhcp.kea_limits import (
+    member_problem,
+    member_refs,
+    test_structure_problem,
 )
 from app.services.dhcp.option_validation import normalize_options
 
@@ -111,25 +117,52 @@ def _validate_override(expr: str | None) -> str | None:
                 f"{MAX_OVERRIDE_LENGTH}."
             ),
         )
-    if expr.count("(") != expr.count(")"):
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "Unbalanced parentheses in the match expression. Kea rejects a "
-                "malformed configuration in full, so this would stop every scope "
-                "and class in this group from converging, not just this policy."
-            ),
-        )
-    if expr.count("'") % 2:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "Unbalanced quote in the match expression. Kea rejects a "
-                "malformed configuration in full, so this would stop every scope "
-                "and class in this group from converging, not just this policy."
-            ),
-        )
+    if problem := test_structure_problem(expr):
+        raise HTTPException(status_code=422, detail=problem)
     return expr
+
+
+async def _check_override_members(
+    db: DB,
+    group_id: uuid.UUID,
+    expr: str | None,
+    *,
+    own_class_name: str = "",
+) -> None:
+    """#6544 — an override's ``member()`` must name a class Kea defines before
+    the policy's: an operator class, a generated PXE / phone class, or another
+    policy's."""
+    refs = member_refs(expr)
+    if not refs:
+        return
+    classes = (
+        await db.execute(
+            select(
+                DHCPClientClass.name,
+                DHCPClientClass.match_expression,
+                DHCPClientClass.address_family,
+            ).where(DHCPClientClass.group_id == group_id)
+        )
+    ).all()
+    policies = (
+        (
+            await db.execute(
+                select(DHCPDevicePolicy.class_name).where(DHCPDevicePolicy.group_id == group_id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    also_known = {r for r in refs if is_generated(r)} | set(policies)
+    also_known.discard(own_class_name)
+    if problem := member_problem(
+        own_class_name,
+        expr,
+        "ipv4",
+        {c.name: (c.match_expression, c.address_family) for c in classes},
+        also_known=also_known,
+    ):
+        raise HTTPException(status_code=422, detail=problem)
 
 
 # ── Schemas ─────────────────────────────────────────────────────────────────
@@ -377,6 +410,7 @@ async def create_device_policy(
     # A device policy compiles to a Kea client class: the Kea raw-code rule (#1296).
     await validate_dhcp_options(db, body.options, group_id=None, address_family="ipv4")
     override = _validate_override(body.match_override)
+    await _check_override_members(db, group_id, override)
 
     payload = body.model_dump()
     payload["match_override"] = override
@@ -450,7 +484,15 @@ async def update_device_policy(
             previous=row.options or {},
         )
     if "match_override" in changes:
-        changes["match_override"] = _validate_override(changes["match_override"])
+        # Only a changed override is checked: a Save that sends a stored one
+        # back unchanged is about something else.
+        if (changes["match_override"] or "").strip() == (row.match_override or ""):
+            del changes["match_override"]
+        else:
+            changes["match_override"] = _validate_override(changes["match_override"])
+            await _check_override_members(
+                db, row.group_id, changes["match_override"], own_class_name=row.class_name
+            )
     if "device_classes" in changes:
         seen: set[str] = set()
         cleaned: list[str] = []
@@ -489,8 +531,7 @@ async def update_device_policy(
         resource_type="dhcp_device_policy",
         resource_id=str(row.id),
         resource_display=row.name,
-        changed_fields=changed_keys(before, changes),
-        new_value=body.model_dump(mode="json", exclude_unset=True),
+        **audit_diff(before, changes),
     )
     collect_wake(dhcp_group_channel(row.group_id))
     await db.commit()

@@ -21,6 +21,18 @@ describe("fieldWords", () => {
   });
 });
 
+describe("fieldWords, DUID wording (#5825)", () => {
+  it("names the DUID beside the MAC on the IP address form", () => {
+    expect(fieldWords("ip_address", "status").hint).toMatch(/DUID/);
+    expect(fieldWords("ip_address", "duid").label).toBe("DUID");
+  });
+  it("says a reservation's MAC is required on an IPv4 scope", () => {
+    const w = fieldWords("dhcp_reservation", "mac_address");
+    expect(w.hint).toMatch(/IPv4/);
+    expect(w.hint).toMatch(/DUID/);
+  });
+});
+
 describe("submitErrorWords", () => {
   const labels: Record<string, string> = {
     ttl: "TTL (seconds)",

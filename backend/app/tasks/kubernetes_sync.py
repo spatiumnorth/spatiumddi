@@ -70,8 +70,10 @@ async def _run_sweep() -> dict[str, Any]:
             errors: list[str] = []
 
             for cluster_id in cluster_ids:
-                cluster = await db.get(KubernetesCluster, cluster_id)
-                if cluster is None:
+                # Read again (#7610): the ones before it may have taken a while,
+                # and it may be switched off or point somewhere else by now.
+                cluster = await db.get(KubernetesCluster, cluster_id, populate_existing=True)
+                if cluster is None or not cluster.enabled:
                     continue
                 if cluster.last_synced_at is not None:
                     elapsed = now - cluster.last_synced_at

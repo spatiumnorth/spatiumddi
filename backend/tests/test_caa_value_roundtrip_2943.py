@@ -19,9 +19,9 @@ from app.drivers.dns._caa import (
     parse_caa,
 )
 from app.drivers.dns._cloud_base import compose_structured_rdata
+from app.drivers.dns._rows import value_key
 from app.drivers.dns.azuredns import AzureDNSDriver
 from app.drivers.dns.base import RecordData
-from app.drivers.dns.cloudflare import _content_key
 from app.drivers.dns.powerdns import _record_content
 from app.services.technitium.rdata import rdata_to_value, record_params
 
@@ -124,10 +124,10 @@ def test_cloud_rdata_is_quoted_and_pulls_same_key(stored: str, plain: str) -> No
 
 
 @pytest.mark.parametrize(("stored", "plain"), CASES)
-def test_cloudflare_content_key_matches_pulled_content(stored: str, plain: str) -> None:
+def test_value_key_matches_pulled_content(stored: str, plain: str) -> None:
     # Cloudflare reports CAA content in the quoted form
     pulled = caa_presentation(stored)
-    assert _content_key("CAA", pulled) == _content_key("CAA", stored)
+    assert value_key(_rec(pulled), "example.com.") == value_key(_rec(stored), "example.com.")
 
 
 # ── PowerDNS (API content) ───────────────────────────────────────────────
@@ -262,24 +262,23 @@ async def test_azure_create_replaces_a_legacy_literally_quoted_entry() -> None:
 # ── Route 53 / Google zone-delete emptying recognises what was written ───
 
 
-def test_cloud_managed_candidates_include_the_quoted_form() -> None:
-    from app.drivers.dns._cloud_base import provider_value_candidates
+def test_cloud_managed_keys_include_the_quoted_form() -> None:
+    from app.drivers.dns._cloud_base import rdata_key, record_keys
 
-    cands = provider_value_candidates(_rec("0 issue ca.org; account=1"))
-    assert '0 issue "ca.org; account=1"' in cands
-
-
-# ── Cloudflare sends and looks up the quoted form ────────────────────────
+    keys = record_keys(_rec("0 issue ca.org; account=1"), "example.com.")
+    assert rdata_key("CAA", '0 issue "ca.org; account=1"', "example.com.") in keys
 
 
-def test_cloudflare_payload_and_lookup_content_are_quoted() -> None:
+# ── Cloudflare sends the parts ──────────────────────────────────────────
+
+
+def test_cloudflare_payload_sends_caa_parts() -> None:
     from app.drivers.dns.base import RecordChange
-    from app.drivers.dns.cloudflare import CloudflareDNSDriver, _wire_content
+    from app.drivers.dns.cloudflare import CloudflareDNSDriver
 
-    assert _wire_content("CAA", "0 issue ca.org") == '0 issue "ca.org"'
-    assert _wire_content("TXT", "v=spf1 -all") == "v=spf1 -all"
-    drv = CloudflareDNSDriver()
     change = RecordChange(
         op="create", zone_name="example.com.", record=_rec("0 issue ca.org"), target_serial=1
     )
-    assert drv._record_payload(change, "example.com.")["content"] == '0 issue "ca.org"'
+    payload = CloudflareDNSDriver()._record_payload(change, "example.com.")
+    assert payload["data"] == {"flags": 0, "tag": "issue", "value": "ca.org"}
+    assert "content" not in payload

@@ -100,7 +100,7 @@ async function show(superadmin: boolean) {
 describe("DNS server Config tab", () => {
   it("is not offered to a Viewer, and its read is never made", async () => {
     await show(false);
-    expect(screen.queryByRole("button", { name: /^Config/ })).toBeNull();
+    expect(screen.queryByRole("tab", { name: /^Config/ })).toBeNull();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(61_000);
     });
@@ -109,7 +109,7 @@ describe("DNS server Config tab", () => {
 
   it("says a refused read was refused and does not ask again", async () => {
     await show(true);
-    fireEvent.click(screen.getByRole("button", { name: /^Config/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Config/ }));
     await act(async () => {});
     await act(async () => {
       await vi.advanceTimersByTimeAsync(61_000);

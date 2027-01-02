@@ -1,5 +1,9 @@
 """Source-agnostic commit pipeline for the NetBox one-shot importer (issue #36 §4.3).
 
+Also the commit half of the phpIPAM importer (#4734): :func:`commit_import`
+stamps the plan's ``source`` (``netbox`` or ``phpipam``) on every row and audit
+row, so every ``"netbox"`` below reads as "the plan's source".
+
 Takes the canonical :class:`ImportPreview` the preview endpoint produced
 (round-tripped verbatim by the operator as ``CommitIn.plan``) and writes
 every chosen entity into native IPAM rows, stamping ``import_source=
@@ -51,35 +55,67 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from dataclasses import dataclass, field
+from collections.abc import Collection
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dns_names import sanitize_hostname
 from app.models.audit import AuditLog
 from app.models.auth import User
-from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.models.ipam import CustomFieldDefinition, IPAddress, IPBlock, IPSpace, Subnet
 from app.models.ownership import Customer, Site
+from app.models.tenant import Tenant
 from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
 from app.services.import_savepoint import entity_savepoint as _entity_savepoint
+from app.services.integration_ownership import owning_integration
+from app.services.ipam.holds import hold_overlap_detail
+from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
+from app.services.ipam.resize import _total_ips
+from app.services.lock_order import lock_ipam_spaces
 from app.services.router_naming import pick_unique_router_name
+from app.services.tenancy import find_space_by_name, session_scope
 
 from .canonical import (
+    SOURCE_LABELS,
     ConflictAction,
     EntityConflict,
     ImportedAddress,
     ImportedBlock,
+    ImportedCustomField,
     ImportedSubnet,
+    ImportedVRF,
     ImportPreview,
 )
+from .names import PlanOutOfDate, VRFNames, check_names, is_another
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
 _SOURCE = "netbox"
+
+# The source label stamped on every row, audit row and ledger of one run
+# (``import_source`` is String(20)). The pipeline is shared by the NetBox
+# (#36) and phpIPAM (#4734) importers, which differ only in how they build the
+# IR, so :func:`commit_import` sets this for the run instead of threading a
+# ``source`` argument through every per-entity committer. A ContextVar, not a
+# module global: two imports in one process never see each other's label.
+_source_var: ContextVar[str] = ContextVar("import_source", default=_SOURCE)
+
+
+def _src() -> str:
+    return _source_var.get()
+
+
+def _source_label() -> str:
+    """The source's name in the synthetic router / wrapper-block descriptions
+    and the router-name collision tag."""
+    return SOURCE_LABELS.get(_src(), _src())
 
 
 # --------------------------------------------------------------------------- #
@@ -114,6 +150,10 @@ class CommitResult:
         return sum(1 for e in self.entities if e.action_taken == action)
 
     # Per-kind created rollups (the Pydantic layer surfaces these).
+    @property
+    def custom_fields_created(self) -> int:
+        return self._count("custom_field", "created")
+
     @property
     def customers_created(self) -> int:
         return self._count("customer", "created")
@@ -237,6 +277,10 @@ def _vlan_key(vid: int) -> str:
     return f"vlan:{vid}"
 
 
+def _custom_field_key(resource_type: str, name: str) -> str:
+    return f"custom_field:{resource_type}:{name}"
+
+
 # --------------------------------------------------------------------------- #
 # DB lookups for conflict detection (re-used by preview + the commit re-detect).
 # --------------------------------------------------------------------------- #
@@ -248,6 +292,25 @@ async def _find_customer(db: AsyncSession, name: str) -> Customer | None:
             await db.execute(
                 select(Customer)
                 .where(Customer.name == name, Customer.deleted_at.is_(None))
+                .limit(1)
+            )
+        )
+        .scalars()
+        .first()
+    )
+
+
+async def _find_custom_field(
+    db: AsyncSession, resource_type: str, name: str
+) -> CustomFieldDefinition | None:
+    return (
+        (
+            await db.execute(
+                select(CustomFieldDefinition)
+                .where(
+                    CustomFieldDefinition.resource_type == resource_type,
+                    CustomFieldDefinition.name == name,
+                )
                 .limit(1)
             )
         )
@@ -274,18 +337,6 @@ async def _find_vrf(db: AsyncSession, name: str, rd: str | None) -> VRF | None:
         if row is not None:
             return row
     return (await db.execute(select(VRF).where(VRF.name == name).limit(1))).scalars().first()
-
-
-async def _find_space(db: AsyncSession, name: str) -> IPSpace | None:
-    return (
-        (
-            await db.execute(
-                select(IPSpace).where(IPSpace.name == name, IPSpace.deleted_at.is_(None)).limit(1)
-            )
-        )
-        .scalars()
-        .first()
-    )
 
 
 async def _find_block(db: AsyncSession, space_id: uuid.UUID, cidr: str) -> IPBlock | None:
@@ -358,13 +409,48 @@ async def _resolve_target_space(
             return None
         return await db.get(IPSpace, target_space_id)
     if space_name:
-        return await _find_space(db, space_name)
+        return await find_space_by_name(db, space_name)
     return None
 
 
 # --------------------------------------------------------------------------- #
 # detect_conflicts — per-entity collision report.
 # --------------------------------------------------------------------------- #
+
+
+async def tenant_target_warning(db: AsyncSession, target_space_id: uuid.UUID) -> str | None:
+    """The preview's warning for a single target space that a tenant owns."""
+    space = await db.get(IPSpace, target_space_id)
+    if space is None or space.tenant_id is None:
+        return None
+    tenant = await db.get(Tenant, space.tenant_id)
+    owner = tenant.name if tenant else str(space.tenant_id)
+    return (
+        f"Target IP space {space.name!r} belongs to tenant {owner!r}: "
+        "its users will see everything imported into it."
+    )
+
+
+async def tenant_name_warnings(db: AsyncSession, names: list[str]) -> list[str]:
+    """The preview's warnings for space names (one per VRF / section) that a
+    tenant's space holds too. The import does not use that space, so rows it
+    already holds are imported again; the operator needs to hear that before
+    the commit."""
+    if session_scope(db) is not None:
+        return []  # a tenant user's name lookup does find the tenant's space
+    rows = await db.execute(
+        select(IPSpace.name, Tenant.name)
+        .join(Tenant, Tenant.id == IPSpace.tenant_id)
+        .where(IPSpace.name.in_(names), IPSpace.deleted_at.is_(None))
+        .order_by(IPSpace.name, Tenant.name)
+    )
+    return [
+        f"Tenant {owner!r} has an IP space named {name!r}. This import does not write "
+        "into it: it uses (or makes) the install-wide space of that name, so rows the tenant's "
+        "space already holds are imported again. To import into the tenant's space, pick "
+        "it as the single target space."
+        for name, owner in rows.all()
+    ]
 
 
 async def detect_conflicts(
@@ -387,6 +473,22 @@ async def detect_conflicts(
     Used by both the preview endpoint (advisory) and the commit endpoint
     (re-detected fresh so a stale plan honours up-to-date state)."""
     out: list[EntityConflict] = []
+
+    # Custom-field definitions — UNIQUE (resource_type, name).
+    for d in preview.custom_field_defs:
+        existing_def = await _find_custom_field(db, d.resource_type, d.name)
+        if existing_def is not None:
+            out.append(
+                EntityConflict(
+                    kind="custom_field",
+                    key=_custom_field_key(d.resource_type, d.name),
+                    existing_id=str(existing_def.id),
+                    reason=(
+                        f"Custom field {d.name!r} on {d.resource_type} already exists "
+                        "(kept as it is)"
+                    ),
+                )
+            )
 
     # Customers — UNIQUE name.
     for c in preview.customers:
@@ -414,9 +516,9 @@ async def detect_conflicts(
                 )
             )
 
-    # VRFs — rd|name.
-    for v in preview.vrfs:
-        existing_vrf = await _find_vrf(db, v.name, v.rd)
+    # VRFs — rd|name, each its own row, as the commit's ``check_names`` finds them.
+    for named in (await VRFNames.here(db, preview.vrfs, source=preview.source)).all:
+        v, existing_vrf = named.vrf, named.row
         if existing_vrf is not None:
             out.append(
                 EntityConflict(
@@ -429,7 +531,7 @@ async def detect_conflicts(
 
     # Spaces — UNIQUE name (only synthesised under per_vrf).
     for sp in preview.spaces:
-        existing_space = await _find_space(db, sp.name)
+        existing_space = await find_space_by_name(db, sp.name)
         if existing_space is not None:
             out.append(
                 EntityConflict(
@@ -536,6 +638,10 @@ async def _assert_subnet_no_overlap(db: AsyncSession, *, space_id: uuid.UUID, ne
     row = (await db.execute(text(q), {"space_id": str(space_id), "network": network})).fetchone()
     if row is not None:
         raise ValueError(f"Subnet {network} overlaps existing subnet {row[0]} in the space")
+    # ...and an active hold, which New Subnet refuses too (#5831).
+    hold_detail = await hold_overlap_detail(db, space_id, network)
+    if hold_detail is not None:
+        raise ValueError(hold_detail)
 
 
 async def _block_overlap_reparent(
@@ -611,12 +717,21 @@ def _audit(
     resource_display: str,
     netbox_id: int | None,
     extra: dict[str, Any] | None = None,
+    changed: tuple[dict[str, Any], dict[str, Any]] | None = None,
 ) -> None:
-    new_value: dict[str, Any] = {"import_source": _SOURCE}
+    new_value: dict[str, Any] = {"import_source": _src()}
     if netbox_id is not None:
-        new_value["netbox_id"] = netbox_id
+        # ``netbox_id`` is the IR field name (the #36 wire shape); the audit key
+        # names the source it really came from.
+        new_value[f"{_src()}_id"] = netbox_id
     if extra:
         new_value.update(extra)
+    old_value: dict[str, Any] | None = None
+    changed_fields: list[str] | None = None
+    if changed is not None:
+        old_value, values = changed
+        new_value.update(values)
+        changed_fields = sorted(values)
     db.add(
         AuditLog(
             user_id=actor.id,
@@ -627,9 +742,99 @@ def _audit(
             resource_id=resource_id,
             resource_display=resource_display[:500],
             result="success",
+            old_value=old_value,
             new_value=new_value,
+            changed_fields=changed_fields,
         )
     )
+
+
+# --------------------------------------------------------------------------- #
+# Overwrite of an existing block / subnet.
+# --------------------------------------------------------------------------- #
+
+
+# ``ip_block.name`` / ``subnet.name`` are String(255); both sources build the
+# name from a description that can be longer (phpIPAM's is free text).
+_NAME_MAX = IPBlock.__table__.c.name.type.length  # type: ignore[attr-defined]
+
+
+def _fit_name[Named: (ImportedBlock, ImportedSubnet)](
+    imported: Named, cidr: str, warnings: list[str]
+) -> Named:
+    """``imported`` with its name cut to the column, saying so in ``warnings``.
+
+    The full text is still stored as the description.
+    """
+    if len(imported.name or "") <= _NAME_MAX:
+        return imported
+    warnings.append(
+        f"{cidr}: the name is longer than {_NAME_MAX} characters and was shortened; "
+        "the description keeps the whole text."
+    )
+    return replace(imported, name=imported.name[:_NAME_MAX])
+
+
+def _owned_skip(kind: str, key: str, row: IPBlock | Subnet) -> CommitEntityResult | None:
+    """The ledger row for an overwrite of a block or subnet an integration owns.
+
+    Its reconciler writes it, so the import leaves it as it is. An address is
+    not skipped: an overwrite locks it against the sync (#6870).
+    """
+    owner = owning_integration(row)
+    if owner is None:
+        return None
+    return CommitEntityResult(
+        kind=kind,
+        key=key,
+        action_taken="skipped",
+        entity_id=str(row.id),
+        error=f"the {owner} integration manages it; not overwritten",
+    )
+
+
+def _source_values(
+    existing: IPBlock | Subnet,
+    imported: ImportedBlock | ImportedSubnet,
+    *,
+    cidr: str,
+    customer_id: uuid.UUID | None,
+    site_id: uuid.UUID | None,
+) -> dict[str, Any]:
+    """What the source carries for a block or subnet that already exists (#6431).
+
+    A field the source leaves empty is absent, so the row keeps its own value.
+    Both sources build the name from the description; a block with none is
+    named after its CIDR, which is not a name to put over an operator's.
+    """
+    values: dict[str, Any] = {}
+    if imported.name and imported.name != cidr:
+        values["name"] = imported.name
+    if imported.description:
+        values["description"] = imported.description
+    if customer_id is not None:
+        values["customer_id"] = customer_id
+    if site_id is not None:
+        values["site_id"] = site_id
+    if imported.custom_fields:
+        values["custom_fields"] = {**(existing.custom_fields or {}), **imported.custom_fields}
+    if imported.tags:
+        values["tags"] = {**(existing.tags or {}), **imported.tags}
+    return values
+
+
+def _apply(row: IPBlock | Subnet, values: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Set the values that differ; return ``(old, new)`` of those for the audit row."""
+    old: dict[str, Any] = {}
+    new: dict[str, Any] = {}
+    for name, value in values.items():
+        current = getattr(row, name)
+        if current == value:
+            continue
+        old[name] = str(current) if isinstance(current, uuid.UUID) else current
+        new[name] = str(value) if isinstance(value, uuid.UUID) else value
+        setattr(row, name, value)
+    return old, new
 
 
 # --------------------------------------------------------------------------- #
@@ -641,6 +846,60 @@ def _audit(
 # Per-entity committers. Each does its own db.commit(); the caller wraps in
 # try/except + db.rollback() + a 'failed' ledger row.
 # --------------------------------------------------------------------------- #
+
+
+async def _commit_custom_field(
+    db: AsyncSession,
+    imported: ImportedCustomField,
+    *,
+    actor: _Actor,
+) -> CommitEntityResult:
+    """Create a custom-field definition when its name is free.
+
+    An existing definition is never changed, whatever the operator chose for
+    the conflict: reshaping a field the rest of the install already uses is not
+    something a one-shot import should do. Its values are still stored under
+    the name, and the ledger says when the existing type differs.
+    """
+    key = _custom_field_key(imported.resource_type, imported.name)
+    existing = await _find_custom_field(db, imported.resource_type, imported.name)
+    if existing is not None:
+        note = None
+        if existing.field_type != imported.field_type:
+            note = (
+                f"existing field is type {existing.field_type!r}, the source's is "
+                f"{imported.field_type!r}; imported values may not match it"
+            )
+        return CommitEntityResult(
+            kind="custom_field",
+            key=key,
+            action_taken="skipped",
+            entity_id=str(existing.id),
+            error=note,
+        )
+    row = CustomFieldDefinition(
+        resource_type=imported.resource_type,
+        name=imported.name,
+        label=imported.label,
+        field_type=imported.field_type,
+        options=list(imported.options) if imported.options else None,
+        description=f"Imported from {_source_label()} field {imported.source_name!r}",
+    )
+    db.add(row)
+    await db.flush()
+    _audit(
+        db,
+        actor=actor,
+        action="create",
+        resource_type="custom_field",
+        resource_id=str(row.id),
+        resource_display=f"{imported.resource_type}.{imported.name}",
+        netbox_id=None,
+    )
+    await db.commit()
+    return CommitEntityResult(
+        kind="custom_field", key=key, action_taken="created", entity_id=str(row.id)
+    )
 
 
 async def _commit_customer(
@@ -666,7 +925,7 @@ async def _commit_customer(
             existing.tags = {**(existing.tags or {}), **imported.tags}
         if imported.custom_fields:
             existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
-        existing.import_source = _SOURCE
+        existing.import_source = _src()
         existing.imported_at = now
         _audit(
             db,
@@ -688,7 +947,7 @@ async def _commit_customer(
         notes=imported.notes or "",
         tags=dict(imported.tags or {}),
         custom_fields=dict(imported.custom_fields or {}),
-        import_source=_SOURCE,
+        import_source=_src(),
         imported_at=now,
     )
     db.add(row)
@@ -731,7 +990,7 @@ async def _commit_site(
         existing.notes = imported.notes or existing.notes
         if imported.tags:
             existing.tags = {**(existing.tags or {}), **imported.tags}
-        existing.import_source = _SOURCE
+        existing.import_source = _src()
         existing.imported_at = now
         _audit(
             db,
@@ -755,7 +1014,7 @@ async def _commit_site(
         parent_site_id=parent_id,
         notes=imported.notes or "",
         tags=dict(imported.tags or {}),
-        import_source=_SOURCE,
+        import_source=_src(),
         imported_at=now,
     )
     db.add(row)
@@ -775,6 +1034,28 @@ async def _commit_site(
     return CommitEntityResult(kind="site", key=key, action_taken="created", entity_id=str(row.id))
 
 
+async def _vrf_here(
+    db: AsyncSession,
+    imported: ImportedVRF,
+    here: uuid.UUID | None = None,
+    others: Collection[uuid.UUID] = (),
+) -> VRF | None:
+    """The VRF that ``imported`` is already: ``here``, or one made since the check.
+
+    Another import may be running beside this one, and take the name for a VRF
+    of its own. ``others`` are what the plan's other VRFs are here. Two of them
+    can have one RD in phpIPAM, and here.
+    """
+    if here and (row := await db.get(VRF, here)):
+        return row
+    row = await _find_vrf(db, imported.name, imported.rd)
+    if row is not None and row.id in others:
+        row = await _find_vrf(db, imported.name, None)
+    if row is not None and is_another(imported, row, source=_src()):
+        raise PlanOutOfDate(imported.name)
+    return row
+
+
 async def _commit_vrf(
     db: AsyncSession,
     imported: Any,
@@ -783,9 +1064,12 @@ async def _commit_vrf(
     actor: _Actor,
     now: datetime,
     customer_id: uuid.UUID | None,
+    here: uuid.UUID | None,
+    others: Collection[uuid.UUID],
 ) -> tuple[CommitEntityResult, uuid.UUID | None]:
+    """``here`` is the VRF that the check found it to be (it may have another name)."""
     key = _vrf_key(imported.name, imported.rd)
-    existing = await _find_vrf(db, imported.name, imported.rd)
+    existing = await _vrf_here(db, imported, here, others)
     if existing is not None:
         if action == "skip":
             return (
@@ -800,7 +1084,7 @@ async def _commit_vrf(
             existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
         if customer_id is not None:
             existing.customer_id = customer_id
-        existing.import_source = _SOURCE
+        existing.import_source = _src()
         existing.imported_at = now
         _audit(
             db,
@@ -827,11 +1111,27 @@ async def _commit_vrf(
         export_targets=list(imported.export_targets or []),
         customer_id=customer_id,
         custom_fields=dict(imported.custom_fields or {}),
-        import_source=_SOURCE,
+        import_source=_src(),
         imported_at=now,
     )
-    db.add(row)
-    await db.flush()
+    try:
+        async with db.begin_nested():
+            db.add(row)
+            await db.flush()
+    except IntegrityError:
+        # The other import was quicker by a moment, so look again.
+        if await _vrf_here(db, imported, None, others) is None:
+            raise
+        return await _commit_vrf(
+            db,
+            imported,
+            action=action,
+            actor=actor,
+            now=now,
+            customer_id=customer_id,
+            here=None,
+            others=others,
+        )
     _audit(
         db,
         actor=actor,
@@ -857,10 +1157,13 @@ async def _commit_space(
     now: datetime,
     vrf_id: uuid.UUID | None,
     customer_id: uuid.UUID | None,
+    of_one_vrf: bool,
 ) -> tuple[CommitEntityResult, uuid.UUID]:
     key = _space_key(imported.name)
-    existing = await _find_space(db, imported.name)
+    existing = await find_space_by_name(db, imported.name)
     if existing is not None:
+        if of_one_vrf and vrf_id and existing.vrf_id not in (None, vrf_id):
+            raise PlanOutOfDate(imported.name)
         # Reuse an existing space — never trample it. Link the VRF /
         # customer only if the existing row has none, and only stamp
         # provenance if the operator chose overwrite.
@@ -873,7 +1176,7 @@ async def _commit_space(
                 existing.customer_id = customer_id
                 changed = True
             if existing.import_source is None:
-                existing.import_source = _SOURCE
+                existing.import_source = _src()
                 existing.imported_at = existing.imported_at or now
                 changed = True
             if changed:
@@ -905,7 +1208,7 @@ async def _commit_space(
         vrf_id=vrf_id,
         customer_id=customer_id,
         tags=dict(imported.tags or {}),
-        import_source=_SOURCE,
+        import_source=_src(),
         imported_at=now,
     )
     db.add(row)
@@ -988,7 +1291,7 @@ async def _commit_vlan(
         vlan_id=imported.vid,
         name=imported.name,
         description=imported.description or "",
-        import_source=_SOURCE,
+        import_source=_src(),
         imported_at=now,
     )
     db.add(row)
@@ -1030,7 +1333,8 @@ async def _ensure_router(db: AsyncSession, name: str) -> Router:
     it. Its name is taken, so the new router gets a suffixed one (#2140).
     """
     seen: set[str] = set()
-    for candidate in (name, f"{name} (NetBox)", *_LEGACY_ROUTER_NAMES):
+    legacy = _LEGACY_ROUTER_NAMES if _src() == "netbox" else ()
+    for candidate in (name, f"{name} ({_source_label()})", *legacy):
         if candidate in seen:
             continue
         seen.add(candidate)
@@ -1049,8 +1353,8 @@ async def _ensure_router(db: AsyncSession, name: str) -> Router:
         if existing is not None:
             return existing
     row = Router(
-        name=await pick_unique_router_name(db, name, tag="NetBox"),
-        description="Synthetic router for NetBox-imported VLANs",
+        name=await pick_unique_router_name(db, name, tag=_source_label()),
+        description=f"Synthetic router for {_source_label()}-imported VLANs",
     )
     db.add(row)
     await db.flush()
@@ -1081,6 +1385,10 @@ async def _commit_block(
         )
 
     existing = await _find_block(db, space_id, cidr)
+    if existing is None:
+        # #6273 — look again under the space's write lock before creating.
+        await lock_ipam_spaces(db, [space_id])
+        existing = await _find_block(db, space_id, cidr)
     if existing is not None:
         if action == "skip":
             return (
@@ -1089,10 +1397,15 @@ async def _commit_block(
                 ),
                 existing.id,
             )
-        existing.import_source = _SOURCE
+        owned = _owned_skip("ip_block", key, existing)
+        if owned is not None:
+            return owned, existing.id
+        changed = _apply(
+            existing,
+            _source_values(existing, imported, cidr=cidr, customer_id=customer_id, site_id=site_id),
+        )
+        existing.import_source = _src()
         existing.imported_at = now
-        if imported.custom_fields:
-            existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
         _audit(
             db,
             actor=actor,
@@ -1101,6 +1414,7 @@ async def _commit_block(
             resource_id=str(existing.id),
             resource_display=cidr,
             netbox_id=imported.netbox_id,
+            changed=changed,
         )
         await db.commit()
         return (
@@ -1126,7 +1440,7 @@ async def _commit_block(
         site_id=site_id,
         custom_fields=dict(imported.custom_fields or {}),
         tags=dict(imported.tags or {}),
-        import_source=_SOURCE,
+        import_source=_src(),
         imported_at=now,
     )
     db.add(row)
@@ -1203,8 +1517,8 @@ async def _auto_wrapper_block(
         parent_block_id=parent_id,
         network=cidr,
         name=f"auto:{cidr}",
-        description="Auto-created wrapper block for a NetBox-imported subnet",
-        import_source=_SOURCE,
+        description=f"Auto-created wrapper block for a {_source_label()}-imported subnet",
+        import_source=_src(),
         imported_at=now,
     )
     db.add(row)
@@ -1255,6 +1569,10 @@ async def _commit_subnet(
         )
 
     existing = await _find_subnet(db, space_id, cidr)
+    if existing is None:
+        # #6273 — look again under the space's write lock before creating.
+        await lock_ipam_spaces(db, [space_id])
+        existing = await _find_subnet(db, space_id, cidr)
     if existing is not None:
         if action == "skip":
             return (
@@ -1264,12 +1582,25 @@ async def _commit_subnet(
                 existing.id,
                 [],
             )
-        existing.import_source = _SOURCE
-        existing.imported_at = now
-        if imported.custom_fields:
-            existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
+        owned = _owned_skip("subnet", key, existing)
+        if owned is not None:
+            return owned, existing.id, []
+        values = _source_values(
+            existing, imported, cidr=cidr, customer_id=customer_id, site_id=site_id
+        )
+        # phpIPAM has no subnet status: its "active" is only the default for a
+        # new row, and must not replace one set here.
+        if _src() == "netbox" and imported.status:
+            values["status"] = imported.status
+        if imported.subnet_role:
+            values["subnet_role"] = imported.subnet_role
+        # A VLAN already linked here stays.
         if vlan_id is not None and existing.vlan_ref_id is None:
-            existing.vlan_ref_id = vlan_id
+            values["vlan_ref_id"] = vlan_id
+            values["vlan_id"] = imported.vlan_vid  # the tag goes with the row (#6533)
+        changed = _apply(existing, values)
+        existing.import_source = _src()
+        existing.imported_at = now
         _audit(
             db,
             actor=actor,
@@ -1278,6 +1609,7 @@ async def _commit_subnet(
             resource_id=str(existing.id),
             resource_display=cidr,
             netbox_id=imported.netbox_id,
+            changed=changed,
         )
         await db.commit()
         return (
@@ -1306,11 +1638,11 @@ async def _commit_subnet(
             )
         )
 
-    total = net.num_addresses
     row = Subnet(
         space_id=space_id,
         block_id=block_id,
         vlan_ref_id=vlan_id,
+        vlan_id=imported.vlan_vid if vlan_id is not None else None,
         network=cidr,
         name=imported.name or "",
         description=imported.description or "",
@@ -1319,12 +1651,12 @@ async def _commit_subnet(
         subnet_role=imported.subnet_role,
         customer_id=customer_id,
         site_id=site_id,
-        total_ips=min(total, 2**63 - 1),
+        total_ips=_total_ips(net),
         allocated_ips=0,
         utilization_percent=0.0,
         custom_fields=dict(imported.custom_fields or {}),
         tags=dict(imported.tags or {}),
-        import_source=_SOURCE,
+        import_source=_src(),
         imported_at=now,
     )
     db.add(row)
@@ -1402,6 +1734,7 @@ async def _commit_address(
             return CommitEntityResult(
                 kind="ip_address", key=key, action_taken="skipped", entity_id=str(existing.id)
             )
+        before_edit = edit_snapshot(existing)
         existing.status = imported.status or existing.status
         existing.role = imported.role or existing.role
         # Fold a NetBox device/dns name to a valid LDH host name (#597) — a
@@ -1416,9 +1749,12 @@ async def _commit_address(
             existing.fqdn = new_fqdn
         if imported.description:
             existing.description = imported.description
+        if _clean_mac(imported.mac_address) and existing.mac_address is None:
+            existing.mac_address = _clean_mac(imported.mac_address)
         if imported.custom_fields:
             existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
-        existing.import_source = _SOURCE
+        stamp_operator_edit(existing, before_edit)  # #6870
+        existing.import_source = _src()
         existing.imported_at = now
         _audit(
             db,
@@ -1447,10 +1783,11 @@ async def _commit_address(
         hostname=new_hostname,
         fqdn=new_fqdn,
         description=imported.description or "",
+        mac_address=_clean_mac(imported.mac_address),
         managed_by=managed_by,
         custom_fields=cf,
         tags=dict(imported.tags or {}),
-        import_source=_SOURCE,
+        import_source=_src(),
         imported_at=now,
     )
     db.add(row)
@@ -1468,6 +1805,23 @@ async def _commit_address(
     return CommitEntityResult(
         kind="ip_address", key=key, action_taken="created", entity_id=str(row.id)
     )
+
+
+_MAC_HEX = frozenset("0123456789abcdefABCDEF")
+
+
+def _clean_mac(raw: str | None) -> str | None:
+    """Colon-form MAC from any 12-hex-digit spelling, else ``None``.
+
+    A source MAC column is free text; one that is not a MAC must not fail the
+    address row (the MACADDR column would reject it), so it is dropped here and
+    the caller keeps the raw text in ``custom_fields``.
+    """
+    digits = "".join(c for c in (raw or "") if c not in ":-. ")
+    if len(digits) != 12 or not set(digits) <= _MAC_HEX:
+        return None
+    digits = digits.lower()
+    return ":".join(digits[i : i + 2] for i in range(0, 12, 2))
 
 
 def _parse_addr(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -1518,6 +1872,38 @@ async def commit_import(
     default_router_name: str = "Imported VLANs (NetBox)",
     actor: User,
 ) -> CommitResult:
+    """Apply ``preview`` to the DB under the source the plan names.
+
+    The plan's ``source`` (``netbox`` / ``phpipam``) is the label stamped on
+    every row and audit row; an unknown one is refused before any write.
+    """
+    if preview.source not in SOURCE_LABELS:
+        raise ValueError(f"unknown import source {preview.source!r}")
+    token = _source_var.set(preview.source)
+    try:
+        return await _commit_import(
+            db,
+            preview=preview,
+            conflict_actions=conflict_actions,
+            space_strategy=space_strategy,
+            target_space_id=target_space_id,
+            default_router_name=default_router_name,
+            actor=actor,
+        )
+    finally:
+        _source_var.reset(token)
+
+
+async def _commit_import(
+    db: AsyncSession,
+    *,
+    preview: ImportPreview,
+    conflict_actions: dict[str, ConflictAction],
+    space_strategy: str,
+    target_space_id: uuid.UUID | None,
+    default_router_name: str,
+    actor: User,
+) -> CommitResult:
     """Apply ``preview`` to the DB, one entity per savepoint.
 
     ``conflict_actions`` is keyed by each entity's stable conflict key
@@ -1531,7 +1917,7 @@ async def commit_import(
     aborts the whole commit with a 422 upstream; per-row failures land as
     ``failed`` ledger rows and never abort the batch.
     """
-    if space_strategy not in ("per_vrf", "single"):
+    if space_strategy not in ("per_vrf", "per_section", "single"):
         raise ValueError(f"unknown space_strategy {space_strategy!r}")
     if space_strategy == "single" and target_space_id is None:
         raise ValueError("space_strategy='single' requires target_space_id")
@@ -1543,15 +1929,30 @@ async def commit_import(
         if single_space is None or single_space.deleted_at is not None:
             raise ValueError(f"target IP space {target_space_id} does not exist")
 
+    # Preflight: no name in the plan may stand for two VRFs (#7157).
+    vrfs_here = await check_names(db, preview, space_strategy=space_strategy)
+
     # Plain values, never the ORM row: a failed entity's savepoint rollback
     # (or any rollback) expires loaded objects, and the next ``_audit`` would
     # lazy-load the user outside the greenlet (#2816).
     snap = _Actor(id=actor.id, display_name=actor.display_name, auth_source=actor.auth_source)
     now = datetime.now(UTC)
-    result = CommitResult(source=_SOURCE, warnings=list(preview.warnings))
+    result = CommitResult(source=_src(), warnings=list(preview.warnings))
 
     def _action(key: str) -> ConflictAction:
         return conflict_actions.get(key, "skip")
+
+    # ── 0. Custom-field definitions (values on later rows reference them) ──
+    for d in preview.custom_field_defs:
+        key = _custom_field_key(d.resource_type, d.name)
+        try:
+            async with _entity_savepoint(db):
+                res = await _commit_custom_field(db, d, actor=snap)
+        except Exception as exc:  # noqa: BLE001 — per-row failure capture
+            res = CommitEntityResult(
+                kind="custom_field", key=key, action_taken="failed", error=str(exc)
+            )
+        result.entities.append(res)
 
     # ── 1. Customers ──────────────────────────────────────────────────
     customer_name_to_id: dict[str, uuid.UUID] = {}
@@ -1584,28 +1985,43 @@ async def commit_import(
 
     # ── 3. VRFs ───────────────────────────────────────────────────────
     vrf_name_to_id: dict[str, uuid.UUID] = {}
+    vrfs_taken = set(vrfs_here.values())  # by a VRF of this plan
+    names_taken: set[str] = set()  # by another import, since the check above
     for v in preview.vrfs:
         key = _vrf_key(v.name, v.rd)
         cust_id = customer_name_to_id.get(v.customer_name) if v.customer_name else None
         try:
             async with _entity_savepoint(db):
                 res, vid = await _commit_vrf(
-                    db, v, action=_action(key), actor=snap, now=now, customer_id=cust_id
+                    db,
+                    v,
+                    action=_action(key),
+                    actor=snap,
+                    now=now,
+                    customer_id=cust_id,
+                    here=vrfs_here.get(v.name),
+                    others=vrfs_taken,
                 )
                 if vid is not None:
                     vrf_name_to_id[v.name] = vid
+                    vrfs_taken.add(vid)
         except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, PlanOutOfDate):
+                names_taken.add(v.name)
             res = CommitEntityResult(kind="vrf", key=key, action_taken="failed", error=str(exc))
         result.entities.append(res)
 
-    # ── 4. IPSpaces (per_vrf only) ────────────────────────────────────
+    # ── 4. IPSpaces (every strategy but ``single``) ───────────────────
     space_name_to_id: dict[str, uuid.UUID] = {}
-    if space_strategy == "per_vrf":
+    if space_strategy != "single":
         for sp in preview.spaces:
             key = _space_key(sp.name)
             vrf_id = vrf_name_to_id.get(sp.vrf_name) if sp.vrf_name else None
             cust_id = customer_name_to_id.get(sp.customer_name) if sp.customer_name else None
+            of_one_vrf = space_strategy == "per_vrf"
             try:
+                if of_one_vrf and sp.vrf_name in names_taken:
+                    raise PlanOutOfDate(sp.name)
                 async with _entity_savepoint(db):
                     res, sid = await _commit_space(
                         db,
@@ -1615,6 +2031,7 @@ async def commit_import(
                         now=now,
                         vrf_id=vrf_id,
                         customer_id=cust_id,
+                        of_one_vrf=of_one_vrf,
                     )
                     space_name_to_id[sp.name] = sid
             except Exception as exc:  # noqa: BLE001
@@ -1666,6 +2083,8 @@ async def commit_import(
     sorted_blocks = sorted(preview.blocks, key=_block_sort_key)
     for b in sorted_blocks:
         key = _block_key(b.space_name, _key_cidr(b.network))
+        shortened: list[str] = []
+        b = _fit_name(b, _key_cidr(b.network), shortened)
         space_id = _space_id_for(b.space_name)
         if space_id is None:
             res = CommitEntityResult(
@@ -1695,11 +2114,15 @@ async def commit_import(
                 kind="ip_block", key=key, action_taken="failed", error=str(exc)
             )
         result.entities.append(res)
+        if res.action_taken in ("created", "overwrote"):
+            result.warnings.extend(shortened)
 
     # ── 7. Subnets largest-prefix-first ───────────────────────────────
     sorted_subnets = sorted(preview.subnets, key=_subnet_sort_key)
     for sub in sorted_subnets:
         key = _subnet_key(sub.space_name, _key_cidr(sub.network))
+        shortened = []
+        sub = _fit_name(sub, _key_cidr(sub.network), shortened)
         space_id = _space_id_for(sub.space_name)
         if space_id is None:
             res = CommitEntityResult(
@@ -1732,6 +2155,8 @@ async def commit_import(
         except Exception as exc:  # noqa: BLE001
             res = CommitEntityResult(kind="subnet", key=key, action_taken="failed", error=str(exc))
         result.entities.append(res)
+        if res.action_taken in ("created", "overwrote"):
+            result.warnings.extend(shortened)
 
     # ── 8. IPAddresses (most-specific subnet) ─────────────────────────
     for a in preview.addresses:

@@ -1,4 +1,5 @@
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import { putBack } from "@/lib/putBack";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -13,6 +14,7 @@ import {
 } from "lucide-react";
 
 import {
+  dhcpApi,
   newDeviceApi,
   ipamApi,
   type NewDeviceSighting,
@@ -26,9 +28,12 @@ import { HeaderButton } from "@/components/ui/header-button";
 import { Pager } from "@/components/ui/pager";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { errMsg, inputCls } from "@/pages/dhcp/_shared";
+import { MacBlockNotEnforced } from "@/pages/dhcp/MacBlockNotEnforced";
+import { macBlockNotEnforcedText } from "@/lib/macBlockSupport";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 const PAGE_SIZE = 100;
 
@@ -46,6 +51,10 @@ const SOURCE_LABELS: Record<NewDeviceSource, string> = {
   snmp: "SNMP",
   sweep: "Sweep",
   l2_sniff: "L2 sniff",
+  ipam: "IPAM edit",
+  dhcp_static: "DHCP reservation",
+  unifi: "UniFi",
+  proxmox: "Proxmox",
 };
 
 const SOURCE_COLORS: Record<NewDeviceSource, string> = {
@@ -53,6 +62,10 @@ const SOURCE_COLORS: Record<NewDeviceSource, string> = {
   snmp: "bg-violet-500/10 text-violet-700 dark:text-violet-400",
   sweep: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
   l2_sniff: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+  ipam: "bg-slate-500/10 text-slate-700 dark:text-slate-400",
+  dhcp_static: "bg-indigo-500/10 text-indigo-700 dark:text-indigo-400",
+  unifi: "bg-sky-500/10 text-sky-700 dark:text-sky-400",
+  proxmox: "bg-orange-500/10 text-orange-700 dark:text-orange-400",
 };
 
 function SourcePill({ source }: { source: NewDeviceSource }) {
@@ -122,7 +135,7 @@ export function NewDevicesPage() {
   const summaryQ = useQuery({
     queryKey: ["new-devices", "summary"],
     queryFn: newDeviceApi.summary,
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
 
   // Subnets power the filter dropdown. Best-effort — if it fails the
@@ -537,6 +550,7 @@ export function NewDevicesPage() {
         <Pager
           page={page}
           total={total}
+          answered={sightingsQ.data !== undefined && !sightingsQ.isFetching}
           pageSize={PAGE_SIZE}
           onChange={(p) => {
             setPage(p);
@@ -659,20 +673,26 @@ function AllowlistModal({ onClose }: { onClose: () => void }) {
   }
 
   const addMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (sent: { mac: string; oui: string; note: string }) =>
       newDeviceApi.addAllowlist({
-        mac_address: mac.trim() || undefined,
-        oui_prefix: oui.trim() || undefined,
-        note: note.trim() || undefined,
+        mac_address: sent.mac.trim() || undefined,
+        oui_prefix: sent.oui.trim() || undefined,
+        note: sent.note.trim() || undefined,
       }),
-    onSuccess: () => {
-      invalidate();
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => {
+      setError(null);
       setMac("");
       setOui("");
       setNote("");
-      setError(null);
     },
-    onError: (e) => setError(errMsg(e, "Failed to add allowlist entry")),
+    onSuccess: invalidate,
+    onError: (e, sent) => {
+      setError(errMsg(e, "Failed to add allowlist entry"));
+      setMac(putBack(sent.mac));
+      setOui(putBack(sent.oui));
+      setNote(putBack(sent.note));
+    },
   });
 
   const virtMut = useMutation({
@@ -705,7 +725,7 @@ function AllowlistModal({ onClose }: { onClose: () => void }) {
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            addMut.mutate();
+            addMut.mutate({ mac, oui, note });
           }}
           className="grid grid-cols-1 gap-2 sm:grid-cols-4"
         >
@@ -729,7 +749,7 @@ function AllowlistModal({ onClose }: { onClose: () => void }) {
           />
           <button
             type="submit"
-            disabled={addMut.isPending || (!mac.trim() && !oui.trim())}
+            disabled={!mac.trim() && !oui.trim()}
             className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50 sm:col-span-1"
             {...writeGate}
           >
@@ -793,7 +813,7 @@ function AllowlistModal({ onClose }: { onClose: () => void }) {
                       <button
                         onClick={() => setDel(en)}
                         className="rounded p-1 text-muted-foreground hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40"
-                        title="Remove"
+                        title="Remove this entry from the allowlist after you confirm. Matching devices are re-evaluated and may reappear in the new-device queue."
                         aria-label="Remove"
                         {...writeGate}
                       >
@@ -931,6 +951,16 @@ function BlockSelectedModal({
   // #601 — optionally also push an L2 quarantine to armed UniFi block-sync
   // targets, not just starve the device of DHCP.
   const [blockUpstream, setBlockUpstream] = useState(false);
+  // #7468 — the block goes into every group: name the servers that never get
+  // it. The list needs DHCP server read; the block's answer names them too.
+  const { data: servers = [] } = useQuery({
+    queryKey: ["dhcp-servers"],
+    queryFn: () => dhcpApi.listServers(),
+    enabled: dhcpOn,
+  });
+  const notEnforcing = servers.filter(
+    (s) => s.server_group_id && s.enforces_mac_blocks === false,
+  );
   const mut = useMutation({
     mutationFn: async () => {
       const results = await Promise.allSettled(
@@ -958,19 +988,31 @@ function BlockSelectedModal({
       // L2 quarantine landed or is waiting on a second approver.
       let upstreamCreated = 0;
       let upstreamQueued = 0;
+      const notEnforcedBy = new Set<string>();
+      // Devices whose earlier block was off or had ended (#7281).
+      let reactivated = 0;
       for (const r of results) {
         if (r.status !== "fulfilled") continue;
+        if (r.value.reactivated_group_ids?.length) reactivated += 1;
         if (r.value.upstream_block_created) upstreamCreated += 1;
         if (r.value.upstream_change_request_id) upstreamQueued += 1;
+        r.value.not_enforced_by?.forEach((name) => notEnforcedBy.add(name));
       }
       const parts: string[] = [];
+      if (reactivated > 0)
+        parts.push(
+          `${reactivated} earlier block(s) that were switched off or had ended are in force again`,
+        );
       if (upstreamCreated > 0)
         parts.push(`${upstreamCreated} upstream quarantine(s) pushed`);
       if (upstreamQueued > 0)
         parts.push(
           `${upstreamQueued} upstream quarantine(s) queued for approval`,
         );
-      return parts.length > 0 ? parts.join("; ") + "." : undefined;
+      const notice = parts.length > 0 ? [parts.join("; ") + "."] : [];
+      if (notEnforcedBy.size > 0)
+        notice.push(macBlockNotEnforcedText([...notEnforcedBy].sort()));
+      return notice.length > 0 ? notice.join(" ") : undefined;
     },
     onSuccess: (notice) => onDone(notice),
     onError: (e) => onError(errMsg(e, "Failed to block")),
@@ -1003,6 +1045,9 @@ function BlockSelectedModal({
             </>
           )}
         </p>
+        {dhcpOn && (
+          <MacBlockNotEnforced names={notEnforcing.map((s) => s.name)} />
+        )}
         <div className="max-h-32 overflow-auto rounded-md border bg-muted/30 p-2">
           {sightings.map((s) => (
             <div key={s.id} className="break-all font-mono text-xs">

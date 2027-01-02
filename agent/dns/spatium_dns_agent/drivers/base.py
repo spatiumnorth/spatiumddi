@@ -7,6 +7,9 @@ RFC 2136 record ops over loopback.
 
 from __future__ import annotations
 
+import os
+import signal
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -32,6 +35,15 @@ RRSET_OP_KINDS = frozenset({"create", "update", "delete"})
 SERIAL_UNREAD: object = object()
 
 
+def holds_render(tree: Path) -> bool:
+    """Whether ``tree`` is a rendered tree, not the empty ``rendered`` that
+    ``ensure_layout`` makes at every start (#6147)."""
+    try:
+        return any(tree.iterdir())
+    except OSError:
+        return False
+
+
 class HeldZone(NamedTuple):
     """A zone the last apply left off the new config, and why (#1403)."""
 
@@ -47,6 +59,9 @@ class HeldZone(NamedTuple):
     #: True: held for its NAME (too long for the agent's files, #3843), not for
     #: anything in its data, so named-checkzone never saw it.
     name_hold: bool = False
+    #: True: only the SIGNING is held (#6541). The zone is served from the new
+    #: file, unsigned, because a signed zone may not hold its TTLs.
+    unsigned: bool = False
 
 
 class DriverBase(ABC):
@@ -124,6 +139,39 @@ class DriverBase(ABC):
     def daemon_running(self) -> bool:
         ...
 
+    def wait_until_serving(self, timeout_s: float) -> bool:
+        """Wait, bounded, until the daemon answers as a client would see it (#5596).
+
+        The ready marker is stamped only once this is True. The default is
+        True: PowerDNS and Technitium finish loading inside the apply itself,
+        so the marker's own precondition (this boot's first successful apply)
+        is the whole signal. BIND9 overrides it, since ``named`` keeps loading
+        zones, RPZ policy zones included, after the apply has returned."""
+        return True
+
+    def stop_daemon(self, timeout_s: float = 30.0) -> bool:
+        """Stop the daemon and wait for it (#5596). Returns True once it is gone,
+        within ``timeout_s``. NOT called by the supervisor on SIGTERM: the daemon
+        keeps answering until the container is torn down, because the pod stays
+        the endpoint until then. Kept for any other caller.
+
+        The default sends SIGTERM to ``daemon_pid`` and waits for it to exit
+        (``pdns_server`` and ``dotnet`` both drain on it). BIND9 asks
+        ``rndc halt`` first."""
+        pid = self.daemon_pid
+        if pid is None or not self.daemon_running():
+            return True
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return not self.daemon_running()
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if not self.daemon_running():
+                return True
+            time.sleep(0.2)
+        return not self.daemon_running()
+
     def daemon_launched(self) -> bool:
         """True once this driver has spawned or adopted its daemon.
 
@@ -195,6 +243,14 @@ class DriverBase(ABC):
         deletes the zones the bundle dropped here (#4564). Called on the sync
         thread, possibly on every poll, so it must be cheap when idle.
         """
+        return None
+
+    def send_due_notifies(self) -> None:
+        """Tell the secondaries of what was written since the last call (#7319).
+
+        For a driver that has to ask its daemon for the NOTIFYs and may wait for the
+        answer (PowerDNS). The sync loop calls this between two polls, when the last one
+        is applied and reported. The other daemons send them by themselves."""
         return None
 
     def apply_config(self, bundle: dict[str, Any]) -> None:

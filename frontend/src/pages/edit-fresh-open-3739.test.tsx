@@ -105,6 +105,7 @@ const opts = (over: Partial<DNSServerOptions> = {}) =>
     allow_transfer: ["none"],
     query_log_enabled: false,
     response_log_enabled: false,
+    query_log_sample_rate: 1,
     query_log_channel: "file",
     query_log_file: "/var/log/named/queries.log",
     query_log_severity: "info",
@@ -123,6 +124,12 @@ const opts = (over: Partial<DNSServerOptions> = {}) =>
     serve_stale_enabled: false,
     stale_answer_ttl: null,
     max_stale_ttl: null,
+    ixfr_from_differences: null,
+    max_journal_size: null,
+    notify_defer: null,
+    stale_refresh_time: null,
+    max_recursion_queries: null,
+    max_query_count: null,
     dnsdist_enabled: false,
     dnsdist_max_qps_per_client: null,
     dnsdist_action: "truncate",
@@ -174,6 +181,33 @@ describe("DNS group Options tab (#3739)", () => {
       recursive_clients: 5000,
       serve_stale_enabled: true,
       stale_answer_ttl: 30,
+    });
+  });
+
+  it("sets and clears ixfr-from-differences, max-journal-size, notify-defer (#3576)", async () => {
+    const fresh = opts({ notify_defer: 30 });
+    const updateOptions = vi.fn(() => Promise.resolve(fresh));
+    answers.dnsApi = {
+      getOptions: () => Promise.resolve(fresh),
+      updateOptions,
+      listServers: () => Promise.resolve([]),
+    };
+    open(<OptionsTab groupId="g-1" />);
+    await waitFor(() => expect(screen.getByDisplayValue("30")).toBeTruthy());
+    fireEvent.change(screen.getByDisplayValue("30"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("ixfr-from-differences"), {
+      target: { value: "yes" },
+    });
+    fireEvent.change(
+      screen.getByLabelText("max-journal-size (bytes, 4096 to 1 TiB)"),
+      { target: { value: "10485760" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Save Changes/ }));
+    await waitFor(() => expect(updateOptions).toHaveBeenCalled());
+    expect(updateOptions).toHaveBeenCalledWith("g-1", {
+      notify_defer: null,
+      ixfr_from_differences: "yes",
+      max_journal_size: 10485760,
     });
   });
 

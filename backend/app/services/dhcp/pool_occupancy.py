@@ -4,13 +4,14 @@ Occupancy is computed from the mirrored ``DHCPLease`` rows rather than a
 per-driver statistics call, so it works identically for Kea and Windows
 DHCP (both pull active leases into ``dhcp_lease``) with no agent-protocol
 change. A dynamic pool's *assigned* count is the number of distinct
-addresses inside ``[start_ip, end_ip]`` that are unavailable to a dynamic
+addresses it serves (its range, less the scope's ``excluded`` / ``reserved``
+ranges, #6198) that are unavailable to a dynamic
 client: active-lease IPs **union** in-pool static reservations. Reservations
 are counted even when the reserved device is currently offline (no active
 lease) — the address is still withheld from the dynamic set, so counting
 leases alone under-reports exhaustion (#631). The union (not a sum) keeps a
 reserved-and-currently-online device from being double-counted. *Total* is
-the address count of the inclusive range.
+the count of served addresses.
 
 This is the data source for both the ``find_dhcp_pool_occupancy`` MCP tool
 and the ``dhcp_pool_exhaustion`` alert evaluator.
@@ -18,16 +19,28 @@ and the ``dhcp_pool_exhaustion`` alert evaluator.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dhcp_pool_segments import WITHHELD_POOL_TYPES, served_segments
 from app.models.dhcp import DHCPLease, DHCPPool, DHCPStaticAssignment
+
+# Lease and reservation rows read between two turns of the event loop.
+_LEASE_BATCH = 2000
+
+
+class _PoolBounds(NamedTuple):
+    id: uuid.UUID
+    scope_id: uuid.UUID
+    start_ip: Any
+    end_ip: Any
 
 
 @dataclass(frozen=True)
@@ -62,106 +75,88 @@ def pool_total_addresses(start_ip: str, end_ip: str) -> int:
     return n if n > 0 else 0
 
 
-def _ints_in_range(ips: Iterable[object], start: int, end: int) -> set[int]:
-    """Distinct integer IPs from ``ips`` that fall inside ``[start, end]``.
-
-    Malformed / wrong-family values are skipped rather than raising, so a bad
-    row can't blow up occupancy.
-    """
-    out: set[int] = set()
-    for ip in ips:
-        try:
-            value = int(ipaddress.ip_address(str(ip)))
-        except (ValueError, TypeError):
-            continue
-        if start <= value <= end:
-            out.add(value)
-    return out
-
-
 async def compute_pool_occupancy(db: AsyncSession, pool: DHCPPool) -> PoolOccupancy:
-    """Return live occupancy for one pool.
-
-    ``assigned`` is the count of distinct in-range addresses that are
-    unavailable to a dynamic client: active-lease IPs union in-pool static
-    reservations (#631). Reservations are soft-delete-filtered by the global
-    ORM listener. Range membership is checked in Python (ints) rather than via
-    an INET SQL cast so leases + reservations share one comparison path.
-    """
-    total = pool_total_addresses(pool.start_ip, pool.end_ip)
-    if total == 0:
-        # Malformed / inverted / mixed-family range — skip the DB query
-        # entirely so a bad pool can't make occupancy blow up.
-        return PoolOccupancy(assigned=0, total=0)
-    start = int(ipaddress.ip_address(str(pool.start_ip)))
-    end = int(ipaddress.ip_address(str(pool.end_ip)))
-    lease_ips = (
-        (
-            await db.execute(
-                select(DHCPLease.ip_address)
-                .where(DHCPLease.scope_id == pool.scope_id)
-                .where(DHCPLease.state == "active")
-            )
-        )
-        .scalars()
-        .all()
-    )
-    reservation_ips = (
-        (
-            await db.execute(
-                select(DHCPStaticAssignment.ip_address).where(
-                    DHCPStaticAssignment.scope_id == pool.scope_id
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    occupied = _ints_in_range(lease_ips, start, end) | _ints_in_range(reservation_ips, start, end)
-    return PoolOccupancy(assigned=len(occupied), total=total)
+    """Return live occupancy for one pool. See :func:`compute_pool_occupancy_batch`."""
+    return (await compute_pool_occupancy_batch(db, [pool]))[pool.id]
 
 
 async def compute_pool_occupancy_batch(
-    db: AsyncSession, pools: Sequence[DHCPPool]
+    db: AsyncSession, pools: Sequence[Any]
 ) -> dict[uuid.UUID, PoolOccupancy]:
     """Occupancy for many pools in a single lease query (no N+1).
+
+    ``total`` is what the pool serves: the scope's ``excluded`` / ``reserved``
+    ranges inside it are not leasable, so they count in neither number (#6198).
+    ``assigned`` is the count of distinct served addresses that are unavailable
+    to a dynamic client: active-lease IPs union in-pool static reservations
+    (#631). Reservations are soft-delete-filtered by the global ORM listener.
+    Range membership is checked in Python (ints) rather than via an INET SQL
+    cast so leases + reservations share one comparison path.
+
+    ``pools`` are ``DHCPPool`` rows, or plain result rows carrying their
+    ``id``, ``scope_id``, ``start_ip`` and ``end_ip``. The counting runs in a
+    worker thread: it grows with pools times leases, and the API calls this
+    from its event loop (#6716).
 
     Fetches the distinct active-lease ``(scope_id, ip)`` pairs for every
     scope the pools live in with one query, then buckets them into pool
     ranges in memory. Use this in hot paths (the 60s alert tick, the MCP
     tool) instead of calling :func:`compute_pool_occupancy` per pool.
     """
-    result: dict[uuid.UUID, PoolOccupancy] = {}
-    totals: dict[uuid.UUID, int] = {}
-    valid: list[DHCPPool] = []
-    for pool in pools:
-        total = pool_total_addresses(pool.start_ip, pool.end_ip)
-        totals[pool.id] = total
-        if total == 0:
-            result[pool.id] = PoolOccupancy(assigned=0, total=0)
-        else:
-            valid.append(pool)
-    if not valid:
-        return result
+    if not pools:
+        return {}
 
-    scope_ids = {p.scope_id for p in valid}
-    lease_rows = (
-        await db.execute(
-            select(DHCPLease.scope_id, DHCPLease.ip_address)
-            .where(DHCPLease.scope_id.in_(scope_ids))
-            .where(DHCPLease.state == "active")
-            .distinct()
-        )
-    ).all()
+    # Plain values only cross into the thread, never an ORM object.
+    bounds = [_PoolBounds(p.id, p.scope_id, p.start_ip, p.end_ip) for p in pools]
+    scope_ids = {p.scope_id for p in bounds}
+    # One row per leased address, so read in batches: the event loop runs
+    # between them. One statement each, so every batch is of one snapshot.
+    lease_rows = await _read_in_batches(
+        db,
+        select(DHCPLease.scope_id, DHCPLease.ip_address)
+        .where(DHCPLease.scope_id.in_(scope_ids))
+        .where(DHCPLease.state == "active")
+        .distinct(),
+    )
     # In-pool static reservations withhold their address from the dynamic set
-    # too (#631). Soft-delete-filtered by the global ORM listener.
-    reservation_rows = (
+    # too (#631). Soft-delete-filtered by the global ORM listener. As many as
+    # there are leases on an estate that reserves its addresses, so batched too.
+    reservation_rows = await _read_in_batches(
+        db,
+        select(DHCPStaticAssignment.scope_id, DHCPStaticAssignment.ip_address).where(
+            DHCPStaticAssignment.scope_id.in_(scope_ids)
+        ),
+    )
+    withheld_rows = (
         await db.execute(
-            select(DHCPStaticAssignment.scope_id, DHCPStaticAssignment.ip_address).where(
-                DHCPStaticAssignment.scope_id.in_(scope_ids)
+            select(DHCPPool.scope_id, DHCPPool.pool_type, DHCPPool.start_ip, DHCPPool.end_ip).where(
+                DHCPPool.scope_id.in_(scope_ids),
+                DHCPPool.pool_type.in_(WITHHELD_POOL_TYPES),
             )
         )
     ).all()
+    return await asyncio.to_thread(
+        _count_occupied, bounds, lease_rows, reservation_rows, withheld_rows
+    )
+
+
+async def _read_in_batches(db: AsyncSession, statement: Any) -> list[Any]:
+    """Every row of ``statement``, fetched ``_LEASE_BATCH`` at a time."""
+    stream = await db.stream(statement.execution_options(yield_per=_LEASE_BATCH))
+    rows: list[Any] = []
+    async for batch in stream.partitions():
+        rows.extend(batch)
+    return rows
+
+
+def _count_occupied(
+    pools: Sequence[_PoolBounds],
+    lease_rows: Sequence[Any],
+    reservation_rows: Sequence[Any],
+    withheld_rows: Sequence[Any],
+) -> dict[uuid.UUID, PoolOccupancy]:
+    result: dict[uuid.UUID, PoolOccupancy] = {}
+    totals = {p.id: pool_total_addresses(p.start_ip, p.end_ip) for p in pools}
     # Bucket occupied IPs (as ints) into a per-scope set so a reserved-and-
     # currently-leased address is counted once, not twice.
     by_scope: dict[uuid.UUID, set[int]] = {}
@@ -176,11 +171,24 @@ async def compute_pool_occupancy_batch(
     _bucket(lease_rows)
     _bucket(reservation_rows)
 
-    for pool in valid:
-        start = int(ipaddress.ip_address(str(pool.start_ip)))
-        end = int(ipaddress.ip_address(str(pool.end_ip)))
-        assigned = sum(1 for v in by_scope.get(pool.scope_id, ()) if start <= v <= end)
-        result[pool.id] = PoolOccupancy(assigned=assigned, total=totals[pool.id])
+    withheld: dict[uuid.UUID, list[Any]] = {}
+    for row in withheld_rows:
+        withheld.setdefault(row.scope_id, []).append(row)
+
+    for pool in pools:
+        if totals[pool.id] == 0:
+            result[pool.id] = PoolOccupancy(assigned=0, total=0)
+            continue
+        segments = served_segments(pool, withheld.get(pool.scope_id, []))
+        if segments is None:
+            start = int(ipaddress.ip_address(str(pool.start_ip)))
+            end = int(ipaddress.ip_address(str(pool.end_ip)))
+            segments = [(start, end)]
+        assigned = sum(
+            1 for v in by_scope.get(pool.scope_id, ()) if any(s <= v <= e for s, e in segments)
+        )
+        total = sum(e - s + 1 for s, e in segments)
+        result[pool.id] = PoolOccupancy(assigned=assigned, total=total)
     return result
 
 

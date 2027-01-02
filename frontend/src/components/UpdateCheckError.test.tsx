@@ -1,7 +1,14 @@
 /** @vitest-environment jsdom */
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { UpdateCheckError } from "./UpdateCheckError";
+
+const who = vi.hoisted(() => ({ isSuperadmin: true }));
+
+// The sentence is worded by the gate of the switch it names (#5391).
+vi.mock("@/hooks/usePermissions", () => ({
+  usePermissions: () => ({ isSuperadmin: who.isSuperadmin }),
+}));
 
 const base = {
   latest_checked_at: "2026-10-23T10:00:00Z",
@@ -73,5 +80,34 @@ describe("UpdateCheckError", () => {
     const chip = screen.getByRole("status");
     expect(chip.textContent).toContain("check failed");
     expect(chip.className).toContain("amber");
+  });
+  it("words the way out by the Settings switch's superadmin gate (#5391)", () => {
+    const info = {
+      ...base,
+      latest_check_error: "Could not connect to api.github.com:443",
+      latest_check_error_kind: "unreachable" as const,
+    };
+    who.isSuperadmin = false;
+    try {
+      const { unmount } = render(<UpdateCheckError compact info={info} />);
+      const title = screen.getByRole("status").getAttribute("title") ?? "";
+      expect(title).toContain(
+        "If it has no internet, a superadmin can turn the release check off in Settings → Updates.",
+      );
+      expect(title).not.toContain("internet, turn the release check off");
+      unmount();
+      render(<UpdateCheckError info={info} />);
+      expect(screen.getByRole("status").textContent).toContain(
+        "a superadmin can turn the release check off",
+      );
+    } finally {
+      who.isSuperadmin = true;
+    }
+    render(<UpdateCheckError compact info={info} />);
+    expect(
+      screen.getAllByRole("status").at(-1)?.getAttribute("title"),
+    ).toContain(
+      "If it has no internet, turn the release check off in Settings → Updates.",
+    );
   });
 });

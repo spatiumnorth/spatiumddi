@@ -113,6 +113,8 @@ def test_bind9_spawn_arms_the_liveness_check(tmp_path: Path, monkeypatch) -> Non
     conf.write_text("options {};\n")
     monkeypatch.setattr(bind9, "find_running_daemon", lambda comm: None)
     monkeypatch.setattr(bind9, "wait_for_daemon", lambda comm, pid, timeout_s=5.0: True)
+    # The argv depends on the runner's own CPU quota (#5975); pin "no quota".
+    monkeypatch.setattr(bind9, "_cgroup_cpu_quota", lambda: None)
     spy = _LogSpy()
     monkeypatch.setattr(bind9, "log", spy)
     spawned: list[list[str]] = []
@@ -238,6 +240,11 @@ class _ScriptedDriver(DriverBase):
             self.hook_running()
         return self.running
 
+    def stop_daemon(self, timeout_s: float = 30.0) -> bool:
+        # #5596 — a SIGTERM must NOT stop the daemon: it keeps answering until
+        # the container is torn down. The supervisor never calls this.
+        raise AssertionError("the supervisor must not stop the daemon on SIGTERM")
+
     def launch(self) -> None:
         self.daemon_pid = 4242
         self.running = True
@@ -248,6 +255,9 @@ class _ScriptedDriver(DriverBase):
 
 class _Idle:
     """Stands in for every thread-bearing component: blocks until stopped."""
+
+    def queue_ack(self, ack: Any) -> None:
+        self.pending_acks.append(ack)
 
     def __init__(self, *a: Any, **kw: Any) -> None:
         self._stop = threading.Event()
@@ -263,6 +273,19 @@ class _Idle:
 
     def announce(self) -> None:
         # HeartbeatClient's (#4139): the pre-boot-apply announce heartbeat.
+        pass
+
+    def goodbye(self) -> None:
+        # HeartbeatClient's (#7429): told to stop.
+        self.goodbyes = getattr(self, "goodbyes", 0) + 1
+
+    def wait_quiescent(self, thread: Any, timeout_s: float) -> bool:
+        # SyncLoop's (#5596): the exit waits for an apply in progress.
+        self.quiesce_calls = getattr(self, "quiesce_calls", 0) + 1
+        return True
+
+    def retry_ready_marker(self) -> None:
+        # SyncLoop's (#5596): the per-tick stamp retry.
         pass
 
     def note_orderly_exit(self) -> None:
@@ -291,9 +314,10 @@ def supervised(agent_cfg: AgentConfig, monkeypatch):
 
     Yields a namespace: ``run(script, cfg=None)`` executes the supervisor,
     firing ``script[n]`` at tick ``n``, and returns the exit code; ``sigterm()``
-    raises SIGTERM and then waits for the stopped worker threads to actually
-    die — the order the live agent sees, since its 1 s sleep outlasts them;
-    ``settle(names)`` waits for just those threads; ``idles`` are the stubs.
+    raises SIGTERM; its handler only leaves a note (#6687), and the loop stops
+    the worker threads once it has ended, so ``run`` checks that they did after
+    every exit 0; ``settle(names)`` waits for just those threads; ``idles`` are
+    the stubs.
     """
     drv = _ScriptedDriver(agent_cfg.state_dir)
     idles: list[_Idle] = []
@@ -310,7 +334,6 @@ def supervised(agent_cfg: AgentConfig, monkeypatch):
 
     def sigterm() -> None:
         signal.raise_signal(signal.SIGTERM)  # the handler runs before we return
-        settle()
 
     def _idle(*a: Any, **kw: Any) -> _Idle:
         o = _Idle(*a, **kw)
@@ -326,6 +349,7 @@ def supervised(agent_cfg: AgentConfig, monkeypatch):
         "QueryLogShipper",
         "RndcStatusPoller",
         "IngestWorker",
+        "DnssecGuard",
     ):
         monkeypatch.setattr(supervisor, name, _idle)
     spy = _LogSpy()
@@ -333,18 +357,22 @@ def supervised(agent_cfg: AgentConfig, monkeypatch):
     ticks: list[int] = []
 
     def run(script: dict[int, Any], cfg: AgentConfig | None = None) -> int:
-        def fake_sleep(seconds: float) -> None:
+        def fake_sleep(stopping_event: threading.Event, seconds: float) -> bool:
             assert seconds == 1.0
             ticks.append(len(ticks) + 1)
             action = script.get(ticks[-1])
             if action is not None:
                 action()
             assert len(ticks) < 1000, "the supervisor never exited"
+            return False
 
-        monkeypatch.setattr(supervisor.time, "sleep", fake_sleep)
+        monkeypatch.setattr(supervisor, "_idle_wait", fake_sleep)
         saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
         try:
-            return supervisor.run(cfg if cfg is not None else agent_cfg)
+            rc = supervisor.run(cfg if cfg is not None else agent_cfg)
+            if rc == 0:
+                settle()
+            return rc
         finally:
             for s, h in saved.items():
                 signal.signal(s, h)
@@ -434,7 +462,7 @@ def test_a_thread_that_dies_while_not_stopping_still_exits_2(supervised) -> None
 
 
 def test_a_stop_that_lands_inside_the_daemon_check_is_still_a_stop(supervised) -> None:
-    """``_sig`` runs between bytecodes, so the tick's stop check closes the
+    """The handler runs between bytecodes, so the tick's stop check closes the
     1 s sleep but not the checks themselves: a SIGTERM that lands while the
     loop is inside ``daemon_running()`` — a rollout that took named first —
     used to reach ``dns_daemon_exited`` and exit 2."""
@@ -455,9 +483,10 @@ def test_a_stop_that_lands_inside_the_daemon_check_is_still_a_stop(supervised) -
 
 
 def test_a_stop_that_lands_inside_the_thread_check_is_still_a_stop(supervised) -> None:
-    """The same window on the other check: the daemon is fine, the stop lands
-    after the daemon check has passed, and the threads it stopped are dead by
-    the time the thread check runs — ``dns_agent_thread_died``, exit 2."""
+    """The same window on the other check: the daemon is fine and the stop lands
+    after the daemon check has passed. When the handler itself stopped the
+    threads, the thread check then found them dead — ``dns_agent_thread_died``,
+    exit 2."""
     sv = supervised
 
     def stop_after_the_daemon_check() -> None:

@@ -11,6 +11,11 @@
 > HA prototypes). Read those for the exhaustive option tables — this page
 > avoids duplicating them.
 
+> The chart is published as an OCI artifact at
+> `oci://ghcr.io/spatiumnorth/charts/spatiumddi` and listed on
+> [Artifact Hub](https://artifacthub.io/packages/search?repo=spatiumddi)
+> [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/spatiumddi)](https://artifacthub.io/packages/search?repo=spatiumddi).
+
 > **Picking a deployment shape?** See
 > [`TOPOLOGIES.md`](TOPOLOGIES.md) for reference production topologies with
 > sizing notes (single VM through HA cloud + on-prem hybrid). For the
@@ -54,8 +59,8 @@ resolves as the latest on its own (#1182).
 
 ### Prerequisites
 
-- Kubernetes 1.31+
-- Helm 3.8+ (required for OCI registry support)
+- Kubernetes 1.31+ (the chart's declared floor; CI tests the charts on 1.36)
+- Helm 3.8+, which is required for OCI registry support. CI lints and renders the charts with Helm 4, and the appliance installs them with Helm 4, so Helm 4 is the tested version
 - A `StorageClass` supporting `ReadWriteOnce` (Postgres, Redis, and agent
   state all use PVCs)
 - An Ingress controller or `LoadBalancer` for external access (optional —
@@ -77,6 +82,33 @@ that adds the Red Hat UBI 9 images and the certified values profile
 (`values-openshift-certified.yaml`). OpenShift 4.21 and earlier, and OKD, are
 not tested and not supported. Report a problem on a supported version in
 [GitHub Issues](https://github.com/spatiumnorth/spatiumddi/issues).
+
+**Red Hat Ecosystem Catalog**
+
+SpatiumDDI is listed in the Red Hat Ecosystem Catalog as
+[Partner Validated for Red Hat OpenShift](https://catalog.redhat.com/en/software/container-stacks/detail/6af49e43879a2dda6c257559).
+Its four Red Hat Universal Base Image 9 images, the ones the certified values
+profile installs, are Red Hat certified:
+[spatiumddi-api](https://catalog.redhat.com/en/software/containers/spatiumnorth/spatiumddi-api/6afe3a343f920ff278cf212a),
+[spatiumddi-frontend](https://catalog.redhat.com/en/software/containers/spatiumnorth/spatiumddi-frontend/6afe3a3d071e4d6a9cc1d123),
+[dns-bind9](https://catalog.redhat.com/en/software/containers/spatiumnorth/dns-bind9/6afe3a562f24a256f824dc01)
+and
+[dhcp-kea](https://catalog.redhat.com/en/software/containers/spatiumnorth/dhcp-kea/6afe3a6f8bdde86e465f92ea).
+The images carry a `-ubi` tag suffix on GHCR (for example `1.1.2-ubi`). The
+Helm chart is a Red Hat certified chart from 1.0.1, published in the OpenShift
+Helm chart repository, so it can be installed from the OpenShift console's
+Helm catalog or with Helm:
+
+```bash
+helm repo add openshift-helm-charts https://charts.openshift.io/
+helm install spatiumddi openshift-helm-charts/spatiumddi \
+  --version 1.1.2 -n spatiumddi --create-namespace \
+  -f values-openshift-certified.yaml
+```
+
+Take `values-openshift-certified.yaml` from the chart
+(`helm show values` prints only the default values; `helm pull --untar` gives
+the whole chart) and add your own overrides after it.
 
 The chart installs on OpenShift under its **default** SecurityContextConstraints:
 the control plane runs under plain `restricted-v2`, with no grant. It is the
@@ -172,19 +204,17 @@ ship radvd, for platforms where you grant it). `restricted-v3` (4.22+) also requ
 false`; set the per-workload `hostUsers` values where the chart offers them
 (api, worker, beat, redis).
 
-**Red Hat certification status.** The chart and images are **not yet** Red Hat
-certified. Partner Connect certification components exist for the four `-ubi`
-images, and when the repository secret `PYXIS_API_TOKEN` is set the release
-submits `preflight` results for each image and architecture against the published
-`ghcr.io/spatiumnorth/<image>:<version>-ubi` (the `submit-ubi-preflight` job; it is
-non-gating and skipped without the secret). Certification stays pending until Red
-Hat reviews and publishes them. What exists is everything short of it. Every image carries `name`,
-`vendor`, `version`, `release`, `summary`, `description`, `maintainer` and `url`
-labels (plus the `org.opencontainers.image.*` set) and the project `LICENSE` and
-`NOTICE` under `/licenses`; the chart has a `values.schema.json`,
-`charts.openshift.io/*` annotations in `Chart.yaml` and a `helm test` hook
-(`helm test <release>` checks the api and the frontend answer); and four of the
-images have Red Hat UBI 9 variants, described next.
+**Red Hat certification status.** From 1.0.1 the chart is a Red Hat certified
+Helm chart and the four `-ubi` images are Red Hat certified and published (see
+"Red Hat Ecosystem Catalog" above). The release submits `preflight` results for
+each `-ubi` image and architecture against the published
+`ghcr.io/spatiumnorth/<image>:<version>-ubi` (the `submit-ubi-preflight` job;
+non-gating, and skipped without the `PYXIS_API_TOKEN` repository secret). Every
+image carries `name`, `vendor`, `version`, `release`, `summary`, `description`,
+`maintainer` and `url` labels (plus the `org.opencontainers.image.*` set) and the
+project `LICENSE` and `NOTICE` under `/licenses`; the chart has a
+`values.schema.json`, `charts.openshift.io/*` annotations in `Chart.yaml` and a
+`helm test` hook (`helm test <release>` checks the api and the frontend answer).
 
 **UBI image variants and the certified profile (#3913).** The api, frontend,
 `dns-bind9` and `dhcp-kea` images are also published on `ubi9` as
@@ -953,6 +983,58 @@ lease on the group's Leases tab under DHCP. Packet logging is on by default
 
 ---
 
+### Several agents from one entry (`replicas`, #4175)
+
+A DNS entry can run N agents instead of listing N entries:
+
+```yaml
+dnsAgents:
+  servers:
+    - name: ns
+      group: internal-resolvers
+      replicas: 3
+      requiredAntiAffinity: true            # one per node, hard rule
+      podDisruptionBudget: { enabled: true } # maxUnavailable: 1
+      service: { type: LoadBalancer }
+```
+
+- **Identity.** Each replica is a pod of the entry's StatefulSet and registers as
+  its own server in the group, named after the pod (`ns-0`, `ns-1`, `ns-2`,
+  prefixed by flavor in the object names). Each has its own `agent-state` and
+  `dns-state` volumes, so it keeps serving from its cached config if the control
+  plane is unreachable. Scaling down leaves the removed pods' server rows and
+  PVCs behind; delete them yourself.
+- **Rolling.** The StatefulSet's `OrderedReady` RollingUpdate restarts one agent
+  at a time and waits for Ready, so a `helm upgrade` or Argo sync never takes
+  every agent down at once.
+- **Placement.** `requiredAntiAffinity: true` adds a required one-per-node rule
+  scoped to this entry (the chart's built-in rule is only preferred, and a
+  `podAntiAffinity` of your own replaces it). `topologySpreadConstraints` is
+  per entry; a constraint without a `labelSelector` is scoped to the entry.
+  Without a required rule or a constraint two replicas can share a node. The
+  shared `component=dns-agent` label spans **every** entry, so a constraint
+  you write with your own selector on that label counts agents across all
+  entries.
+- **PodDisruptionBudget.** `podDisruptionBudget.enabled` renders one per entry
+  when `replicas > 1` (`maxUnavailable`, default 1, or `minAvailable`). Its
+  selector is the entry's own pods, so budgets of different entries never
+  overlap.
+- **Group label.** `groupLabel: true` puts `spatiumddi.org/agent-group: <group>`
+  on the pods so a Service of your own can select one group's agents.
+- **Services.** The per-entry Service selects all replicas. With
+  `externalTrafficPolicy: Local` (the default for LoadBalancer) MetalLB BGP mode
+  announces the address from every node with a ready pod, L2 mode from one of
+  them; the "announced from the pod's node" assumption only holds at
+  `replicas: 1`.
+- **DHCP stays at 1.** `dhcpAgents.servers[].replicas` above 1 fails the render:
+  Kea HA needs exactly two peers that know each other's URLs. Declare two
+  entries and configure HA in the DHCP server group. The placement knobs
+  (`requiredAntiAffinity`, `topologySpreadConstraints`, `groupLabel`) apply to
+  DHCP too.
+- `replicas: 1` (the default) renders the same objects as before.
+- Storage must let a pod's volume follow it to another node (RWX or replicated
+  storage such as Longhorn) if you want pods to move after a node loss.
+
 ## 4. Migrations
 
 `migrate.enabled` (default `true`) renders a **regular Job** named per Helm
@@ -1093,6 +1175,27 @@ without one it holds the api at `minReplicas`. Install
 workload defines an HPA — `frontend` / `worker` are fixed-replica Deployments
 (scale by editing `*.replicas`) and `beat` is a hard singleton.
 
+### Worker liveness probe and restarts
+
+The worker has no HTTP listener. Its liveness probe runs
+`python -m app.worker_liveness`, which pings that one worker through Redis,
+every 60 s with 60 s to answer, and restarts the container after three
+failures in a row. The same probe is in the Helm chart (and so on the
+appliance) and in `k8s/base/`.
+
+| What happens | When the container is restarted |
+|---|---|
+| The worker's main process hangs, or it stops taking messages | 2.5 to 3.5 minutes later, plus up to 90 s (`terminationGracePeriodSeconds`) if it does not act on the stop |
+| Redis cannot be reached | not for 300 s; then after three more failures, about 7 to 9 minutes into the outage |
+| The node or the container is short of CPU | not, as long as one probe in three answers: it has 50 s, of which the worker's answer may take 20 s |
+| All pool children are stuck, the main process is fine | not: the ping is answered by the main process |
+
+A restart from the probe can look like an ordinary stop: exit code 0, reason
+`Completed`, `Warm shutdown` in the log. A main process that is really hung
+cannot act on the stop and is killed after the 90 s: exit code 137, reason
+`Error`. Either way the pod's events say `failed liveness probe`. A task that
+is running gets those 90 s to finish.
+
 ### Worker `NET_RAW`
 
 `nmap`'s SYN scans and `-O` OS detection (the device-profiling auto-nmap path)
@@ -1113,6 +1216,34 @@ Verified on k3s with the default (`false`): the worker's bounding set carries
 `NET_RAW`, and `nmap -sS` and `-O` both run. Where `NET_RAW` is absent, nmap can
 do only what an unprivileged process can, a TCP connect scan with no OS
 detection.
+
+### Container security contexts and disruption budgets
+
+Container-level hardening ([#1250](https://github.com/spatiumnorth/spatiumddi/issues/1250)),
+on top of the pod-level `seccompProfile: RuntimeDefault`:
+
+| Workload | Container context |
+|---|---|
+| beat, migrate Job | `runAsNonRoot`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]` |
+| api, worker | `runAsNonRoot`, uid/gid 1000, and the capability set narrowed to the runtime default's `NET_RAW` + `NET_BIND_SERVICE` by dropping the others by name |
+| frontend | unchanged: stock nginx starts as root and drops privileges itself |
+| Kea and BIND9 agents | unchanged: their entrypoints start as root, `chown`, then drop with `su-exec` / `setpriv` |
+
+The api and worker deliberately do **not** use `drop: ["ALL"]` or
+`allowPrivilegeEscalation: false`. The image's nmap and tcpdump carry file
+capabilities: `no_new_privs` makes the kernel ignore them, and a bounding set
+without `NET_RAW` + `NET_BIND_SERVICE` makes it refuse to exec nmap. The
+narrowed set adds nothing, so Pod Security `baseline` still admits the pods
+(the opt-in `worker.netRawCapability` is the one exception, see above). On
+OpenShift the uid is left to the restricted SCC (it refuses a pinned one) and
+the api and worker keep the SCC's own context.
+
+Each of the api, worker and frontend gets a PodDisruptionBudget with
+`maxUnavailable: 1` (`<workload>.podDisruptionBudget.enabled` /
+`.maxUnavailable`). It is rendered only while the workload can run more than
+one pod, and is never `minAvailable`: a `minAvailable: 1` budget on a single pod
+allows no disruptions and blocks every drain (the lesson of #3204). Beat is a
+singleton and has none. The plain `k8s/base/pdb.yaml` carries the same three.
 
 ### Pod Security levels
 
@@ -1150,12 +1281,38 @@ Set `postgresql.kind: cnpg` to render a CloudNativePG `Cluster` CR (a
 primary + streaming replicas with automatic failover) instead of the
 single-node StatefulSet.
 
-Replication is **asynchronous**: the `Cluster` sets no
+Replication is **asynchronous by default**: the `Cluster` sets no
 `postgresql.synchronous`, so a commit returns before a replica has it, and a
 failover can lose the last few commits (RPO > 0). That trades a small window
-of possible loss for write latency that does not depend on a replica. If you
-need zero data loss on failover, configure synchronous replication on the
-`Cluster` yourself and accept the latency.
+of possible loss for write latency that does not depend on a replica.
+
+For zero data loss on failover, opt in to synchronous replication with
+`postgresql.cnpg.synchronous.enabled: true` (it renders the `Cluster`'s
+`spec.postgresql.synchronous`; CNPG operator 1.25 or later, and the render
+fails with fewer than two instances). The trade-off is availability:
+
+- `dataDurability: required` (the default): every commit waits for `number`
+  replicas, and **writes block** while fewer than that many sync replicas are
+  available (for example a replica node is down and `number` equals the
+  replica count). Nothing is lost, but the API cannot write until a replica
+  returns or you turn the setting off.
+- `dataDurability: preferred`: the cluster drops to asynchronous replication
+  when no sync replica is available instead of blocking, so durability is not
+  guaranteed during that window.
+
+Every commit also pays a replica round-trip in either mode. `method` is `any`
+(quorum; default) or `first` (priority order); `number` is 1 to
+`instances - 1`.
+
+```yaml
+postgresql:
+  cnpg:
+    synchronous:
+      enabled: true
+      method: any
+      number: 1
+      dataDurability: required   # or preferred
+```
 
 ```yaml
 postgresql:
@@ -1185,7 +1342,7 @@ kubectl apply --server-side -f \
 
 > **Match the operator line to your cluster, not to this page.** CNPG
 > publishes a support matrix per minor: 1.30.x covers Kubernetes
-> 1.34-1.36, which is what the appliance ships (k3s v1.36.5+k3s1). On an
+> 1.34-1.36, which is what the appliance ships (k3s v1.36.7+k3s1). On an
 > older cluster, apply the CNPG line whose matrix includes your version
 > instead — a newer operator against an untested Kubernetes is the one
 > combination CNPG will not support.
@@ -1222,8 +1379,21 @@ Set `redis.kind: sentinel` to render a StatefulSet where each pod runs a
 sentinels which pod is the master and replicates from it (or starts as master
 when they name the pod itself); only when no sentinel answers, the whole set
 starting cold, does pod-0 start as master with the rest replicating from it.
+A pod on a new, empty volume does not become the master while another copy has
+data. It stays in `Init` until one of those is the master (#6861). While the
+sentinels name a master that does not answer, a pod waits too: for a minute, and
+with an empty volume as long as another copy has data. Once that master has been
+gone for 30 seconds and twice `redis.sentinel.downAfterMs` (40 s together), the
+pod asks the sentinels for another one (#6858). When all pods start at once, as
+after a power cut, `redis-0` is the master. If it does not come, the others
+choose another one, about two minutes after they started. If a pod stays in
+`Init` for longer than that, see
+[Troubleshooting](../TROUBLESHOOTING.md#redis-has-no-master-or-a-copy-stays-in-init).
 The sentinels elect a new master and fail over automatically. The api / worker / beat pick up a `sentinel://` URL and resolve
-the live master through the sentinels — no static master Service needed.
+the live master through the sentinels — no static master Service needed. Their
+settings name every sentinel, so when one does not answer the next one is asked
+(#7103). `REDIS_URL` has them in one URL, with commas. `CELERY_BROKER_URL` and
+`CELERY_RESULT_BACKEND` have a whole URL for each, joined with `;`.
 
 ```yaml
 redis:
@@ -1233,8 +1403,49 @@ redis:
     replicas: 3         # quorum = floor(replicas/2)+1 = 2 at 3 replicas
     masterName: mymaster
     downAfterMs: 5000
-    failoverTimeoutMs: 60000
+    failoverTimeoutMs: 20000  # a failover that failed is tried again after twice this
+    minReadySeconds: 30  # a rolling restart waits this long after each pod
 ```
+
+**A rolling restart (#6935).** `kubectl rollout restart`, or an upgrade that
+changes these pods, restarts them one by one, the last one first, and waits 30
+seconds after each. With three pods that takes about a minute and a half. In the
+30 seconds the new sentinel hears which pod is the master, and the others find
+the new pod by its name. When the pod of the master restarts, the sentinels promote another
+one, which takes 7 to 8 seconds. The pod waits for that in `Init`, for 15 seconds
+at the most, and then follows the new master. It would be a second one otherwise,
+until the sentinels tell it to follow, and what was written to it would be lost.
+
+**A split vote (#6941).** When the node of the master is lost, two sentinels are
+left, and it takes both votes to make another pod the master. Redis has one after
+6 to 8 seconds as a rule. Now and then both begin at the same moment, each votes
+for itself, and nobody has a majority. They try again after twice their
+`failover-timeout`, so Redis has a master about 50 seconds after the loss then.
+That timeout is `redis.sentinel.failoverTimeoutMs`, and each pod adds a second
+more than the one before it, so that the next vote is not split as well.
+
+Before 1.1.2 it was 60000, and Redis had no master for two minutes or longer. An
+upgrade with `--reuse-values` keeps that number: add
+`--set redis.sentinel.failoverTimeoutMs=20000`, or use `--reset-then-reuse-values`.
+A number of your own is kept too, and the pods add their second to it. Do not go
+below 10000: a sentinel that gave its vote away begins a failover of its own after
+twice that time, and the one it voted for can need 15 seconds. The pods read the
+number when they start. The upgrade to 1.1.2 restarts them, but a change of this value
+alone does not: do a rolling restart after it.
+
+When only the pod of the master restarted, and the vote was split, it does not wait
+for the next one: it starts as the master again 15 seconds after the loss, or at once
+when it is back later than that. Only a pod that is back 25 to 55 seconds after the
+loss, so shortly before the next vote, waits for that in `Init`, for 30 seconds at
+the most, and follows the new master.
+
+**A sentinel that stood still (#7153).** When a sentinel stands still for more than
+two seconds, on a busy machine for instance, it only watches for the next 30, and the
+others cannot choose without it. When the 30 seconds are over, they do, if they have
+not found the pod of the old master again by then. That can take them 20 seconds after
+its start. So a pod that would start as the master with less time left than that waits
+in `Init` until 5 seconds after the end, for 25 seconds at the most, and follows the
+new master.
 
 **Hard-power-loss hardening (#590).** Redis here is cache + Celery
 broker; Postgres is the store of record. Three changes make a single
@@ -1289,12 +1500,22 @@ nodes to one renders a single replica with no anti-affinity, but the old
 pod it replaces still carries the 3-node required term, which keeps a
 surged pod off the only node. So a one-node appliance takes a brief api /
 worker outage on each rollout, as its frontend already does with
-`Recreate`.
+`Recreate`. Two rollouts at one replica surge first and keep the old pod
+serving until the new one is ready. One is a rollback to an older release
+(#3780). The other is the api's own part of a demote to one node (#5582):
+above one replica its pods carry the label `spatiumddi.org/one-per-node`
+and their required term selects only pods that carry it, so they still keep
+to one per node, and the last of them does not keep the one-node pod off.
+The worker keeps the component-wide term and retires first, so background
+jobs wait while its new pod starts.
 
 > **The raw HA prototypes in `k8s/ha/`** (`postgres-cluster.yaml`,
 > `redis-sentinel.yaml`) are non-Helm references — useful if you're
 > assembling manifests by hand rather than using the chart. The chart's
-> `kind`-gated templates supersede them for Helm installs. The third file
+> `kind`-gated templates supersede them for Helm installs.
+> `redis-sentinel.yaml` starts its pods with the chart's script, so what
+> [Redis — Sentinel](#redis--sentinel) says of starts, restarts and votes is
+> true of it as well (#6981). The third file
 > there, `postgres-docker-compose.yaml`, is a Docker Compose overlay, not a
 > Kubernetes manifest, and does not work: Compose HA is unsupported in 1.0
 > (#1236).
@@ -1470,6 +1691,12 @@ At the first upgrade to a chart with #3111 the api's replica count changes
 hands; the [chart README](https://github.com/spatiumnorth/spatiumddi/blob/main/charts/spatiumddi/README.md#the-apis-replica-count-under-the-autoscaler-3111)
 says what each kind of release sees.
 
+If you have ever set `image.tag` (the command of the console's "Manual upgrade"
+dialog does), both forms keep it: Helm reports the new chart as deployed while
+the old release goes on running. `helm get values ddi -n spatiumddi` shows it.
+Add `--set image.tag=` (empty) to the command, and the images follow the chart
+again.
+
 Each upgrade renders a fresh per-revision migrate Job; the api / worker / beat
 pods' `wait-for-migrate` init containers hold their rollout until the new
 schema lands, so the new control-plane pods never come up against an
@@ -1527,6 +1754,57 @@ kubectl -n <namespace> delete pod <dhcp-kea-name>-0
 For the version path from 2026.10.02-1 to 1.0.0, and for the appliance and
 Compose shapes, see [Upgrading to 1.0.0](APPLIANCE.md#upgrading-to-100).
 
+### Upgrading to 1.1.0 on Helm
+
+Two things to check before the first `helm upgrade` to 1.1.0 (#5945).
+
+**PodDisruptionBudget names.** From 1.1.0 the chart renders its own
+PodDisruptionBudgets for the api, the worker and the frontend (#1250), named
+`<fullname>-api`, `<fullname>-worker` and `<fullname>-frontend`, while the
+workload can have more than one pod. If you added PDBs of your own while the
+chart had none, they most likely carry exactly those names, and the upgrade
+then meets an object it does not own (Helm refuses it; Argo CD reports a
+conflict). Delete your own before upgrading, or keep them and turn the
+chart's off:
+
+```yaml
+api:
+  podDisruptionBudget:
+    enabled: false
+worker:
+  podDisruptionBudget:
+    enabled: false
+frontend:
+  podDisruptionBudget:
+    enabled: false
+```
+
+The DNS and DHCP agent PDBs are per server entry and opt-in
+(`dnsAgents.servers[].podDisruptionBudget`), so a hand-made PDB across all
+agents keeps working.
+
+**The first rollout still stops each old agent at once.** The `preStop` sleep
+and the longer grace period that keep a DNS agent answering while it leaves
+the Service (#5596) come with 1.1.0's pod spec, so the 1.0.x agent pods this
+rollout replaces are stopped the old way. With MetalLB BGP (ECMP at the
+router) that costs a few failed queries per agent, about 3 in 5 seconds
+measured; L2 addresses were not affected at stop. Every later rollout has the
+`preStop`. To spread it out, hold the agents' StatefulSets before upgrading
+and release them one at a time:
+
+```bash
+# before the upgrade: hold every DNS agent StatefulSet (partition = its replicas)
+kubectl -n <namespace> patch statefulset <dns-agent-sts> \
+  -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":<replicas>}}}}'
+# after helm upgrade: release one StatefulSet, wait for it to be Ready, then the next
+kubectl -n <namespace> patch statefulset <dns-agent-sts> \
+  -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":0}}}}'
+kubectl -n <namespace> rollout status statefulset <dns-agent-sts>
+```
+
+A GitOps controller that syncs the StatefulSet may revert the partition;
+pause its sync for the agents while you do this.
+
 ### Manual (manifest) upgrades
 
 If you're running the raw `k8s/base/` manifests instead of the chart, pin the
@@ -1565,6 +1843,8 @@ The Kubernetes-specific shape:
 
 ## See also
 
+- [`AIRGAP.md`](AIRGAP.md) — air-gapped installs, including every chart image
+  value an internal-registry mirror must set
 - [`charts/spatiumddi/README.md`](https://github.com/spatiumnorth/spatiumddi/blob/main/charts/spatiumddi/README.md) — full
   values reference, troubleshooting, and a `helm template` dev loop
 - [`k8s/README.md`](https://github.com/spatiumnorth/spatiumddi/blob/main/k8s/README.md) — raw `k8s/base/` manifests, the

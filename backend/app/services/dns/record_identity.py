@@ -13,6 +13,7 @@ create, and the Copilot).
 
 from __future__ import annotations
 
+import ipaddress
 import uuid
 from collections.abc import Iterable
 from types import SimpleNamespace
@@ -20,7 +21,39 @@ from types import SimpleNamespace
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import canonical_record_fields
 from app.models.dns import DNSRecord, DNSServer, DNSZone
+
+
+def address_value_key(value: str) -> str:
+    """An A / AAAA value as the address it names (#5826): ``2001:DB8:0:1:0:0:0:10``
+    and ``2001:db8:0:1::10`` are one value, so they compare as parsed addresses.
+    Text that is not an address compares trimmed."""
+    v = value.strip()
+    try:
+        return str(ipaddress.ip_address(v))
+    except ValueError:
+        return v
+
+
+def linked_record_represents(
+    rec: DNSRecord, *, zone_id: uuid.UUID, name: str, rtype: str, value: str
+) -> bool:
+    """Whether ``rec``, the operator record an address is linked to (Populate
+    from DNS sets ``ip.dns_record_id``, #2251), already is the A / AAAA IPAM
+    would write for it (#5826): same zone, owner name case-insensitive, same
+    type, and the same address however it is spelled. Whatever DNS view the
+    record is scoped to does not matter: writing another record of no view
+    beside it would be served in every view of the zone. Shared by the Sync DNS
+    preview (``sync_check``) and the apply path (``_sync_dns_record``), so both
+    read one record the same way."""
+    return (
+        not rec.auto_generated
+        and rec.zone_id == zone_id
+        and rec.name.lower() == name.lower()
+        and rec.record_type.upper() == rtype.upper()
+        and address_value_key(rec.value) == address_value_key(value)
+    )
 
 
 async def find_identical_record(
@@ -51,14 +84,23 @@ async def find_identical_record(
         DNSRecord.view_id.is_not_distinct_from(view_id),
         func.lower(DNSRecord.name) == name.lower(),
         func.upper(DNSRecord.record_type) == record_type.upper(),
-        func.btrim(DNSRecord.value) == value.strip(),
-        DNSRecord.priority.is_not_distinct_from(priority),
-        DNSRecord.weight.is_not_distinct_from(weight),
-        DNSRecord.port.is_not_distinct_from(port),
     )
     if exclude_id is not None:
         stmt = stmt.where(DNSRecord.id != exclude_id)
-    return (await db.execute(stmt.limit(1))).scalars().first()
+
+    # #6749 — compared as served, so a row stored before its value was
+    # normalised is still the same record.
+    def _identity(
+        v: str, prio: int | None, w: int | None, p: int | None
+    ) -> tuple[str, int | None, int | None, int | None]:
+        fields = canonical_record_fields(record_type, v, prio, w, p)
+        return (fields.value.strip(), fields.priority, fields.weight, fields.port)
+
+    wanted = _identity(value, priority, weight, port)
+    for row in (await db.execute(stmt)).scalars():
+        if _identity(row.value, row.priority, row.weight, row.port) == wanted:
+            return row
+    return None
 
 
 async def zone_target_readings(

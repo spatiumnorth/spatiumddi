@@ -47,6 +47,7 @@ import {
   type FirewallScopeKind,
   type FirewallSourceKind,
 } from "@/lib/api";
+import { readWholeNumber } from "@/lib/wholeNumber";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { WebUIAccessCard } from "@/components/WebUIAccessCard";
@@ -63,6 +64,7 @@ const ROLE_OPTIONS = [
   "dns-powerdns",
   "dns-technitium",
   "dhcp",
+  "looking-glass",
   "observer",
   "custom",
   "control-plane",
@@ -191,6 +193,7 @@ export function FirewallTab() {
               <button
                 key={s.key}
                 type="button"
+                aria-current={active ? "page" : undefined}
                 onClick={() => setSection(s.key)}
                 className={cn(
                   "flex w-full flex-col items-start gap-0.5 rounded-md px-2 py-1.5 text-left",
@@ -364,8 +367,10 @@ export function FirewallLogsSection() {
         <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-400">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           Logging is on, but firewall enforcement is off — no packets are being
-          dropped, so there's nothing to log yet. Turn on enforcement from the
-          Policies section.
+          dropped, so there's nothing to log yet.{" "}
+          {applianceGate.disabled
+            ? "A user with admin permission on the appliance can turn on enforcement from the Policies section."
+            : "Turn on enforcement from the Policies section."}
         </div>
       )}
 
@@ -771,7 +776,9 @@ function PoliciesSection() {
                       type="button"
                       onClick={() => toggle.mutate(p)}
                       className={cn(
-                        "rounded px-1.5 py-0.5 text-xs",
+                        // Nothing else on the row says whether the policy is
+                        // on, so it stays readable when off (#7299).
+                        "rounded px-1.5 py-0.5 text-xs disabled:opacity-100",
                         p.enabled
                           ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
                           : "bg-muted text-muted-foreground",
@@ -1067,12 +1074,18 @@ function emptyRow(seq: number): EditRow {
 
 function rowsToRules(rows: EditRow[]): FirewallRuleInput[] {
   return rows.map((r) => ({
-    seq: Number(r.seq) || 0,
+    seq: readWholeNumber("Seq", r.seq, 0) ?? 0,
     action: r.action,
     protocol: r.protocol,
-    ports: parseList(r.ports)
-      .map((p) => Number(p))
-      .filter((n) => !Number.isNaN(n)),
+    // A stored icmp row may still carry ports; the API refuses them.
+    ports:
+      r.protocol === "icmp" || r.protocol === "icmpv6"
+        ? []
+        : // A port that is no number is refused, never dropped: a rule left
+          // with no ports matches all of them (#6434).
+          parseList(r.ports).map(
+            (p) => readWholeNumber("Each port", p, 0, 65535) as number,
+          ),
     source_kind: r.source_kind,
     source_cidrs: r.source_kind === "cidr" ? parseList(r.source) : [],
     source_alias: r.source_kind === "alias" ? r.source.trim() || null : null,
@@ -1135,11 +1148,22 @@ function RuleRowsEditor({
                 <td className="px-1 py-1">
                   <select
                     value={r.protocol}
-                    onChange={(e) =>
-                      update(i, {
-                        protocol: e.target.value as FirewallProtocol,
-                      })
-                    }
+                    onChange={(e) => {
+                      const protocol = e.target.value as FirewallProtocol;
+                      const patch: Partial<EditRow> = { protocol };
+                      // icmp / icmpv6 carry no ports and only match their own
+                      // address family; the API refuses anything else.
+                      if (protocol === "icmp" || protocol === "icmpv6") {
+                        patch.ports = "";
+                        if (
+                          (protocol === "icmp" && r.family === "v6") ||
+                          (protocol === "icmpv6" && r.family === "v4")
+                        ) {
+                          patch.family = "both";
+                        }
+                      }
+                      update(i, patch);
+                    }}
                     className="rounded border bg-background px-1 py-0.5"
                   >
                     {PROTOCOLS.map((p) => (
@@ -1153,7 +1177,13 @@ function RuleRowsEditor({
                   <input
                     value={r.ports}
                     onChange={(e) => update(i, { ports: e.target.value })}
-                    placeholder="53, 80"
+                    disabled={r.protocol === "icmp" || r.protocol === "icmpv6"}
+                    placeholder={
+                      r.protocol === "icmp" || r.protocol === "icmpv6"
+                        ? "n/a"
+                        : "all ports"
+                    }
+                    title="Leave empty to match every port of this protocol"
                     className="w-20 rounded border bg-background px-1 py-0.5"
                   />
                 </td>
@@ -1200,7 +1230,14 @@ function RuleRowsEditor({
                     className="rounded border bg-background px-1 py-0.5"
                   >
                     {FAMILIES.map((f) => (
-                      <option key={f} value={f}>
+                      <option
+                        key={f}
+                        value={f}
+                        disabled={
+                          (r.protocol === "icmp" && f === "v6") ||
+                          (r.protocol === "icmpv6" && f === "v4")
+                        }
+                      >
                         {f}
                       </option>
                     ))}
@@ -1503,6 +1540,7 @@ const LAYER_LABELS: { key: string; label: string }[] = [
   { key: "control_plane", label: "Control-plane derived" },
   { key: "overlay", label: "Fleet / appliance overlay" },
   { key: "firewall_extra", label: "Operator override (firewall_extra)" },
+  { key: "logging", label: "Dropped-packet log" },
 ];
 
 function EffectiveSection() {
@@ -1609,6 +1647,18 @@ function EffectiveSection() {
             )}
           </div>
 
+          {(eff.warnings ?? []).length > 0 && (
+            <div className="space-y-1">
+              {eff.warnings.map((w, i) => (
+                <div
+                  key={i}
+                  className="rounded bg-amber-500/15 px-2 py-1 text-xs text-amber-700 dark:text-amber-300"
+                >
+                  <span className="font-medium">{w.kind}</span> — {w.detail}
+                </div>
+              ))}
+            </div>
+          )}
           <div className="grid gap-3 lg:grid-cols-2">
             <div className="space-y-2">
               <div className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
@@ -1726,7 +1776,7 @@ function PreviewSection() {
                   key={i}
                   className={cn(
                     "rounded px-2 py-1 text-xs",
-                    w.kind === "conflict"
+                    w.kind === "conflict" || w.kind === "unresolved_source"
                       ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
                       : "bg-muted text-muted-foreground",
                   )}

@@ -64,7 +64,7 @@ class DHCPServerGroup(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     __tablename__ = "dhcp_server_group"
 
-    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     # mode: load-balancing | hot-standby (only rendered when the group has >= 2 Kea peers)
     mode: Mapped[str] = mapped_column(String(20), nullable=False, default="hot-standby")
@@ -245,9 +245,23 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """Individual DHCP server (Kea instance or Windows DHCP) in a group."""
 
     __tablename__ = "dhcp_server"
+    # Unique among the servers that are not being removed (#6977). Partial, so that
+    # neither is a key of the table: a delete gives the name and the agent up while
+    # it holds the audit-chain lock, and an UPDATE of a key would wait there for
+    # every report of that agent that is under way.
     __table_args__ = (
-        UniqueConstraint("name", name="uq_dhcp_server_name"),
-        Index("ix_dhcp_server_agent_id", "agent_id", unique=True),
+        Index(
+            "uq_dhcp_server_name",
+            "name",
+            unique=True,
+            postgresql_where=sa_text("removing_at IS NULL"),
+        ),
+        Index(
+            "ix_dhcp_server_agent_id",
+            "agent_id",
+            unique=True,
+            postgresql_where=sa_text("removing_at IS NULL"),
+        ),
     )
 
     name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
@@ -287,6 +301,16 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Boolean, nullable=False, default=False, server_default=sa_text("false")
     )
 
+    # #6180 — what the last MAC block sync saw on a Windows server's Deny
+    # list: ``{read_at, enabled, entries: [{mac, description}], error}``, with
+    # only the entries that are not SpatiumDDI's. NULL = never read.
+    deny_filter_state: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # #6180 — the MAC blocks that existed when this server was upgraded past
+    # the releases that wrote Deny entries without a marker, as
+    # ``[{mac, text}]``. Set by the migration only, and cleared once a sync has
+    # read the list (rows the server refused to change stay); NULL = none left.
+    deny_legacy_blocks: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+
     # Agent bookkeeping (mirrors DNSServer — see docs/deployment/DNS_AGENT.md)
     agent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     agent_registered: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -309,6 +333,12 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
     agent_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # #5941 — since when an alert pass has found ``agent_version`` to be
+    # another release than the control plane's; NULL while it is not (or is
+    # not known). The clock of the ``agent_version_skew`` rule.
+    version_skew_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # What the agent says it can render, from its last heartbeat (e.g.
     # ``["ha_peer_tls"]``). NULL / missing entry = the agent predates the
     # feature; an older agent sends nothing and the heartbeat records ``[]``.
@@ -320,6 +350,12 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # older than 2.7, so upgrading an HA pair one node at a time breaks HA
     # mid-run. NULL = not reported yet (treat as UNKNOWN, never as "old").
     kea_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # #3790 — the Kea subnet ids the agent has applied, as last reported on the
+    # heartbeat. A member of an HA pair only ever carries subnets its partner
+    # also has, so each member's bundle names the other's set
+    # (``ConfigBundle.incremental``). NULL = never reported (older agent, or no
+    # apply yet): UNKNOWN, never "no subnets".
+    applied_subnet_ids: Mapped[list[int] | None] = mapped_column(JSONB, nullable=True)
 
     # ── #882 last config-apply verdict ────────────────────────────────────
     #
@@ -362,14 +398,25 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # #1067 — the agent's own word about the Kea daemon, reported on every
     # heartbeat (``daemon: {status, reason}``; sync.py sets ``degraded`` when a
     # control socket is unreachable or a config was rejected, ``ok`` after a
-    # good reload). Same shape and semantics as ``DNSServer`` — see there.
+    # good reload; kea_down.py for a Kea that keeps exiting, #6295). Same shape
+    # and semantics as ``DNSServer`` — see there.
     daemon_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
     daemon_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     daemon_status_since: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # #5704 — whether the agent's DISCOVER watch (the ``dhcp_discover_flood``
+    # alert's only data source) is actually counting, as last reported on the
+    # heartbeat: ``running`` | ``off`` (not asked for) | ``failed`` (asked for,
+    # but the sniffer could not start -- no CAP_NET_RAW, or no scapy). NULL =
+    # never reported (an older agent, or an agentless driver, which cannot
+    # watch): UNKNOWN, never "off".
+    discover_watch_state: Mapped[str | None] = mapped_column(String(20), nullable=True)
     agent_approved: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     agent_fingerprint: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: Fingerprint of the pre-shared key the agent is configured with, from
+    #: registration and heartbeats (#4738). Never returned by the API.
+    agent_key_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     # ── #3143 which agent PROCESS owns this server identity ──
     #
@@ -411,7 +458,24 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     maintenance_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
+    # #6977 - a delete was asked for, and a worker takes the leases and the log
+    # lines out (``app.services.dhcp.server_removal``). From that commit on the
+    # row is no server any more: it has no group, no agent and a name nobody else
+    # has, so whatever looks a server up by one of those does not find it, and an
+    # agent that still runs registers as a new server. ``removing_name`` and
+    # ``removing_group_id`` are the name and the group it had; no foreign key,
+    # the group may be deleted meanwhile. NULL = not being removed.
+    removing_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    removing_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    removing_group_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
+
     config_etag: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # #1111 — bumped in the transaction of every change that feeds this
+    # server's config bundle; ``DHCPAgentBundle.dirty_watermark`` is the value
+    # the stored bundle was rendered at (``services.dhcp.agent_bundle``).
+    bundle_dirty_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
     config_pushed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -651,6 +715,16 @@ class DHCPScope(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         ),
         Index("ix_dhcp_scope_group", "group_id"),
         Index("ix_dhcp_scope_subnet", "subnet_id"),
+        # #6867 — Kea refuses a config with one subnet id twice. Live rows only:
+        # a trashed scope keeps its number for a scope recreated in its place.
+        Index(
+            "uq_dhcp_scope_group_kea_subnet_id",
+            "group_id",
+            "address_family",
+            "kea_subnet_id",
+            unique=True,
+            postgresql_where=sa_text("deleted_at IS NULL"),
+        ),
     )
 
     group_id: Mapped[uuid.UUID] = mapped_column(
@@ -674,6 +748,13 @@ class DHCPScope(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     address_family: Mapped[str] = mapped_column(
         String(4), nullable=False, default="ipv4", server_default="ipv4"
     )
+
+    # The id Kea knows this scope's subnet by (#6867). Kea files every lease
+    # under it, so it is chosen once and stays when the subnet's CIDR changes
+    # (resize, merge, split). Set on flush by ``app.models.kea_subnet_id``,
+    # sent to the agent in its config bundle. NULL (a row written by an older
+    # release) means the agent derives it from the CIDR, as it used to.
+    kea_subnet_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     # ── DHCPv6 operating mode (issue #52) ───────────────────────────
     # Only meaningful for ``address_family == "ipv6"`` scopes; v4 ignores
@@ -962,6 +1043,17 @@ class DHCPStaticAssignment(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin,
             unique=True,
             postgresql_where=sa_text("deleted_at IS NULL"),
         ),
+        # DHCPv6 DUID-keyed reservations (#3900): unique per scope while live.
+        Index(
+            "uq_dhcp_static_scope_duid",
+            "scope_id",
+            "duid",
+            unique=True,
+            postgresql_where=sa_text("deleted_at IS NULL AND duid IS NOT NULL"),
+        ),
+        CheckConstraint(
+            "mac_address IS NOT NULL OR duid IS NOT NULL", name="ck_dhcp_static_identity"
+        ),
         Index("ix_dhcp_static_scope", "scope_id"),
         Index("ix_dhcp_static_mac", "mac_address"),
     )
@@ -972,12 +1064,17 @@ class DHCPStaticAssignment(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin,
         nullable=False,
     )
     ip_address: Mapped[str] = mapped_column(INET, nullable=False)
-    mac_address: Mapped[str] = mapped_column(MACADDR, nullable=False)
+    # Nullable since #3900: a DHCPv6 reservation may be keyed on ``duid``
+    # alone (the CHECK requires a MAC or a DUID). A v4 reservation still
+    # needs a MAC; the API refuses one without.
+    mac_address: Mapped[str | None] = mapped_column(MACADDR, nullable=True)
     client_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # DHCPv6 DUID identifier (issue #368). When set on a v6 scope's
     # reservation, the Kea driver keys the host reservation on ``duid``
     # instead of ``hw-address`` (DHCPv6 clients are identified by DUID).
-    duid: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Stored in canonical colon-hex form (``canonical_duid``); 400 wide like
+    # ``dhcp_lease.duid``, since RFC 8415's 130 octets are 389 characters (#3900).
+    duid: Mapped[str | None] = mapped_column(String(400), nullable=True)
     hostname: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     options_override: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
@@ -1172,6 +1269,12 @@ class DHCPLease(UUIDPrimaryKeyMixin, Base):
         Index("ix_dhcp_lease_server_mac", "server_id", "mac_address"),
         Index("ix_dhcp_lease_server_duid", "server_id", "duid"),
         Index("ix_dhcp_lease_state", "state"),
+        # The expiry sweep's ``state = 'active' AND expires_at < cutoff`` (#1255).
+        Index(
+            "ix_dhcp_lease_active_expires_at",
+            "expires_at",
+            postgresql_where=sa_text("state = 'active'"),
+        ),
         # #2262 — one row per lease identity per server, matching
         # ``agents._lease_identity``: a DHCPv4 lease is (address, MAC), a
         # DHCPv6 lease (address, DUID, IAID). Deliberately NOT unique on
@@ -1245,7 +1348,15 @@ class DHCPConfigOp(UUIDPrimaryKeyMixin, Base):
     """Queued op for the agent to apply (config push, restart, reload)."""
 
     __tablename__ = "dhcp_config_op"
-    __table_args__ = (Index("ix_dhcp_config_op_server_status", "server_id", "status"),)
+    __table_args__ = (
+        Index("ix_dhcp_config_op_server_status", "server_id", "status"),
+        # #1254 — terminal-row age prune.
+        Index(
+            "ix_dhcp_config_op_terminal_created",
+            "created_at",
+            postgresql_where=sa_text("status IN ('acked', 'failed')"),
+        ),
+    )
 
     server_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -1266,11 +1377,28 @@ class DHCPConfigOp(UUIDPrimaryKeyMixin, Base):
 DHCPRecordOp = DHCPConfigOp
 
 
+class DHCPWindowsWriteMark(Base):
+    """How many write-throughs a Windows DHCP server has begun (#7443).
+
+    A lease pull compares it before and after its read
+    (``services.dhcp.windows_write_mark``). No foreign key: the row is written
+    on a connection of its own, which must never wait for a lock on
+    ``dhcp_server`` that the writer's own transaction holds.
+    """
+
+    __tablename__ = "dhcp_windows_write_mark"
+
+    server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    writes: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+
+
 class DHCPLeaseHistory(UUIDPrimaryKeyMixin, Base):
     """Historical record of a DHCP lease that left the active set.
 
-    Written on absence-delete (pull_leases), time-based expiry sweep
-    (dhcp_lease_cleanup), and MAC-reassignment within pull_leases.
+    Written once per lease end: the agent's lease-events report
+    (released / expired / declined), the time-based expiry sweep
+    (dhcp_lease_cleanup), a teardown (``purge_lease``) and MAC-reassignment
+    within pull_leases. See ``services.dhcp.lease_history``.
     Retained for PlatformSettings.dhcp_lease_history_retention_days days
     (default 90).
     """
@@ -1367,9 +1495,10 @@ class DHCPPXEArchMatch(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     runs and most-specific matches fire first when the operator
     orders them right.
 
-    ``match_kind`` is informational + drives the UI's preset boot-
-    filename hints; the renderer treats both kinds the same. Kea
-    sees a class either way.
+    ``match_kind`` decides who the rule answers and drives the UI's preset
+    boot-filename hints. ``first_stage`` is for the firmware; ``ipxe_chain``
+    answers iPXE only (user class, option 77), and a profile that has one
+    gives iPXE none of its first-stage boot fields (#6539).
     """
 
     __tablename__ = "dhcp_pxe_arch_match"
@@ -1385,9 +1514,9 @@ class DHCPPXEArchMatch(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # match_kind: first_stage | ipxe_chain
     match_kind: Mapped[str] = mapped_column(String(20), nullable=False, default="first_stage")
     # Substring match on DHCP option 60 (vendor class identifier).
-    # ``PXEClient`` for first-stage TFTP boot, ``iPXE`` for the
-    # chained iPXE GET, ``HTTPClient`` for UEFI HTTP boot. Null =
-    # match anything (paired with arch_codes to filter).
+    # ``PXEClient`` for PXE firmware and the iPXE it loads,
+    # ``HTTPClient`` for UEFI HTTP boot. Null = match anything (paired
+    # with arch_codes to filter).
     vendor_class_match: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # List of DHCP option 93 (Client Architecture Type) values to
     # match — see issue #51 for the canonical lookup table. Null =
@@ -1416,6 +1545,8 @@ class DHCPPhoneProfile(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     one client-class per profile (gated by the vendor-class match);
     Kea evaluates classes globally, so a profile attached to *any*
     scope drives lease-time options for matching clients group-wide.
+    A profile without a match reaches the clients of its own scopes only
+    (#6420).
     """
 
     __tablename__ = "dhcp_phone_profile"
@@ -1436,9 +1567,8 @@ class DHCPPhoneProfile(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # Yealink / Cisco SPA / etc). Optional — operators can roll their
     # own profile that doesn't map to a curated vendor.
     vendor: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # Substring match on DHCP option-60 (vendor-class-id). Empty / null
-    # means "always match" (paired with a low priority + scope
-    # attachment for fencing).
+    # Prefix match on DHCP option-60 (vendor-class-id). Empty / null
+    # means every client of the attached scopes (#6420).
     vendor_class_match: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # Option set delivered when the match fires. Shape:
     # ``[{"code": 66, "name": "tftp-server-name", "value": "..."}, ...]``
@@ -1600,6 +1730,43 @@ class RAObservedRouter(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
 
+class DHCPDiscoverRate(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """The latest DISCOVER-rate reading for one MAC or one relay on a server (#4737).
+
+    The DHCP agent's opt-in DISCOVER watch counts DISCOVERs per client MAC and
+    per relay (``giaddr``) in a fixed window and ships only the sources above a
+    floor. One row per ``(server, kind, subject)`` holds the most recent
+    window; the ``dhcp_discover_flood`` alert reads rows whose window ended
+    recently. ``kind`` is ``mac`` (``subject`` is the client MAC) or ``relay``
+    (``subject`` is the relay address, ``distinct_macs`` is how many different
+    client MACs it forwarded in the window).
+
+    A reading is the present, not history, so a row is replaced by the next
+    window and pruned when it is a day old.
+    """
+
+    __tablename__ = "dhcp_discover_rate"
+    __table_args__ = (
+        UniqueConstraint("server_id", "kind", "subject", name="uq_dhcp_discover_rate_subject"),
+        Index("ix_dhcp_discover_rate_window_end", "window_end"),
+    )
+
+    server_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dhcp_server.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    subject: Mapped[str] = mapped_column(String(64), nullable=False)
+    # The relay the DISCOVERs arrived through (NULL = broadcast on the
+    # server's own segment). For a ``relay`` row this equals ``subject``.
+    giaddr: Mapped[str | None] = mapped_column(INET, nullable=True)
+    discovers: Mapped[int] = mapped_column(Integer, nullable=False)
+    distinct_macs: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    window_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    window_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class RARouterAllowlist(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """An operator-approved IPv6 RA source router (issue #524).
 
@@ -1640,7 +1807,48 @@ def _generate_ha_peer_credential(
         target.ha_peer_credential_encrypted = encrypted_credential()
 
 
+class DHCPAgentBundle(UUIDPrimaryKeyMixin, Base):
+    """The rendered config bundle of one agent-based DHCP server (#1111).
+
+    Built by the worker (``tasks.dhcp_agent_bundles``) and served by the agent
+    long-poll instead of rebuilding the group's scopes, pools and
+    reservations on the api's request loop once per agent per tick. One row
+    per server, replaced in place. ``bundle_etag`` is the driver bundle's own
+    ``compute_etag`` (the long-poll still mixes the per-server fleet and host
+    config blocks into the served ETag); ``body`` is the agent's wire
+    ``bundle`` object as compact JSON text. ``dirty_watermark`` is
+    ``DHCPServer.bundle_dirty_seq`` as the render read it; ``renderer_revision``
+    is ``agent_bundle.RENDERER_REVISION`` of the code that rendered it.
+    """
+
+    __tablename__ = "dhcp_agent_bundle"
+    __table_args__ = (UniqueConstraint("server_id", name="uq_dhcp_agent_bundle_server"),)
+
+    server_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dhcp_server.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    dirty_watermark: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    renderer_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    bundle_etag: Mapped[str] = mapped_column(String(128), nullable=False)
+    # False when the bundle carries no failover block (the long-poll clears
+    # the server's reported HA state for such a bundle, #3241).
+    has_failover: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    rendered_by: Mapped[str] = mapped_column(String(16), nullable=False)
+    render_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    built_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+# #6867 — registers the flush hook that gives every scope its Kea subnet id.
+# Imported here so every process that can write a scope has it.
+from app.models import kea_subnet_id as _kea_subnet_id  # noqa: E402,F401
+
 __all__ = [
+    "DHCPAgentBundle",
     "DHCPServerGroup",
     "DHCPServer",
     "DHCPScope",

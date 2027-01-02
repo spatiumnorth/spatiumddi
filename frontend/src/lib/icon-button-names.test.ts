@@ -109,6 +109,17 @@ function unnamedFields(fileName: string, code: string): number[] {
     ts.ScriptKind.TSX,
   );
   const found: number[] = [];
+  // Ids a `<label htmlFor>` in the file names: such a control has a label
+  // even though no label wraps it (#5397).
+  const labelled = new Set<string>();
+  const scan = (n: ts.Node) => {
+    if (ts.isJsxAttribute(n) && n.name.getText() === "htmlFor") {
+      const t = n.initializer?.getText();
+      if (t) labelled.add(t);
+    }
+    ts.forEachChild(n, scan);
+  };
+  scan(sf);
   const visit = (n: ts.Node, inLabel: boolean) => {
     const el = ts.isJsxElement(n)
       ? n.openingElement
@@ -119,7 +130,10 @@ function unnamedFields(fileName: string, code: string): number[] {
     if (el && FIELDS.has(tag) && !inLabel) {
       const props = el.attributes.properties;
       const attrs = props.filter(ts.isJsxAttribute);
-      const durable = attrs.some((a) => DURABLE.has(a.name.getText()));
+      const id = attrs.find((a) => a.name.getText() === "id");
+      const durable =
+        attrs.some((a) => DURABLE.has(a.name.getText())) ||
+        labelled.has(id?.initializer?.getText() ?? "");
       const type = attrs.find((a) => a.name.getText() === "type");
       const hidden = type?.initializer?.getText().includes("hidden");
       const gated = props.some(
@@ -262,6 +276,10 @@ describe("icon-only buttons", () => {
     ["a gate spread", "<input placeholder='IP' {...writeGate} />"],
     ["a gate and a title", "<select title='Pick' {...dhcpGate('w','x')} />"],
     [
+      "a gate, with a label naming another id",
+      "<><label htmlFor='a'>A</label><input id='b' {...writeGate} /></>",
+    ],
+    [
       "a title taken from a gate",
       "<input type='checkbox' title={permissionGate(ok, why).title ?? 'Also'} />",
     ],
@@ -272,6 +290,10 @@ describe("icon-only buttons", () => {
   it.each([
     ["an aria-label", "<input aria-label='IP' {...writeGate} />"],
     ["a wrapping label", "<label>IP <input {...writeGate} /></label>"],
+    [
+      "a label naming its id",
+      "<><label htmlFor='ip'>IP</label><input id='ip' {...writeGate} /></>",
+    ],
     ["no gate", "<input placeholder='IP' title='hint' />"],
   ])("passes a form control with %s", (_, jsx) => {
     expect(unnamedFields("f.tsx", `const a = (${jsx});`)).toEqual([]);

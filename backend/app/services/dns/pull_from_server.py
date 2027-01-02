@@ -22,9 +22,11 @@ a TSIG-signed AXFR (#734), the rest over their own authenticated API.
 
 from __future__ import annotations
 
+import itertools
 import re
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+import uuid
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import dns.rdata
@@ -35,10 +37,14 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake, dns_server_channel
+from app.core.dns_names import canonical_record_fields
 from app.drivers.dns import CLOUD_DNS_DRIVERS, get_driver, is_agentless
 from app.drivers.dns._caa import caa_key
-from app.drivers.dns._txt import quote_txt, txt_value
+from app.drivers.dns._cloud_base import CloudDNSDriverBase, joined_form
+from app.drivers.dns._damaged import damaged_value, garbled, holds_replacement, same_content
+from app.drivers.dns._txt import quote_txt, txt_strings, txt_value
 from app.drivers.dns.base import RecordChange, RecordData, TsigKey
+from app.models.audit import AuditLog
 from app.models.dns import DNSRecord, DNSRecordOp, DNSZone
 from app.services.dns.ingest import learned_record_op, server_ops_touching
 from app.services.dns.record_ops import (
@@ -49,13 +55,28 @@ from app.services.dns.record_ops import (
 )
 from app.services.dns.rrset import stamp_rrsets_for_ops
 from app.services.dns.serial import bump_zone_serial
+from app.services.dns.server_resync import awaits_restored_zones
+from app.services.dns.signed_zone_ttl import mirror_ttl_cap
 from app.services.dns.tsig import (
+    is_view_transfer_key,
     pull_zone_records_signed,
     resolve_group_transfer_key,
     resolve_transfer_vip,
     resolve_view_transfer_key,
     transfer_fallback_kwargs,
     transfer_needs_tsig,
+)
+from app.services.dns.view_expectation import (
+    ViewExpectation,
+    read_first_view,
+    read_other_views,
+    view_expectation,
+)
+from app.services.soft_delete import (
+    SoftDeleteBatch,
+    add_to_batch,
+    apply_soft_delete,
+    collect_soft_delete_batch,
 )
 from app.services.technitium.rdata import (
     canonical_ip,
@@ -84,6 +105,13 @@ class PullResult:
     # still queued to the server read (#2654): mid-change, so neither side
     # is the truth yet. The next sync looks again.
     skipped_in_flight: int = 0
+    # Rows renamed or trashed because they were stored under a provider's
+    # escaped name (#7077). A change to commit, like an import.
+    repaired: int = 0
+    # #6168 — rows stored damaged by an earlier version, repaired from the
+    # server or removed because the right row is already there. In preview,
+    # what would be done.
+    repaired_records: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -108,6 +136,8 @@ class SyncResult:
 
     pull: PullResult
     push: PushResult
+    # #7309 — things to look at, which are not failures of this sync.
+    notes: list[str] = field(default_factory=list)
 
 
 # Record types we import — matches the IP/host model. Excludes zone-level
@@ -179,9 +209,8 @@ def _syncable_types(driver: Any, fallback: frozenset[str] | set[str]) -> frozens
 
     The old hardcoded sets omitted CAA entirely, so CAA drift could never
     be repaired through sync even though every cloud driver advertises
-    CAA. Deriving the set per driver also keeps the push phase honest:
-    the Windows driver's advertised set is exactly the old push set, so
-    Windows pushes gain nothing it cannot serve.
+    CAA. Deriving the set per driver also keeps the push phase honest: a
+    driver is only sent the types it advertises.
     """
     advertised = _driver_record_types(driver)
     if advertised is None:
@@ -214,7 +243,9 @@ def targets_are_relative(server: Any) -> bool:
 
     False for the drivers whose API takes the name as given, so a dot-less
     name holding a dot is already absolute: the cloud providers, and Windows
-    Path B (``-HostNameAlias 'a.b'``). A single label stays relative on both.
+    Path B (``-HostNameAlias 'a.b'``). A single label stays relative on both:
+    the Windows cmdlets would publish it at the root, so that driver qualifies
+    it against the zone before writing (#6162).
 
     Both sides of a comparison are read the same way: the wire side is
     absolute (trailing dot) on every driver but the cloud ones, whose
@@ -412,18 +443,26 @@ def _key(r: RecordData | DNSRecord, zone_name: str, *, relative_targets: bool) -
     """
     name = (r.name or "").strip().lower()
     rtype = r.record_type.upper()
+    # #6749 — a stored row and what the server holds for it key alike.
+    fields = canonical_record_fields(
+        rtype,
+        r.value,
+        getattr(r, "priority", None),
+        getattr(r, "weight", None),
+        getattr(r, "port", None),
+    )
     if rtype in ("MX", "SRV"):
         struct: tuple[int | None, int | None, int | None] = (
-            getattr(r, "priority", None),
-            getattr(r, "weight", None),
-            getattr(r, "port", None),
+            fields.priority,
+            fields.weight,
+            fields.port,
         )
     else:
         struct = (None, None, None)
     return (
         name,
         rtype,
-        _normalize_value(rtype, r.value, zone_name, relative_targets=relative_targets),
+        _normalize_value(rtype, fields.value, zone_name, relative_targets=relative_targets),
         *struct,
     )
 
@@ -623,6 +662,7 @@ def _additive_import(
     importable_types: frozenset[str] | None = None,
     not_importable: set[RecordKey] | None = None,
     in_flight: Callable[[str, str], bool] | None = None,
+    ttl_cap: int | None = None,
 ) -> PullResult:
     """Create DNSRecord rows for on-wire entries that are missing from DB.
 
@@ -634,6 +674,10 @@ def _additive_import(
     to the server read (#2654). Such a record is not imported: a record whose
     delete has not reached the server yet would otherwise come straight back
     as a new row and be re-sent to the servers that already dropped it.
+
+    ``ttl_cap`` is the longest TTL a row may be stored with (#6541): a zone
+    that is meant to be signed, but is served unsigned for now, can answer
+    with a longer one.
     """
     if importable_types is None:
         importable_types = frozenset(_IMPORTABLE_TYPES)
@@ -648,7 +692,9 @@ def _additive_import(
 
     for rec in on_wire:
         rtype = rec.record_type.upper()
-        if rtype not in importable_types:
+        # #6098: no write path stores an NS record at a wildcard name, so a
+        # server that serves one must not bring it in through a pull.
+        if rtype not in importable_types or (rtype == "NS" and rec.name.split(".")[0] == "*"):
             skipped_unsupported += 1
             continue
         key = _key(rec, zone_name, relative_targets=relative_targets)
@@ -662,18 +708,22 @@ def _additive_import(
             continue
 
         fqdn = zone_name_no_dot if rec.name == "@" else f"{rec.name}.{zone_name_no_dot}"
+        ttl = rec.ttl
+        if ttl_cap is not None and ttl is not None:
+            ttl = min(ttl, ttl_cap)
         row = DNSRecord(
             zone_id=zone.id,
             name=rec.name,
             fqdn=fqdn,
             record_type=rtype,
             value=rec.value,
-            ttl=rec.ttl,
+            ttl=ttl,
             priority=rec.priority,
             weight=rec.weight,
             port=rec.port,
             auto_generated=False,
             ip_address_id=None,
+            dynamic=rec.dynamic,
         )
         if apply:
             db.add(row)
@@ -685,7 +735,7 @@ def _additive_import(
                 "fqdn": fqdn,
                 "record_type": rtype,
                 "value": rec.value,
-                "ttl": rec.ttl,
+                "ttl": ttl,
             }
         )
 
@@ -727,14 +777,384 @@ async def _send_imports_to_peers(
     )
 
 
-def _not_importable(primary: Any, db_rows: list[DNSRecord], zone_name: str) -> set[RecordKey]:
-    """On-wire keys the import must skip for ``primary``'s driver. Only the
-    agentless Technitium driver ever wrote the pre-#1760 TXT form."""
-    if getattr(primary, "driver", None) != "technitium_api":
+def _root_published_target_keys(
+    db_rows: list[DNSRecord], zone_name: str, *, relative_targets: bool
+) -> set[RecordKey]:
+    """What a Windows server holds for each DB row whose single-label target
+    was written before #6162: ``host1`` published as ``host1.``, at the root.
+
+    Such a record is the DB row served wrong, so Sync must not import it as a
+    second value; the push then writes the row's own RRset, which replaces it.
+    """
+    out: set[RecordKey] = set()
+    for row in db_rows:
+        rtype = row.record_type.upper()
+        target = (row.value or "").strip()
+        if rtype not in _NAME_VALUED_TYPES or not target or target == "@" or "." in target:
+            continue
+        wrong = RecordData(
+            name=row.name,
+            record_type=rtype,
+            value=f"{target}.",
+            priority=row.priority,
+            weight=row.weight,
+            port=row.port,
+        )
+        out.add(_key(wrong, zone_name, relative_targets=relative_targets))
+    return out
+
+
+def _hosted_txt_keys(
+    driver: CloudDNSDriverBase,
+    db_rows: list[DNSRecord],
+    zone_name: str,
+    on_wire: Sequence[RecordData],
+    *,
+    relative_targets: bool,
+) -> set[RecordKey]:
+    """TXT records at a hosted provider that are a DB row, written or read wrong
+    by a release before #7076: Sync must not import them as new rows. The push
+    writes the row's own value, and the driver takes the wrong one away."""
+
+    def key(name: str, value: str) -> RecordKey:
+        record = RecordData(name=name, record_type="TXT", value=value)
+        return _key(record, zone_name, relative_targets=relative_targets)
+
+    rows = [r for r in db_rows if r.record_type.upper() == "TXT"]
+    out = {
+        key(row.name, txt_value(strings))
+        for row in rows
+        for strings in driver.legacy_txt_strings(row.value)
+    } - {key(row.name, row.value) for row in rows}
+    if driver.joined_txt_on_read:
+        # Imported as one joined value: the same record, still split there.
+        joined = {(r.name.lower(), b"".join(txt_strings(r.value))) for r in rows}
+        out |= {
+            key(w.name, w.value)
+            for w in on_wire
+            if w.record_type.upper() == "TXT"
+            and (w.name.lower(), b"".join(txt_strings(w.value))) in joined
+        }
+    return out
+
+
+def txt_in_stored_strings(
+    driver_name: str, db_rows: Sequence[DNSRecord], on_wire: list[RecordData]
+) -> list[RecordData]:
+    """``on_wire`` with a TXT that an older release stored joined read in the
+    stored strings, so it is neither missing nor sent again (#7309).
+
+    Only at a provider whose reads were joined, only for the same text, and only
+    while no record there has exactly the stored strings.
+    """
+    if driver_name not in CLOUD_DNS_DRIVERS:
+        return on_wire
+    driver = get_driver(driver_name)
+    if not isinstance(driver, CloudDNSDriverBase) or not driver.joined_txt_on_read:
+        return on_wire
+
+    def spot(name: str, value: str) -> tuple[str, tuple[bytes, ...]]:
+        return name.lower(), tuple(txt_strings(value))
+
+    held = {spot(w.name, w.value) for w in on_wire if w.record_type.upper() == "TXT"}
+    rows = [r for r in db_rows if r.record_type.upper() == "TXT"]
+    stored = {spot(r.name, r.value) for r in rows}
+    out = list(on_wire)
+    for row in rows:
+        strings = txt_strings(row.value)
+        if spot(row.name, row.value) in held or not joined_form(strings):
+            continue
+        same = [
+            i
+            for i, w in enumerate(out)
+            if w.record_type.upper() == "TXT"
+            and w.name.lower() == row.name.lower()
+            and b"".join(txt_strings(w.value)) == b"".join(strings)
+        ]
+        if not same:
+            continue
+        # Stand in for a value no other row is; else beside the row that is it.
+        free = [i for i in same if spot(out[i].name, out[i].value) not in stored]
+        standin = replace(out[(free or same)[0]], value=row.value)
+        if free:
+            out[free[0]] = standin
+        else:
+            out.append(standin)
+        held.add(spot(row.name, row.value))
+    return out
+
+
+def _same_text_pairs(driver: Any, db_rows: Sequence[DNSRecord]) -> list[str]:
+    """Saved TXT records at one name that an older release may have left beside
+    the right one: the same text in other strings, or the right one as that
+    release cut it (#7309). They are only named: which to keep is the
+    operator's choice."""
+    if not isinstance(driver, CloudDNSDriverBase):
+        return []
+    at_name: dict[str, list[DNSRecord]] = {}
+    for row in db_rows:
+        if row.record_type.upper() == "TXT":
+            at_name.setdefault(row.name.lower(), []).append(row)
+    out: list[str] = []
+    for rows in at_name.values():
+        for a, b in itertools.combinations(sorted(rows, key=lambda r: r.value), 2):
+            x, y = txt_strings(a.value), txt_strings(b.value)
+            if x == y:
+                continue
+            if (
+                (driver.joined_txt_on_read and b"".join(x) == b"".join(y))
+                or y in driver.legacy_txt_strings(a.value)
+                or x in driver.legacy_txt_strings(b.value)
+            ):
+                shown = " and ".join(
+                    f"{v[:60]!r} ({len(s)} string{'s' if len(s) > 1 else ''})"
+                    for v, s in ((a.value, x), (b.value, y))
+                )
+                out.append(
+                    f"{a.name} TXT: two saved records may be one that an older release "
+                    f"stored twice, {shown}. Delete the one you do not want."
+                )
+    if len(out) > 10:
+        out[10:] = [f"{len(out) - 10} more such pairs in this zone are not listed."]
+    return out
+
+
+def _not_importable(
+    primary: Any,
+    db_rows: list[DNSRecord],
+    zone_name: str,
+    on_wire: Sequence[RecordData] = (),
+) -> set[RecordKey]:
+    """On-wire keys the import must skip for ``primary``'s driver: what an
+    earlier version of that driver wrote wrong for a row the DB still holds."""
+    driver = getattr(primary, "driver", None)
+    if driver == "windows_dns" and getattr(primary, "credentials_encrypted", None):
+        return _root_published_target_keys(db_rows, zone_name, relative_targets=False)
+    if driver in CLOUD_DNS_DRIVERS:
+        hosted = get_driver(driver)
+        if isinstance(hosted, CloudDNSDriverBase):
+            return _hosted_txt_keys(
+                hosted,
+                db_rows,
+                zone_name,
+                on_wire,
+                relative_targets=targets_are_relative(primary),
+            )
+    if driver != "technitium_api":
         return set()
     return _legacy_technitium_txt_keys(
         db_rows, zone_name, relative_targets=targets_are_relative(primary)
     )
+
+
+@dataclass
+class _Damage:
+    """Rows of a Windows zone stored damaged (see ``_damaged_rows``)."""
+
+    # Rows to rewrite from the server record they are a copy of.
+    repairs: list[tuple[DNSRecord, RecordData]] = field(default_factory=list)
+    # Damaged copies of a value that already has its own row.
+    leftovers: list[tuple[DNSRecord, RecordData]] = field(default_factory=list)
+    # Rows left as they are and not sent: row id -> what to tell the operator.
+    held: dict[uuid.UUID, str] = field(default_factory=dict)
+
+    def row_ids(self) -> set[uuid.UUID]:
+        return {row.id for row, _ in [*self.repairs, *self.leftovers]} | set(self.held)
+
+
+def _octal_rows(
+    plan: _Damage,
+    rows: list[DNSRecord],
+    on_wire: list[RecordData],
+    in_flight: Callable[[str, str], bool] | None,
+) -> None:
+    """Rows whose ``\\nnn`` codes Route 53 holds read as octal (#7309).
+
+    A release before #7076 sent and stored such a value as Route 53 writes it.
+    The codes are read as decimal now, so pushing the row would change what is
+    served. Where the zone holds the octal reading and not the decimal one, the
+    row takes the served value. It is held back instead while a change to the
+    name waits, or when that reading is another record's.
+    """
+    driver = get_driver("route53")
+    assert isinstance(driver, CloudDNSDriverBase)
+    wire = {
+        (w.name.lower(), tuple(txt_strings(w.value))): w
+        for w in on_wire
+        if w.record_type.upper() == "TXT"
+    }
+    txt = [r for r in rows if r.record_type.upper() == "TXT"]
+    claimed = {(r.name.lower(), tuple(txt_strings(r.value))) for r in txt}
+    for row in txt:
+        name = row.name.lower()
+        if (name, tuple(txt_strings(row.value))) in wire:
+            continue
+        for strings in driver.legacy_txt_strings(row.value):
+            spot = (name, tuple(strings))
+            if spot not in wire:
+                continue
+            if spot in claimed:
+                plan.held[row.id] = (
+                    f"{row.name} TXT: its codes read as another record at the name, which the "
+                    "server holds, so it was left as it is and not sent: correct or delete it"
+                )
+            elif in_flight is not None and in_flight(row.name, "TXT"):
+                plan.held[row.id] = (
+                    f"{row.name} TXT: its codes are served in another reading, and a change to "
+                    "this name is still queued, so it was not sent: sync again later"
+                )
+            else:
+                plan.repairs.append((row, replace(wire[spot], name=row.name)))
+                claimed.add(spot)
+
+
+def _damaged_rows(
+    server: Any,
+    rows: list[DNSRecord],
+    on_wire: list[RecordData],
+    zone_name: str,
+    in_flight: Callable[[str, str], bool] | None = None,
+) -> _Damage:
+    """Rows of a Route 53 zone to rewrite (:func:`_octal_rows`), or else
+    rows with no counterpart on a Windows server that are a damaged copy of
+    a record it does hold: a TXT cut to its first string (#6166), or non-ASCII
+    text read as U+FFFD or ``?`` (#6168). The rule is in
+    :mod:`app.drivers.dns._damaged`. Nothing is changed here.
+    """
+    plan = _Damage()
+    if getattr(server, "driver", None) == "route53":
+        _octal_rows(plan, rows, on_wire, in_flight)
+        return plan
+    if getattr(server, "driver", None) != "windows_dns" or not getattr(
+        server, "credentials_encrypted", None
+    ):
+        return plan
+
+    def key(record: RecordData | DNSRecord) -> RecordKey:
+        return _key(record, zone_name, relative_targets=False)
+
+    def unreadable(text: str) -> bool:
+        return "\ufffd" in text or "?" in text
+
+    # Each key is computed once, and a row is compared only with the records at
+    # its own name; only an unreadable NAME is looked for under other names. A
+    # zone may hold tens of thousands of both.
+    wire_keys: set[RecordKey] = set()
+    at_name: dict[tuple[str, str], list[tuple[RecordKey, RecordData]]] = {}
+    for record in on_wire:
+        record_key = key(record)
+        wire_keys.add(record_key)
+        spot = (record.record_type.upper(), record.name.lower())
+        at_name.setdefault(spot, []).append((record_key, record))
+    accented: dict[str, list[str]] = {}
+    for rtype, name in at_name:
+        if not name.isascii():
+            accented.setdefault(rtype, []).append(name)
+
+    row_keys = [(r, key(r)) for r in rows]
+    claimed = {k for _, k in row_keys} & wire_keys
+    candidates = [
+        (r, k)
+        for r, k in row_keys
+        if r.record_type.upper() in _IMPORTABLE_TYPES
+        and k not in wire_keys
+        and not r.auto_generated
+        and r.ip_address_id is None
+    ]
+    for row, row_key in sorted(candidates, key=lambda c: (c[0].name, c[0].value, str(c[0].id))):
+        rtype = row.record_type.upper()
+        name = row.name.lower()
+        names = [name]
+        if unreadable(name):
+            names += [n for n in accented.get(rtype, []) if n != name and garbled(name, n)]
+        elif rtype != "TXT" and not unreadable(row.value):
+            continue
+        found: dict[RecordKey, RecordData] = {}
+        for wire_name in names:
+            for wire_key, wire in at_name.get((rtype, wire_name), ()):
+                if row_key[3:] != wire_key[3:]:
+                    continue
+                # A TXT is compared as stored, anything else as ``_key`` reads it.
+                mine = row.value if rtype == "TXT" else row_key[2]
+                theirs = wire.value if rtype == "TXT" else wire_key[2]
+                if same_content(rtype, mine, theirs):
+                    if name == wire_name:
+                        continue
+                elif not damaged_value(rtype, mine, theirs):
+                    continue
+                found[wire_key] = wire
+        if not found:
+            continue
+        label = f"{row.name} {rtype}"
+        if len(found) > 1:
+            plan.held[row.id] = (
+                f"{label}: stored damaged and matches more than one record on the "
+                "server, so it was left as it is and not sent: correct or delete it"
+            )
+            continue
+        ((wire_key, wire),) = found.items()
+        if in_flight is not None and (in_flight(row.name, rtype) or in_flight(wire.name, rtype)):
+            plan.held[row.id] = (
+                f"{label}: stored damaged, and a change to this name is still queued, "
+                "so it was left as it is and not sent: sync again later"
+            )
+        elif wire_key in claimed:
+            plan.leftovers.append((row, wire))
+        else:
+            plan.repairs.append((row, wire))
+            claimed.add(wire_key)
+    return plan
+
+
+async def _repair_damaged(
+    db: AsyncSession, zone: DNSZone, plan: _Damage, *, apply: bool
+) -> list[dict[str, Any]]:
+    """Carry out ``plan``'s repairs and removals (or only describe them).
+
+    A removed row goes to Trash and no delete is sent: the server never held
+    it as a record of its own. Each change is written to the audit log.
+    """
+    report: list[dict[str, Any]] = []
+    zone_name = zone.name.rstrip(".")
+    for action, pairs in (("repaired", plan.repairs), ("removed", plan.leftovers)):
+        for row, wire in pairs:
+            old = {"name": row.name, "value": row.value}
+            new = {"name": wire.name, "value": wire.value}
+            entry = {
+                "action": action,
+                "name": wire.name,
+                "record_type": row.record_type.upper(),
+                "value": wire.value,
+                "old_name": row.name,
+                "old_value": row.value,
+            }
+            report.append(entry)
+            if not apply:
+                continue
+            row_id, label = str(row.id), f"{row.fqdn} {row.record_type.upper()}"
+            if action == "repaired":
+                row.name = wire.name
+                row.value = wire.value
+                row.fqdn = zone_name if wire.name == "@" else f"{wire.name}.{zone_name}"
+            else:
+                batch = await collect_soft_delete_batch(db, row)
+                await apply_soft_delete(db, batch, None)
+            db.add(
+                AuditLog(
+                    user_display_name="system",
+                    auth_source="system",
+                    action="update" if action == "repaired" else "delete",
+                    resource_type="dns_record",
+                    resource_id=row_id,
+                    resource_display=label,
+                    result="success",
+                    old_value=old,
+                    new_value=new if action == "repaired" else None,
+                )
+            )
+    if apply and report:
+        await db.flush()
+    return report
 
 
 async def pull_zone_from_server(
@@ -748,16 +1168,20 @@ async def pull_zone_from_server(
     task when the admin wants read-only sync; for the UI "Sync with server"
     button see ``sync_zone_with_server``.
     """
-    primary, driver, keys, view_name = await _resolve_primary_and_driver(db, zone)
-
-    on_wire, _key_used = await pull_zone_records_signed(
+    wire = await prepare_wire_read(db, zone)
+    primary, driver = wire.primary, wire.driver
+    on_wire, _key_used = await read_first_view(
+        wire.expect,
         driver,
         primary,
         zone.name,
-        keys,
-        view_name=view_name,
-        **await _fallback_kwargs(db, primary),
+        wire.keys,
+        wire.view_name,
+        pull=pull_zone_records_signed,
+        **wire.fallback,
     )
+    if on_wire is None:
+        raise _first_view_unread(zone.name, wire.view_name)
 
     db_rows_res = await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))
     db_rows = list(db_rows_res.scalars().all())
@@ -765,6 +1189,11 @@ async def pull_zone_from_server(
     db_keys = {_key(r, zone.name, relative_targets=rel) for r in db_rows}
     on_wire = without_agent_ns_glue(on_wire, primary, zone.name, db_keys)
     on_wire = without_server_apex_ns(on_wire, primary, zone.name, db_keys)
+    in_flight = (await server_ops_touching(db, zone, primary, None)).queued_at
+    damage = _damaged_rows(primary, db_rows, on_wire, zone.name, in_flight)
+    db_keys |= {_key(w, zone.name, relative_targets=rel) for _, w in damage.repairs}
+    skip = _not_importable(primary, db_rows, zone.name, on_wire)
+    repaired = await _repair_damaged(db, zone, damage, apply=apply)
 
     result = _additive_import(
         db,
@@ -774,9 +1203,11 @@ async def pull_zone_from_server(
         apply=apply,
         relative_targets=rel,
         importable_types=_syncable_types(driver, _IMPORTABLE_TYPES),
-        not_importable=_not_importable(primary, db_rows, zone.name),
-        in_flight=(await server_ops_touching(db, zone, primary, None)).queued_at,
+        not_importable=skip,
+        in_flight=in_flight,
+        ttl_cap=await mirror_ttl_cap(db, zone),
     )
+    result.repaired_records = repaired
     if apply and result.imported:
         await db.flush()
         await _send_imports_to_peers(db, zone, primary, result)
@@ -798,9 +1229,8 @@ async def pull_zone_from_server(
 # Record types the push phase will send to the server via apply_record_change.
 # Legacy fallback only (#1533): the live filter is derived per server from
 # the driver's advertised ``capabilities()["record_types"]`` — see
-# ``_syncable_types``. This set mirrors the Windows driver's
-# _SUPPORTED_RECORD_TYPES, which is what the derivation yields for Windows
-# anyway; it survives solely for a driver that publishes no record_types.
+# ``_syncable_types``. This set survives solely for a driver that publishes no
+# record_types.
 _PUSHABLE_TYPES = frozenset({"A", "AAAA", "CNAME", "MX", "TXT", "PTR", "SRV", "NS", "TLSA"})
 
 
@@ -918,6 +1348,9 @@ async def _additive_push(
     skip_apex_ns: bool = False,
     inline_only: bool = False,
     before_send: Callable[[], Awaitable[None]] | None = None,
+    wire: WireRead | None = None,
+    matched: set[uuid.UUID] | None = None,
+    held: dict[uuid.UUID, str] | None = None,
 ) -> PushResult:
     """For every DB row whose key isn't on the wire, send a create op via
     the driver. Errors are collected, not raised, so one bad record
@@ -932,12 +1365,39 @@ async def _additive_push(
     ``before_send`` (#4808) is awaited right before the batch goes to the
     driver, once the serial bump and everything above it is written: the
     scheduled sync commits there, so the provider call holds no transaction.
+
+    A row is missing only from a copy that is meant to hold it (#6024): with
+    ``wire``, ``on_wire`` is the copy of ``wire.read_view`` when that is known
+    and ``wire.other_wires`` are the other views read, and a pool member that
+    must answer nobody (#2292) is never pushed.
     """
     rel = targets_are_relative(primary)
     on_wire_keys = {_key(r, zone.name, relative_targets=rel) for r in on_wire}
 
+    # row id -> the keys of each copy read that is meant to hold the row.
+    copies: dict[Any, list[set[RecordKey]]] = {}
+    if wire is None:
+        copies = {row.id: [on_wire_keys] for row in db_rows}
+    elif wire.read_view is None:
+        # Which view answered is not known, so a member limited to client
+        # networks cannot be judged missing. On a server with no views every
+        # record belongs in the one copy.
+        geo_views = primary.driver == "bind9" and getattr(primary, "agent_id", None) is not None
+        for row in wire.expect.served_somewhere(db_rows):
+            if not (geo_views and str(row.pool_member_id) in wire.expect.geo.member_view):
+                copies[row.id] = [on_wire_keys]
+    else:
+        served = wire.expect.served_somewhere(db_rows)
+        for row in wire.expect.held_by(served, wire.read_view):
+            copies[row.id] = [on_wire_keys]
+        for name, records in wire.other_wires.items():
+            keys = {_key(r, zone.name, relative_targets=rel) for r in records}
+            for row in wire.expect.held_by(served, name):
+                copies.setdefault(row.id, []).append(keys)
+
     pushed_records: list[dict[str, Any]] = []
     push_errors: list[str] = []
+    held = held or {}
 
     # Build the candidate list — DB rows whose (name, type, value) isn't
     # already on the wire. Keeping this as a list (not a generator) so we
@@ -954,8 +1414,29 @@ async def _additive_push(
         # ``sync_zone_with_server``.
         if skip_apex_ns and is_apex_ns(row, zone.name):
             continue
-        if _key(row, zone.name, relative_targets=rel) in on_wire_keys:
+        if row.id in (matched or ()):
             already_matched += 1
+            continue
+        if row.id not in copies:
+            continue
+        key = _key(row, zone.name, relative_targets=rel)
+        if all(key in keys for keys in copies[row.id]):
+            already_matched += 1
+            continue
+        reason = held.get(row.id)
+        if (
+            reason is None
+            and primary.driver == "windows_dns"
+            and holds_replacement(row.name, row.value)
+        ):
+            # #6168 — never sent: it is not what was ever on a server.
+            reason = (
+                f"{row.name} {rtype}: holds a character that could not be read (U+FFFD), "
+                "so it was not sent: retype or delete it"
+            )
+        if reason is not None:
+            if len(push_errors) < 10:
+                push_errors.append(reason)
             continue
         candidate_rows.append(row)
 
@@ -1136,6 +1617,8 @@ async def restore_zone_records_to_server(
             include_deleted=True
         )
     rows = list((await db.execute(stmt)).scalars().all())
+    # A member scoped to a site with no subnets answers nobody (#2292).
+    rows = (await view_expectation(db, zone, rows, None)).served_somewhere(rows)
 
     on_wire: list[RecordData] = []
     if hasattr(driver, "pull_zone_records"):
@@ -1148,8 +1631,21 @@ async def restore_zone_records_to_server(
                 server=str(server.id),
                 error=str(exc) or type(exc).__name__,
             )
+    damage = _damaged_rows(server, rows, on_wire, zone.name)
+    held = {
+        row.id: f"{row.name} {row.record_type}: stored damaged, so it was not sent"
+        for row, _ in [*damage.repairs, *damage.leftovers]
+    }
     return await _additive_push(
-        db, server, driver, zone, on_wire, rows, apply=True, inline_only=inline_only
+        db,
+        server,
+        driver,
+        zone,
+        on_wire,
+        rows,
+        apply=True,
+        inline_only=inline_only,
+        held={**held, **damage.held},
     )
 
 
@@ -1165,14 +1661,28 @@ class WireRead:
     view_name: str | None
     zone_name: str
     fallback: dict[str, Any]
+    expect: ViewExpectation
     on_wire: list[RecordData] | None = None
+    #: The view ``on_wire`` is known to be, or None.
+    read_view: str | None = None
+    other_wires: dict[str, list[RecordData]] = field(default_factory=dict)
 
 
 async def prepare_wire_read(db: AsyncSession, zone: DNSZone, server: Any | None = None) -> WireRead:
     """The database half of reading ``zone`` from its server: primary, driver,
     TSIG key(s) and the fallback address. Raises ``ValueError`` as
-    :func:`_resolve_primary_and_driver` does."""
+    :func:`_resolve_primary_and_driver` does, and for a server that has yet to
+    write the zone as a restore left it (#7319)."""
     primary, driver, keys, view_name = await _resolve_primary_and_driver(db, zone, server)
+    if await awaits_restored_zones(db, primary.id, zone.id):
+        raise ValueError(
+            f"{primary.name} has not reported {zone.name} since the database was restored, so "
+            "it may still serve the records from before. Nothing was imported or pushed. Try "
+            "again when the zone shows a serial for this server."
+        )
+    rows = list(
+        (await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).scalars().all()
+    )
     return WireRead(
         primary=primary,
         driver=driver,
@@ -1180,20 +1690,135 @@ async def prepare_wire_read(db: AsyncSession, zone: DNSZone, server: Any | None 
         view_name=view_name,
         zone_name=zone.name,
         fallback=await _fallback_kwargs(db, primary),
+        expect=await view_expectation(db, zone, rows, view_name),
+    )
+
+
+def _first_view_unread(zone_name: str, view_name: str | None) -> RuntimeError:
+    return RuntimeError(
+        f"The copy of {zone_name} in the DNS view {view_name!r} could not be read: the "
+        "server does not know that view's transfer key, though it knows another view's. "
+        "Nothing was imported or pushed. Check that the server's agent has applied its "
+        "current configuration."
     )
 
 
 async def fetch_wire(wire: WireRead) -> None:
     """The network half: transfer the zone. Uses no session, so the caller can
     (and the scheduled task does) run it with none open."""
-    wire.on_wire, _key_used = await pull_zone_records_signed(
+    wire.on_wire, key_used = await read_first_view(
+        wire.expect,
         wire.driver,
         wire.primary,
         wire.zone_name,
         wire.keys,
-        view_name=wire.view_name,
+        wire.view_name,
+        pull=pull_zone_records_signed,
         **wire.fallback,
     )
+    if wire.on_wire is None:
+        # #6024 — another view's copy is nothing to import from or push by.
+        raise _first_view_unread(wire.zone_name, wire.view_name)
+    if is_view_transfer_key(key_used):
+        wire.read_view = wire.expect.addressed_view(wire.primary, wire.view_name)
+    if wire.read_view is not None:
+        # #6024 — records the first view does not hold are looked for where
+        # they are served. A view that cannot be read gets nothing pushed.
+        wire.other_wires, _errors = await read_other_views(
+            wire.expect, wire.driver, wire.primary, wire.zone_name, **wire.fallback
+        )
+
+
+async def _repair_escaped_names(
+    db: AsyncSession,
+    zone: DNSZone,
+    driver: Any,
+    db_rows: list[DNSRecord],
+    *,
+    apply: bool,
+    relative_targets: bool,
+) -> tuple[list[DNSRecord], set[RecordKey], int]:
+    """Bring rows stored under a provider's escaped name to the real name (#7077).
+
+    Older releases read a Route 53 wildcard back as ``\\052`` and Sync stored it
+    under that name, beside the ``*`` row where there was one. Such a row is
+    renamed, or moved to the Trash when the same record is already listed under
+    the real name. Nothing is sent to the provider for it. A preview changes
+    nothing and reports as if it had been done.
+
+    Returns the rows to sync, the keys a preview must count as held, and how
+    many rows were changed.
+    """
+    decode = getattr(driver, "stored_record_name", None)
+    if decode is None:
+        return db_rows, set(), 0
+    escaped = [r for r in db_rows if decode(r.name) != r.name]
+    if not escaped:
+        return db_rows, set(), 0
+
+    def _identity(row: DNSRecord, name: str) -> tuple[Any, ...]:
+        data = RecordData(
+            name=name,
+            record_type=row.record_type,
+            value=row.value,
+            priority=row.priority,
+            weight=row.weight,
+            port=row.port,
+        )
+        return (row.view_id, *_key(data, zone.name, relative_targets=relative_targets))
+
+    escaped_ids = {r.id for r in escaped}
+    rows = [r for r in db_rows if r.id not in escaped_ids]
+    held = {_identity(r, r.name) for r in rows}
+    preview_keys: set[RecordKey] = set()
+    batch = SoftDeleteBatch(batch_id=uuid.uuid4())
+    for row in escaped:
+        old_name, old_fqdn = row.name, row.fqdn
+        name = decode(old_name)
+        identity = _identity(row, name)
+        duplicate = identity in held
+        held.add(identity)
+        if not apply:
+            preview_keys.add(identity[1:])
+            continue
+        if duplicate:
+            await add_to_batch(db, batch, row)
+            continue
+        row.name = name
+        row.fqdn = zone.name.rstrip(".") if name == "@" else f"{name}.{zone.name.rstrip('.')}"
+        rows.append(row)
+        db.add(
+            AuditLog(
+                user_display_name="<system>",
+                auth_source="system",
+                action="update",
+                resource_type="dns_record",
+                resource_id=str(row.id),
+                resource_display=row.fqdn,
+                changed_fields=["name"],
+                old_value={"name": old_name, "fqdn": old_fqdn},
+                new_value={"name": name, "fqdn": row.fqdn},
+                result="success",
+            )
+        )
+    if batch.rows:
+        await apply_soft_delete(db, batch, None)
+        for item in batch.rows:
+            db.add(
+                AuditLog(
+                    user_display_name="<system>",
+                    auth_source="system",
+                    action="soft_delete",
+                    resource_type=item.resource_type,
+                    resource_id=str(item.obj.id),
+                    resource_display=item.display,
+                    old_value=batch.audit_old_value(item),
+                    result="success",
+                )
+            )
+    if apply:
+        await db.flush()
+    return rows, preview_keys, len(escaped) if apply else 0
 
 
 async def sync_zone_with_server(
@@ -1240,7 +1865,10 @@ async def sync_zone_with_server(
     db_rows_res = await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))
     db_rows = list(db_rows_res.scalars().all())
     rel = targets_are_relative(primary)
-    db_keys = {_key(r, zone.name, relative_targets=rel) for r in db_rows}
+    db_rows, held_keys, repaired = await _repair_escaped_names(
+        db, zone, driver, db_rows, apply=apply, relative_targets=rel
+    )
+    db_keys = {_key(r, zone.name, relative_targets=rel) for r in db_rows} | held_keys
     # #1893 — a read that carries no apex NS at all (the AXFR helper drops it
     # by design) cannot tell whether the server has the stored one, so every
     # run read it as missing and pushed it again (on agent-managed BIND9 the
@@ -1256,6 +1884,15 @@ async def sync_zone_with_server(
     on_wire = without_agent_ns_glue(on_wire, primary, zone.name, db_keys)
     on_wire = without_server_apex_ns(on_wire, primary, zone.name, db_keys)
 
+    in_flight = (await server_ops_touching(db, zone, primary, None)).queued_at
+    # #6168 — before the import, so a damaged row is repaired instead of
+    # being imported beside itself and then sent back to the server.
+    damage = _damaged_rows(primary, db_rows, on_wire, zone.name, in_flight)
+    db_keys |= {_key(w, zone.name, relative_targets=rel) for _, w in damage.repairs}
+    skip = _not_importable(primary, db_rows, zone.name, on_wire)
+    repaired_ids = {row.id for row, _ in damage.repairs}
+    removed_ids = {row.id for row, _ in damage.leftovers}
+    damaged_repaired = await _repair_damaged(db, zone, damage, apply=apply)
     pull_result = _additive_import(
         db,
         zone,
@@ -1264,23 +1901,30 @@ async def sync_zone_with_server(
         apply=apply,
         relative_targets=rel,
         importable_types=_syncable_types(driver, _IMPORTABLE_TYPES),
-        not_importable=_not_importable(primary, db_rows, zone.name),
-        in_flight=(await server_ops_touching(db, zone, primary, None)).queued_at,
+        not_importable=skip,
+        in_flight=in_flight,
+        ttl_cap=await mirror_ttl_cap(db, zone),
     )
+    pull_result.repaired = repaired
+    pull_result.repaired_records = damaged_repaired
     if apply and pull_result.imported:
         await db.flush()
         await _send_imports_to_peers(db, zone, primary, pull_result)
 
+    push_rows = [r for r in db_rows if r.id not in removed_ids]
     push_result = await _additive_push(
         db,
         primary,
         driver,
         zone,
-        on_wire,
-        db_rows,
+        txt_in_stored_strings(primary.driver, push_rows, on_wire),
+        push_rows,
         apply=apply,
         skip_apex_ns=not read_sees_apex_ns,
         before_send=before_send,
+        wire=wire,
+        matched=repaired_ids,
+        held=damage.held,
     )
 
     logger.info(
@@ -1294,4 +1938,4 @@ async def sync_zone_with_server(
         push_errors=len(push_result.push_errors),
         mode="apply" if apply else "preview",
     )
-    return SyncResult(pull=pull_result, push=push_result)
+    return SyncResult(pull=pull_result, push=push_result, notes=_same_text_pairs(driver, push_rows))

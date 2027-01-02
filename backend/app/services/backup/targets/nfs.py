@@ -294,9 +294,10 @@ class NfsDestination(BackupDestination):
             description=(
                 "NFS with AUTH_SYS has no credential: the client asserts a uid and "
                 "the server believes it. A successful connection test therefore says "
-                "nothing about who else on the network can read this export. An "
-                "archive's database dump is not encrypted (only its secrets.enc is), "
-                "so anyone who can read the export can read every archive on it. "
+                "nothing about who else on the network can read this export. Unless "
+                "whole-archive encryption is on for this target, an archive's database "
+                "dump is not encrypted (only its secrets.enc is), so anyone who can "
+                "read the export can read every archive on it. "
                 "Restrict the export to this host on the server side."
             ),
         ),

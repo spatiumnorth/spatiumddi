@@ -27,13 +27,20 @@ from typing import Any, Self
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy import update as sa_update
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
+from app.core.address_text import parse_address
 from app.core.agent_wake import collect_wake, dns_group_channel
+from app.core.blocklist_names import (
+    clean_entry_name,
+    clean_exception_name,
+    dedupe_domains,
+    render_name,
+)
 from app.core.celery_dispatch import dispatch
 from app.core.permissions import require_resource_permission
 from app.core.safe_fetch import (
@@ -70,9 +77,11 @@ from app.services.dns.memory_estimate import warnings_by_group as memory_warning
 from app.services.dns_blocklist import (
     build_effective_for_group,
     build_effective_for_view,
-    dedupe_domains,
+    effective_lists_for_group,
+    effective_lists_for_view,
+    rpz_zone_option_sources,
 )
-from app.services.dns_blocklist_parse import MAX_STORED_DOMAIN
+from app.services.dns_blocklist_match import match_domain
 
 logger = structlog.get_logger(__name__)
 router = APIRouter(dependencies=[Depends(require_resource_permission("dns_blocklist"))])
@@ -82,6 +91,31 @@ VALID_SOURCE_TYPES = {"manual", "url", "file_upload"}
 VALID_FEED_FORMATS = {"hosts", "domains", "adblock"}
 VALID_BLOCK_MODES = {"nxdomain", "sinkhole"}
 VALID_ENTRY_TYPES = {"block", "redirect", "nxdomain"}
+# Per-list RPZ options (#3575). The agent re-checks every one of these.
+VALID_RPZ_POLICIES = {"nxdomain", "nodata", "drop"}
+VALID_RPZ_EDES = {"none", "forged", "blocked", "censored", "filtered", "prohibited"}
+MAX_RPZ_POLICY_TTL = 2_147_483_647
+RPZ_OPTION_FIELDS = ("rpz_policy", "rpz_ede", "rpz_log", "rpz_max_policy_ttl", "rpz_recursive_only")
+
+
+def _check_rpz_policy(v: str | None) -> str | None:
+    if v is not None and v not in VALID_RPZ_POLICIES:
+        raise ValueError(f"rpz_policy must be one of {sorted(VALID_RPZ_POLICIES)}")
+    return v
+
+
+def _check_rpz_ede(v: str | None) -> str | None:
+    if v is not None and v not in VALID_RPZ_EDES:
+        raise ValueError(f"rpz_ede must be one of {sorted(VALID_RPZ_EDES)}")
+    return v
+
+
+def _check_rpz_ttl(v: int | None) -> int | None:
+    if v is not None and not 0 <= v <= MAX_RPZ_POLICY_TTL:
+        raise ValueError(f"rpz_max_policy_ttl must be 0 to {MAX_RPZ_POLICY_TTL} seconds")
+    return v
+
+
 # update_interval_hours: 0 = manual refresh only; otherwise the hourly sweep
 # refreshes the feed once the interval has passed (#1467). Capped at a year.
 MAX_UPDATE_INTERVAL_HOURS = 8760
@@ -135,7 +169,7 @@ def _check_sinkhole_ip(v: str | None) -> str | None:
     if not text:
         return None
     try:
-        return str(ipaddress.ip_address(text))
+        return str(parse_address(text))
     except ValueError:
         raise ValueError(f"sinkhole_ip must be an IPv4 or IPv6 address, not {v!r}") from None
 
@@ -197,6 +231,12 @@ class BlockListCreate(BaseModel):
     update_interval_hours: int = 24
     block_mode: str = "nxdomain"
     sinkhole_ip: str | None = None
+    # Per-list RPZ options (#3575), BIND9 only; null = not set. See the model.
+    rpz_policy: str | None = None
+    rpz_ede: str | None = None
+    rpz_log: bool | None = None
+    rpz_max_policy_ttl: int | None = None
+    rpz_recursive_only: bool | None = None
     # How feed entries treat subdomains — see the model. ``by_syntax`` by default.
     feed_wildcard_mode: str = "by_syntax"
     # Deprecated boolean spelling (#4190): True = "always", False = "never".
@@ -254,6 +294,21 @@ class BlockListCreate(BaseModel):
     def _v_sinkhole(cls, v: str | None) -> str | None:
         return _check_sinkhole_ip(v)
 
+    @field_validator("rpz_policy")
+    @classmethod
+    def _v_rpz_policy(cls, v: str | None) -> str | None:
+        return _check_rpz_policy(v)
+
+    @field_validator("rpz_ede")
+    @classmethod
+    def _v_rpz_ede(cls, v: str | None) -> str | None:
+        return _check_rpz_ede(v)
+
+    @field_validator("rpz_max_policy_ttl")
+    @classmethod
+    def _v_rpz_ttl(cls, v: int | None) -> int | None:
+        return _check_rpz_ttl(v)
+
 
 class BlockListUpdate(BaseModel):
     name: str | None = None
@@ -265,6 +320,12 @@ class BlockListUpdate(BaseModel):
     update_interval_hours: int | None = None
     block_mode: str | None = None
     sinkhole_ip: str | None = None
+    # Per-list RPZ options (#3575), BIND9 only; null = not set. See the model.
+    rpz_policy: str | None = None
+    rpz_ede: str | None = None
+    rpz_log: bool | None = None
+    rpz_max_policy_ttl: int | None = None
+    rpz_recursive_only: bool | None = None
     feed_wildcard_mode: str | None = None
     # Deprecated boolean spelling (#4190); ``feed_wildcard_mode`` wins. Kept
     # on the model, not folded here: whether it means a change depends on the
@@ -311,6 +372,21 @@ class BlockListUpdate(BaseModel):
     def _v_sinkhole(cls, v: str | None) -> str | None:
         return _check_sinkhole_ip(v)
 
+    @field_validator("rpz_policy")
+    @classmethod
+    def _v_rpz_policy(cls, v: str | None) -> str | None:
+        return _check_rpz_policy(v)
+
+    @field_validator("rpz_ede")
+    @classmethod
+    def _v_rpz_ede(cls, v: str | None) -> str | None:
+        return _check_rpz_ede(v)
+
+    @field_validator("rpz_max_policy_ttl")
+    @classmethod
+    def _v_rpz_ttl(cls, v: int | None) -> int | None:
+        return _check_rpz_ttl(v)
+
 
 class FeedParseSkipped(BaseModel):
     """Rules the last adblock-format refresh could not enforce (#2123)."""
@@ -342,6 +418,11 @@ class BlockListResponse(BaseModel):
     update_interval_hours: int
     block_mode: str
     sinkhole_ip: str | None
+    rpz_policy: str | None = None
+    rpz_ede: str | None = None
+    rpz_log: bool | None = None
+    rpz_max_policy_ttl: int | None = None
+    rpz_recursive_only: bool | None = None
     feed_wildcard_mode: str
     # Legacy view of ``feed_wildcard_mode``: False only for "never".
     feed_entries_are_wildcard: bool
@@ -369,23 +450,51 @@ class BlockListResponse(BaseModel):
     # through a view) has no server that renders a blocklist (PowerDNS, Windows
     # DNS, a cloud driver): the list blocks nothing there.
     unapplied_warning: str | None = None
+    # #3575 — one RPZ zone merges every list it draws on, and each zone option
+    # takes the first enabled list's (by name) value. An entry here means an
+    # option THIS list sets is ignored in some zone: ``{"option": "ede",
+    # "winner": "<list name>", "winner_value": ..., "zone": "<group or view>"}``.
+    rpz_option_conflicts: list[dict[str, Any]] = []
 
     model_config = {"from_attributes": True}
 
 
-def _check_domain(domain: str) -> None:
-    """422 a blocklist name that is empty, undotted or too long to store.
+def _clean_domain(raw: str, *, exception: bool = False) -> str:
+    """The stored form of an entry or exception, or 422 saying why the text is
+    not a name (#6418). The length is checked so the answer names the limit
+    (#5211)."""
+    try:
+        return clean_exception_name(raw) if exception else clean_entry_name(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    The length is checked here so the answer names the limit (#5211); left to
-    the column it surfaced as the generic "cannot be stored as sent".
+
+def _check_redirect_target(entry_type: str | None, target: str | None) -> str | None:
+    """A ``redirect`` entry needs a target the renderer can serve (#5828).
+
+    Without one the agent answers the entry as the list's block mode; with
+    one that cannot be a name (whitespace, an empty label, a label over 63
+    characters) it drops the entry, so the domain is listed and not blocked at
+    all. Same test as the agent's ``_redirect_rdata``: an IP literal, or a
+    name a zone file can hold. Other entry types ignore the target.
     """
-    if not domain or "." not in domain:
-        raise HTTPException(status_code=422, detail="Invalid domain")
-    if len(domain) > MAX_STORED_DOMAIN:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Domain is too long ({len(domain)} characters; the maximum is {MAX_STORED_DOMAIN})",
-        )
+    if entry_type != "redirect":
+        return target
+    text = (target or "").strip()
+    if not text:
+        raise ValueError("a redirect entry needs a target (an IP address or a host name)")
+    if "%" in text:
+        # Neither a host name nor an address a zone file can hold.
+        raise ValueError(f"redirect target {target!r} is not an IP address or a valid host name")
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        name = text.rstrip(".")
+        if name.startswith(".") or render_name(name.lower()) is None:
+            raise ValueError(
+                f"redirect target {target!r} is not an IP address or a valid host name"
+            ) from None
+    return text
 
 
 class EntryCreate(BaseModel):
@@ -405,6 +514,11 @@ class EntryCreate(BaseModel):
             raise ValueError(f"entry_type must be one of {sorted(VALID_ENTRY_TYPES)}")
         return v
 
+    @model_validator(mode="after")
+    def _v_redirect_target(self) -> Self:
+        self.target = _check_redirect_target(self.entry_type, self.target)
+        return self
+
 
 class EntryUpdate(BaseModel):
     domain: str | None = None
@@ -419,6 +533,14 @@ class EntryUpdate(BaseModel):
         if v is not None and v not in VALID_ENTRY_TYPES:
             raise ValueError(f"entry_type must be one of {sorted(VALID_ENTRY_TYPES)}")
         return v
+
+    @model_validator(mode="after")
+    def _v_redirect_target(self) -> Self:
+        # Only checkable here when the body names both; a partial update is
+        # checked against the stored row in update_entry.
+        if self.entry_type == "redirect" and "target" in self.model_fields_set:
+            self.target = _check_redirect_target("redirect", self.target)
+        return self
 
 
 class EntryResponse(BaseModel):
@@ -444,7 +566,9 @@ class BulkAddRequest(BaseModel):
     domains: list[str]
     entry_type: str = "block"
     target: str | None = None
-    is_wildcard: bool = False
+    # As the single add's default (#6753): a domain added by hand covers what
+    # is under it unless the caller says otherwise.
+    is_wildcard: bool = True
 
     @field_validator("entry_type")
     @classmethod
@@ -452,6 +576,11 @@ class BulkAddRequest(BaseModel):
         if v not in VALID_ENTRY_TYPES:
             raise ValueError(f"entry_type must be one of {sorted(VALID_ENTRY_TYPES)}")
         return v
+
+    @model_validator(mode="after")
+    def _v_redirect_target(self) -> Self:
+        self.target = _check_redirect_target(self.entry_type, self.target)
+        return self
 
 
 class BulkAddResponse(BaseModel):
@@ -558,6 +687,11 @@ def _to_response(bl: DNSBlockList) -> BlockListResponse:
         update_interval_hours=bl.update_interval_hours,
         block_mode=bl.block_mode,
         sinkhole_ip=bl.sinkhole_ip,
+        rpz_policy=bl.rpz_policy,
+        rpz_ede=bl.rpz_ede,
+        rpz_log=bl.rpz_log,
+        rpz_max_policy_ttl=bl.rpz_max_policy_ttl,
+        rpz_recursive_only=bl.rpz_recursive_only,
         feed_wildcard_mode=bl.feed_wildcard_mode,
         feed_entries_are_wildcard=bl.feed_entries_are_wildcard,
         enabled=bl.enabled,
@@ -597,7 +731,49 @@ async def _refuse_blocklist_inert_groups(db: DB, group_ids: set[uuid.UUID]) -> N
         )
 
 
-async def _inert_group_names(db: DB, group_ids: set[uuid.UUID]) -> dict[uuid.UUID, str]:
+def _sets_rpz_option(bl: DNSBlockList) -> bool:
+    return any(getattr(bl, f) is not None for f in RPZ_OPTION_FIELDS)
+
+
+async def _refuse_rpz_options_off_bind9(
+    db: DB, bl: DNSBlockList, group_ids: set[uuid.UUID], *, sets: bool | None = None
+) -> None:
+    """422 when ``bl`` sets a per-list RPZ option (#3575) and one of
+    ``group_ids`` has a server that is not BIND9: only named applies them, as
+    only it reads ``allow_query_cache`` (#2264). Transition-only, like
+    :func:`_refuse_blocklist_inert_groups`: callers pass the groups the list is
+    newly applied to, or all of them when an option is newly set."""
+    if not group_ids or not (_sets_rpz_option(bl) if sets is None else sets):
+        return
+    rows = (
+        await db.execute(
+            select(DNSServerGroup.name)
+            .join(DNSServer, DNSServer.group_id == DNSServerGroup.id)
+            .where(DNSServer.group_id.in_(group_ids), DNSServer.driver != "bind9")
+            .distinct()
+        )
+    ).scalars()
+    for name in sorted(rows):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Group {name!r} has a server that is not BIND9, and only BIND9 applies the "
+                "RPZ options rpz_policy, rpz_ede, rpz_log, rpz_max_policy_ttl and "
+                "rpz_recursive_only. Clear them, or apply the list to BIND9 groups only."
+            ),
+        )
+
+
+async def _inert_group_names(
+    db: DB,
+    group_ids: set[uuid.UUID],
+    *,
+    include_empty: bool = False,
+    empty_out: set[uuid.UUID] | None = None,
+) -> dict[uuid.UUID, str]:
+    """Groups among ``group_ids`` that render no blocklist. A group with no
+    server renders nothing too, but assigning to one stays allowed (the server
+    may come later), so only the warning passes ``include_empty`` (#5394)."""
     if not group_ids:
         return {}
     rows = (
@@ -608,7 +784,11 @@ async def _inert_group_names(db: DB, group_ids: set[uuid.UUID]) -> dict[uuid.UUI
     capable: dict[uuid.UUID, bool] = {}
     for gid, driver in rows:
         capable[gid] = capable.get(gid, False) or blocklist_capable(driver)
-    inert = {gid for gid, ok in capable.items() if not ok}
+    inert = {
+        gid for gid in (group_ids if include_empty else capable) if not capable.get(gid, False)
+    }
+    if empty_out is not None:
+        empty_out.update(inert - capable.keys())
     if not inert:
         return {}
     rows = (
@@ -626,8 +806,12 @@ async def _with_memory_warnings(db: DB, lists: list[DNSBlockList]) -> list[Block
     warns = await memory_warnings_by_group(
         db, [gid for bl in lists for gid in sorted(_blocklist_group_ids(bl))]
     )
+    empty_ids: set[uuid.UUID] = set()
     inert_by_id = await _inert_group_names(
-        db, {gid for bl in lists for gid in _blocklist_group_ids(bl)}
+        db,
+        {gid for bl in lists for gid in _blocklist_group_ids(bl)},
+        include_empty=True,
+        empty_out=empty_ids,
     )
     for resp, bl in zip(out, lists, strict=True):
         hit = next((warns[g] for g in sorted(_blocklist_group_ids(bl)) if g in warns), None)
@@ -640,11 +824,52 @@ async def _with_memory_warnings(db: DB, lists: list[DNSBlockList]) -> list[Block
                 + ", ".join(sorted(inert))
                 + "."
             )
+            if any(g in empty_ids and g in _blocklist_group_ids(bl) for g in inert_by_id):
+                resp.unapplied_warning += (
+                    " A group with no server renders nothing until a server joins it."
+                )
+    return out
+
+
+async def _rpz_option_conflicts(db: DB, bl: DNSBlockList) -> list[dict[str, Any]]:
+    """The zone options ``bl`` sets that another list overrides (#3575), per
+    zone ``bl`` feeds: its groups' zones and the zones of those groups' views."""
+    if not bl.enabled or not _sets_rpz_option(bl):
+        return []
+    zones: list[tuple[str, list[DNSBlockList]]] = []
+    views = (
+        (await db.execute(select(DNSView).where(DNSView.group_id.in_(_blocklist_group_ids(bl)))))
+        .scalars()
+        .all()
+        if _blocklist_group_ids(bl)
+        else []
+    )
+    for gid in sorted(_blocklist_group_ids(bl), key=str):
+        lists = await effective_lists_for_group(db, gid)
+        group = await db.get(DNSServerGroup, gid)
+        if lists and group is not None:
+            zones.append((f"group {group.name}", lists))
+    for v in sorted(views, key=lambda x: x.name):
+        vlists = await effective_lists_for_view(db, v.id)
+        if vlists:
+            zones.append((f"view {v.name}", vlists))
+    out: list[dict[str, Any]] = []
+    for zone, lists in zones:
+        if bl.id not in {x.id for x in lists}:
+            continue
+        for key, (value, owner) in rpz_zone_option_sources(lists).items():
+            mine = getattr(bl, "rpz_" + key)
+            if owner.id != bl.id and mine is not None and mine != value:
+                out.append(
+                    {"option": key, "winner": owner.name, "winner_value": value, "zone": zone}
+                )
     return out
 
 
 async def _respond(db: DB, bl: DNSBlockList) -> BlockListResponse:
-    return (await _with_memory_warnings(db, [bl]))[0]
+    resp = (await _with_memory_warnings(db, [bl]))[0]
+    resp.rpz_option_conflicts = await _rpz_option_conflicts(db, bl)
+    return resp
 
 
 def _blocklist_group_ids(bl: DNSBlockList) -> set[uuid.UUID]:
@@ -1261,6 +1486,70 @@ async def apply_profile(
 # ── Blocklist CRUD ──────────────────────────────────────────────────────────
 
 
+class MatchedEntryResponse(BaseModel):
+    list_id: uuid.UUID
+    list_name: str
+    source_type: str
+    block_mode: str
+    sinkhole_ip: str | None
+    enabled: bool
+    entry_id: uuid.UUID
+    entry_domain: str
+    is_wildcard: bool
+    entry_source: str
+    entry_type: str
+    target: str | None
+    reason: str
+    # The list is enabled and assigned to the queried view, or to the queried
+    # group when a server of it renders blocking lists (#5778).
+    applies_here: bool
+    # An exception takes this entry out for the queried name.
+    excepted: bool
+
+
+class MatchedExceptionResponse(BaseModel):
+    list_id: uuid.UUID
+    list_name: str
+    exception_id: uuid.UUID
+    domain: str
+    source: str
+    applies_here: bool
+
+
+class BlocklistMatchResponse(BaseModel):
+    domain: str
+    # blocked | allowed | none, over the lists that apply to the group / view.
+    effective: str
+    matches: list[MatchedEntryResponse]
+    exceptions: list[MatchedExceptionResponse]
+
+
+@router.get("/blocklists/match", response_model=BlocklistMatchResponse)
+async def match_blocklists(
+    db: DB,
+    _: CurrentUser,
+    domain: str,
+    group_id: uuid.UUID | None = None,
+    view_id: uuid.UUID | None = None,
+) -> BlocklistMatchResponse:
+    """Which blocking lists hold an entry or exception covering ``domain``,
+    and whether the name is blocked for ``group_id`` / ``view_id`` (#4250).
+
+    Looks up the name and its parent suffixes only; it never reads a whole
+    list. Declared before ``/blocklists/{list_id}`` so ``match`` is not
+    parsed as a list id."""
+    try:
+        res = await match_domain(db, domain, group_id=group_id, view_id=view_id)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid domain") from None
+    return BlocklistMatchResponse(
+        domain=res.domain,
+        effective=res.effective,
+        matches=[MatchedEntryResponse(**vars(m)) for m in res.matches],
+        exceptions=[MatchedExceptionResponse(**vars(e)) for e in res.exceptions],
+    )
+
+
 @router.get("/blocklists", response_model=list[BlockListResponse])
 async def list_blocklists(db: DB, _: CurrentUser) -> list[BlockListResponse]:
     result = await db.execute(
@@ -1271,7 +1560,11 @@ async def list_blocklists(db: DB, _: CurrentUser) -> list[BlockListResponse]:
         )
         .order_by(DNSBlockList.name)
     )
-    return await _with_memory_warnings(db, list(result.scalars().all()))
+    rows = list(result.scalars().all())
+    out = await _with_memory_warnings(db, rows)
+    for resp, bl in zip(out, rows, strict=True):
+        resp.rpz_option_conflicts = await _rpz_option_conflicts(db, bl)
+    return out
 
 
 @router.post(
@@ -1313,17 +1606,21 @@ async def get_blocklist(list_id: uuid.UUID, db: DB, _: CurrentUser) -> BlockList
     return await _respond(db, bl)
 
 
-@router.put("/blocklists/{list_id}", response_model=BlockListResponse)
-async def update_blocklist(
-    list_id: uuid.UUID, body: BlockListUpdate, db: DB, current_user: SuperAdmin
-) -> BlockListResponse:
+async def _apply_list_update(
+    db: DB, list_id: uuid.UUID, body: BlockListUpdate
+) -> tuple[DNSBlockList, bool, list[str]]:
+    """Set the changed list fields; no audit row, no commit.
+
+    Returns ``(list, resync_for_syntax, changed_fields)``. Shared by
+    ``update_blocklist`` and the all-or-nothing edit (#5430).
+    """
     bl = await _require_list(list_id, db)
     # #1563 — explicit null clears feed_url / sinkhole_ip; null for a
     # NOT NULL column is a 422.
     changes = resolve_update_changes(
         body,
         exclude={"feed_entries_are_wildcard"},
-        clearable={"feed_url", "sinkhole_ip"},
+        clearable={"feed_url", "sinkhole_ip", *RPZ_OPTION_FIELDS},
         non_nullable={
             "name",
             "description",
@@ -1364,6 +1661,15 @@ async def update_blocklist(
         "feed_wildcard_mode" in changes and changes["feed_wildcard_mode"] != bl.feed_wildcard_mode
     )
     before = snapshot(bl, changes)
+    # #3575 — an option newly set, before anything is assigned to ``bl``.
+    await _refuse_rpz_options_off_bind9(
+        db,
+        bl,
+        _blocklist_group_ids(bl),
+        sets=any(
+            changes.get(f) is not None and changes[f] != before.get(f) for f in RPZ_OPTION_FIELDS
+        ),
+    )
     for k, v in changes.items():
         setattr(bl, k, v)
 
@@ -1398,7 +1704,14 @@ async def update_blocklist(
             )
             .values(is_wildcard=bl.feed_wildcard_mode == "always")
         )
+    return bl, resync_for_syntax, changed_keys(before, changes)
 
+
+@router.put("/blocklists/{list_id}", response_model=BlockListResponse)
+async def update_blocklist(
+    list_id: uuid.UUID, body: BlockListUpdate, db: DB, current_user: SuperAdmin
+) -> BlockListResponse:
+    bl, resync_for_syntax, changed_fields = await _apply_list_update(db, list_id, body)
     db.add(
         _audit(
             current_user,
@@ -1406,7 +1719,7 @@ async def update_blocklist(
             "dns_blocklist",
             str(bl.id),
             bl.name,
-            changed_fields=changed_keys(before, changes),
+            changed_fields=changed_fields,
         )
     )
     await db.commit()
@@ -1431,13 +1744,15 @@ async def delete_blocklist(list_id: uuid.UUID, db: DB, current_user: SuperAdmin)
 # ── Assignments ─────────────────────────────────────────────────────────────
 
 
-@router.put("/blocklists/{list_id}/assignments", response_model=BlockListResponse)
-async def update_assignments(
-    list_id: uuid.UUID,
-    body: AssignmentUpdate,
-    db: DB,
-    current_user: SuperAdmin,
-) -> BlockListResponse:
+async def _apply_assignments(
+    db: DB, list_id: uuid.UUID, body: AssignmentUpdate
+) -> tuple[DNSBlockList | None, list[str], set[uuid.UUID]]:
+    """Validate and apply the scope change; no audit row, no commit.
+
+    Returns ``(list, changed, old_group_ids)``; ``list`` is None when the
+    request asked for nothing. Shared by ``update_assignments`` and the
+    all-or-nothing edit (#5430).
+    """
     for dim, full, add, remove in (
         (
             "server_group_ids",
@@ -1476,7 +1791,7 @@ async def update_assignments(
     ):
         # Nothing asked for: no audit row, no agent wake (an untouched Save
         # scope sends ``{}``).
-        return await _respond(db, await _require_list(list_id, db))
+        return None, [], set()
 
     # Serialise writers of this list's assignments: the relationships are
     # read below and rewritten, so without the lock two requests could each
@@ -1516,6 +1831,7 @@ async def update_assignments(
                     f"blocklists are not applied to the Technitium server " f"(group {g.name!r})."
                 )
         await _refuse_blocklist_inert_groups(db, {g.id for g in groups} - old_group_ids)
+        await _refuse_rpz_options_off_bind9(db, bl, {g.id for g in groups} - old_group_ids)
         if {g.id for g in groups} != old_direct_group_ids:
             changed.append("server_group_ids")
         bl.server_groups = groups
@@ -1540,6 +1856,7 @@ async def update_assignments(
                 )
             current[g.id] = g
         await _refuse_blocklist_inert_groups(db, {g.id for g in added} - old_group_ids)
+        await _refuse_rpz_options_off_bind9(db, bl, {g.id for g in added} - old_group_ids)
         new_groups = [g for gid, g in current.items() if gid not in remove]
         if {g.id for g in new_groups} != old_direct_group_ids:
             changed.append("server_group_ids")
@@ -1553,6 +1870,9 @@ async def update_assignments(
             raise HTTPException(status_code=404, detail="One or more views not found")
         await _refuse_blocklist_inert_groups(
             db, {v.group_id for v in views if v.id not in old_view_ids} - old_group_ids
+        )
+        await _refuse_rpz_options_off_bind9(
+            db, bl, {v.group_id for v in views if v.id not in old_view_ids} - old_group_ids
         )
         if {v.id for v in views} != old_view_ids:
             changed.append("view_ids")
@@ -1572,11 +1892,25 @@ async def update_assignments(
         for v in vadded:
             vcurrent[v.id] = v
         await _refuse_blocklist_inert_groups(db, {v.group_id for v in vadded} - old_group_ids)
+        await _refuse_rpz_options_off_bind9(db, bl, {v.group_id for v in vadded} - old_group_ids)
         new_views = [v for vid, v in vcurrent.items() if vid not in vremove]
         if {v.id for v in new_views} != old_view_ids:
             changed.append("view_ids")
         bl.views = new_views
 
+    return bl, changed, old_group_ids
+
+
+@router.put("/blocklists/{list_id}/assignments", response_model=BlockListResponse)
+async def update_assignments(
+    list_id: uuid.UUID,
+    body: AssignmentUpdate,
+    db: DB,
+    current_user: SuperAdmin,
+) -> BlockListResponse:
+    bl, changed, old_group_ids = await _apply_assignments(db, list_id, body)
+    if bl is None:
+        return await _respond(db, await _require_list(list_id, db))
     if not changed:
         # #3738 — nothing stored changed: no audit row, no wake.
         return await _respond(db, bl)
@@ -1596,6 +1930,63 @@ async def update_assignments(
     # Wake BOTH the old and new group sets so de-assigned groups re-render too.
     for gid in old_group_ids | _blocklist_group_ids(reloaded):
         collect_wake(dns_group_channel(gid))
+    return await _respond(db, reloaded)
+
+
+class BlockListEdit(BaseModel):
+    """One edit of a list and its Applies-to scope, applied all or nothing (#5430)."""
+
+    blocklist: BlockListUpdate = Field(default_factory=BlockListUpdate)
+    assignments: AssignmentUpdate = Field(default_factory=AssignmentUpdate)
+
+
+@router.put("/blocklists/{list_id}/edit", response_model=BlockListResponse)
+async def edit_blocklist(
+    list_id: uuid.UUID, body: BlockListEdit, db: DB, current_user: SuperAdmin
+) -> BlockListResponse:
+    """Update a list and its scope in ONE transaction (#5430).
+
+    The dialog used to send the list, then its scope; a refused scope (a view
+    another client deleted) left the list's changes stored. Any refusal here
+    rolls the whole edit back, and no audit row is written for it.
+    """
+    try:
+        bl, resync_for_syntax, changed_fields = await _apply_list_update(
+            db, list_id, body.blocklist
+        )
+        _, changed, old_group_ids = await _apply_assignments(db, list_id, body.assignments)
+    except HTTPException:
+        await db.rollback()
+        raise
+    if changed_fields:
+        db.add(
+            _audit(
+                current_user,
+                "update",
+                "dns_blocklist",
+                str(bl.id),
+                bl.name,
+                changed_fields=changed_fields,
+            )
+        )
+    if changed:
+        db.add(
+            _audit(
+                current_user,
+                "update",
+                "dns_blocklist_assignment",
+                str(bl.id),
+                bl.name,
+                changed_fields=changed,
+            )
+        )
+    await db.commit()
+    reloaded = await _require_list(list_id, db)
+    for gid in old_group_ids | _blocklist_group_ids(reloaded):
+        collect_wake(dns_group_channel(gid))
+    _wake_blocklist_groups(reloaded)
+    if resync_for_syntax:
+        _enqueue_initial_refresh(reloaded)
     return await _respond(db, reloaded)
 
 
@@ -1637,8 +2028,7 @@ async def add_entry(
     list_id: uuid.UUID, body: EntryCreate, db: DB, current_user: CurrentUser
 ) -> EntryResponse:
     bl = await _require_list(list_id, db)
-    domain = body.domain.strip().lower().strip(".")
-    _check_domain(domain)
+    domain = _clean_domain(body.domain)
 
     existing = await db.execute(
         select(DNSBlockListEntry).where(
@@ -1780,7 +2170,10 @@ async def update_entry(
     )
     if "domain" in changes:
         domain = changes["domain"].strip().lower().strip(".")
-        _check_domain(domain)
+        # An edit of another field sends the name unchanged; a row stored
+        # before #6418 must still take it.
+        if domain != entry.domain:
+            domain = _clean_domain(changes["domain"])
         if domain != entry.domain:
             dup = await db.execute(
                 select(DNSBlockListEntry).where(
@@ -1792,6 +2185,16 @@ async def update_entry(
             if dup.scalar_one_or_none():
                 raise HTTPException(status_code=409, detail="Domain already in this blocklist")
         changes["domain"] = domain
+    if "entry_type" in changes or "target" in changes:
+        try:
+            checked = _check_redirect_target(
+                changes.get("entry_type", entry.entry_type),
+                changes["target"] if "target" in changes else entry.target,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if "target" in changes and changes["target"] is not None:
+            changes["target"] = checked
     for k, v in changes.items():
         setattr(entry, k, v)
     db.add(
@@ -1869,8 +2272,7 @@ async def add_exception(
     current_user: CurrentUser,
 ) -> DNSBlockListException:
     bl = await _require_list(list_id, db)
-    domain = body.domain.strip().lower().strip(".")
-    _check_domain(domain)
+    domain = _clean_domain(body.domain, exception=True)
 
     existing = await db.execute(
         select(DNSBlockListException).where(
@@ -1938,7 +2340,8 @@ async def update_exception(
     changes = body.model_dump(exclude_none=True)
     if "domain" in changes:
         domain = changes["domain"].strip().lower().strip(".")
-        _check_domain(domain)
+        if domain != ex.domain:
+            domain = _clean_domain(changes["domain"], exception=True)
         if domain != ex.domain:
             dup = await db.execute(
                 select(DNSBlockListException).where(

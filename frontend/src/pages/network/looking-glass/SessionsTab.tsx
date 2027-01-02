@@ -1,3 +1,5 @@
+import { allNetworkDevices } from "@/lib/allNetworkDevices";
+import { incompleteBoxMessage } from "@/lib/incompleteBoxes";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
@@ -7,7 +9,6 @@ import {
   applianceApprovalApi,
   asnsApi,
   lookingGlassApi,
-  networkApi,
   type BGPLGAddressFamily,
   type BGPLGCollector,
   type BGPLGImportFilter,
@@ -21,6 +22,7 @@ import { cn, zebraBodyCls } from "@/lib/utils";
 import { pollUnlessRefused } from "@/lib/refusal";
 import { Modal } from "@/components/ui/modal";
 import { changedFields } from "@/hooks/useFreshRow";
+import { useCredentialReask } from "@/hooks/useCredentialReask";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { Field, errMsg, humanDuration, humanTime, inputCls } from "../_shared";
@@ -132,9 +134,9 @@ export function SessionsTab({
   if (collectors.length === 0) {
     return (
       <div className="rounded-md border border-dashed p-8 text-center text-sm text-muted-foreground">
-        No BGP Looking Glass collector has registered yet. Install and start a
-        Looking Glass agent against this control plane, then come back here to
-        add a peer.
+        No BGP Looking Glass collector has registered yet.
+        {!writeGate.disabled &&
+          " Install and start a Looking Glass agent against this control plane, then come back here to add a peer."}
       </div>
     );
   }
@@ -186,7 +188,17 @@ export function SessionsTab({
                   onClick={() => setViewingPeerId(s.peer_id)}
                 >
                   <td className="px-3 py-2 align-top">
-                    <div className="font-medium">{s.peer_name}</div>
+                    <div className="font-medium">
+                      {s.peer_name}
+                      {s.source === "bmp" && (
+                        <span
+                          className="ml-1 rounded bg-muted px-1 py-0.5 text-[10px] uppercase text-muted-foreground"
+                          title="Reported by a router over BMP"
+                        >
+                          BMP
+                        </span>
+                      )}
+                    </div>
                     <div className="break-all font-mono text-[10px] text-muted-foreground">
                       {s.peer_address}
                     </div>
@@ -217,6 +229,11 @@ export function SessionsTab({
                         (disabled)
                       </span>
                     )}
+                    {s.last_down_reason && (
+                      <div className="mt-0.5 max-w-xs text-[10px] text-muted-foreground">
+                        {s.last_down_reason}
+                      </div>
+                    )}
                   </td>
                   <td className="px-3 py-2 align-top text-muted-foreground">
                     {uptimeSeconds != null ? humanDuration(uptimeSeconds) : "—"}
@@ -243,19 +260,25 @@ export function SessionsTab({
                   >
                     {peer && (
                       <div className="flex justify-end gap-1">
+                        {peer.source !== "bmp" && (
+                          <button
+                            type="button"
+                            title="Edit peer"
+                            aria-label="Edit peer"
+                            className="rounded p-1 hover:bg-muted"
+                            onClick={() => onEdit(peer)}
+                            {...writeGate}
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
-                          title="Edit peer"
-                          aria-label="Edit peer"
-                          className="rounded p-1 hover:bg-muted"
-                          onClick={() => onEdit(peer)}
-                          {...writeGate}
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          title="Delete peer"
+                          title={
+                            peer.source === "bmp"
+                              ? "Delete this monitored neighbour after you confirm. It returns if the router still reports it."
+                              : "Delete this BGP session after you confirm. Its learned routes go too; your router is not affected."
+                          }
                           aria-label="Delete peer"
                           className="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                           onClick={() => setDeleteTarget(peer)}
@@ -277,7 +300,11 @@ export function SessionsTab({
         open={!!deleteTarget}
         title="Delete peer"
         message={
-          deleteTarget ? (
+          deleteTarget?.source === "bmp" ? (
+            <>
+              {`Delete "${deleteTarget.name}" and its stored routes? The router keeps reporting it, so it comes back while the router still monitors this neighbour.`}
+            </>
+          ) : deleteTarget ? (
             <>
               {`Delete the BGP session to "${deleteTarget.name}" (AS${deleteTarget.peer_asn} at ${deleteTarget.peer_address})? Its learned routes are removed too. This only tears down the receive-only session on the collector — it does not affect the router on the other end.`}
             </>
@@ -376,6 +403,19 @@ export function PeerFormModal({
   const [description, setDescription] = useState(existing?.description ?? "");
   const [err, setErr] = useState<string | null>(null);
 
+  // The stored password goes with the neighbor and collector it was entered
+  // for: moving either asks for it again.
+  const reask = useCredentialReask(
+    { peerAddress: peerAddress.trim(), collectorId },
+    existing && {
+      peerAddress: existing.peer_address,
+      collectorId: existing.collector_id,
+    },
+    () => setMd5Password(""),
+  );
+  const mustEnterMd5 =
+    reask.asks(existing?.md5_password_set) && !clearMd5 && !md5Password;
+
   // The collector list can still be loading the first time the modal opens
   // (the header's Add-Peer button only disables once we know for sure it's
   // empty) — default to the first one once it lands, if nothing is picked.
@@ -392,7 +432,7 @@ export function PeerFormModal({
   });
   const devicesQ = useQuery({
     queryKey: ["network-devices-picker"],
-    queryFn: () => networkApi.listDevices({ page_size: 500 }),
+    queryFn: () => allNetworkDevices(),
     staleTime: 60_000,
   });
 
@@ -459,6 +499,12 @@ export function PeerFormModal({
 
   function handleSubmit() {
     setErr(null);
+    // First of all: an unfinished number box reads as an emptied one (#6918).
+    const unfinished = incompleteBoxMessage();
+    if (unfinished) {
+      setErr(unfinished);
+      return;
+    }
     const localAsnNum = Number(localAsn);
     const peerAsnNum = Number(peerAsn);
     if (!name.trim() || !collectorId || !peerAddress.trim()) {
@@ -670,7 +716,7 @@ export function PeerFormModal({
               onChange={(e) => setPeerRouterId(e.target.value)}
             >
               <option value="">None</option>
-              {(devicesQ.data?.items ?? []).map((d) => (
+              {(devicesQ.data ?? []).map((d) => (
                 <option key={d.id} value={d.id}>
                   {d.name} ({d.ip_address})
                 </option>
@@ -685,6 +731,7 @@ export function PeerFormModal({
               ? `TCP-MD5 password${existing?.md5_password_set ? " (currently set)" : ""}`
               : "TCP-MD5 password (optional)"
           }
+          hint={mustEnterMd5 ? reask.hint : undefined}
         >
           <input
             className={inputCls}
@@ -692,10 +739,13 @@ export function PeerFormModal({
             autoComplete="new-password"
             value={md5Password}
             onChange={(e) => setMd5Password(e.target.value)}
+            required={mustEnterMd5}
             placeholder={
-              isEdit && existing?.md5_password_set
-                ? "•••••• (unchanged)"
-                : undefined
+              mustEnterMd5
+                ? reask.placeholder
+                : isEdit && existing?.md5_password_set
+                  ? "•••••• (unchanged)"
+                  : undefined
             }
             disabled={clearMd5}
           />
@@ -757,7 +807,7 @@ export function PeerFormModal({
           <HeaderButton
             variant="primary"
             onClick={handleSubmit}
-            disabled={pending}
+            disabled={pending || mustEnterMd5}
           >
             {pending ? "Saving…" : isEdit ? "Save changes" : "Add peer"}
           </HeaderButton>

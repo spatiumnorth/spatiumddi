@@ -19,6 +19,7 @@ import struct
 import time
 
 import pytest
+from structlog.testing import capture_logs
 
 from spatium_dhcp_agent.intake import (
     ArrivalCounter,
@@ -26,10 +27,12 @@ from spatium_dhcp_agent.intake import (
     IntakeConfig,
     QueueEvictionEstimator,
     Resolved,
+    _ipv4_of,
     _PacketCountingSocket,
     _resolve_intake,
     build_filter,
     kea_intake_config,
+    kea_listen_addresses,
 )
 
 HOST, BROADCAST, MULTICAST, OTHERHOST = 0, 1, 2, 3
@@ -167,18 +170,98 @@ def test_no_address_counts_only_broadcast_in_raw_mode():
 
 def test_resolve_intake_uses_pinned_addresses_and_drops_missing_interfaces():
     lo = socket.if_nametoindex("lo")
-    got = _resolve_intake(IntakeConfig("raw", ("lo", "nope0"), (("lo", "127.0.0.9"),)))
+    listening = lambda: {0x7F000001, 0x7F000009}
+    got = _resolve_intake(
+        IntakeConfig("raw", ("lo", "nope0"), (("lo", "127.0.0.9"),)), listening
+    )
     assert got == Resolved((lo,), (0x7F000009,))
     # Unpinned: the interface's own primary address.
-    assert _resolve_intake(IntakeConfig("raw", ("lo",))) == Resolved((lo,), (0x7F000001,))
-    assert _resolve_intake(IntakeConfig("raw", ("nope0",))) == Resolved((), ())
+    assert _resolve_intake(IntakeConfig("raw", ("lo",)), listening) == Resolved(
+        (lo,), (0x7F000001,)
+    )
+    assert _resolve_intake(IntakeConfig("raw", ("nope0",)), listening) == Resolved(
+        (), ()
+    )
 
 
 def test_resolve_intake_star_skips_loopback():
-    got = _resolve_intake(IntakeConfig("raw", ("*",)))
+    every = {a for _i, n in socket.if_nameindex() if (a := _ipv4_of(n)) is not None}
+    got = _resolve_intake(IntakeConfig("raw", ("*",)), lambda: every)
     assert got is not None
     assert socket.if_nametoindex("lo") not in got.ifindexes
     assert 0x7F000001 not in got.addresses
+
+
+def test_an_interface_kea_has_no_socket_on_is_not_counted():
+    """#6282: requests nothing reads are not requests Kea evicted."""
+    lo = socket.if_nametoindex("lo")
+    cfg = IntakeConfig("raw", ("lo",))
+    deaf = _resolve_intake(cfg, set)
+    assert deaf == Resolved((), (), ("lo",))
+    heard = _resolve_intake(cfg, lambda: {0x7F000001})
+    assert heard == Resolved((lo,), (0x7F000001,))
+    broadcast = _ipv4(dst="255.255.255.255")
+    for resolved, counted in ((deaf, False), (heard, True)):
+        prog = build_filter("raw", resolved.ifindexes, None, resolved.addresses)
+        assert _accepts(prog, broadcast, BROADCAST, ifindex=lo) is counted
+
+
+def test_unreadable_socket_table_is_unmeasured():
+    assert _resolve_intake(IntakeConfig("raw", ("lo",)), lambda: None) is None
+
+
+def test_listen_addresses_are_keas_port_67_sockets_only(tmp_path):
+    def row(addr: str, port: int, uid: int) -> str:
+        host = struct.unpack("=I", socket.inet_aton(addr))[0]
+        return (
+            f" 1: {host:08X}:{port:04X} 00000000:0000 07 00000000:00000000 "
+            f"00:00000000 00000000 {uid:5d} 0 4242 2 0000000000000000 0"
+        )
+
+    table = tmp_path / "udp"
+    table.write_text(
+        "\n".join(
+            [
+                "  sl  local_address rem_address st ...",
+                row("10.1.2.3", 67, 103),
+                row("10.9.9.9", 68, 103),  # another port
+                row("10.8.8.8", 67, 0),  # another program's DHCP server
+                "garbage",
+            ]
+        )
+    )
+    assert kea_listen_addresses(str(table), uid=103) == {0x0A010203}
+    assert kea_listen_addresses(str(tmp_path / "absent"), uid=103) is None
+
+
+def test_real_kernel_listen_addresses():
+    """The field positions, against this kernel. Skips where port 67 cannot
+    be bound (CI runs unprivileged)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        try:
+            s.bind(("127.0.0.67", 67))
+        except OSError as e:
+            pytest.skip(f"cannot bind udp/67 here: {e}")
+        assert 0x7F000043 in (kea_listen_addresses() or set())
+    finally:
+        s.close()
+
+
+def test_not_listening_is_logged_once_and_only_when_it_stays():
+    deaf = Resolved((), (), ("eth1",))
+    heard = Resolved((2,), KEA)
+    seen = [heard, deaf, heard, deaf, deaf, deaf, deaf]
+    c = ArrivalCounter(
+        lambda: IntakeConfig("raw", ("*",)),
+        lambda prog: _ScriptedSocket([0] * 8),
+        lambda cfg: seen.pop(0),
+    )
+    with capture_logs() as logs:
+        while seen:
+            c.sample()
+    said = [e for e in logs if e["event"] == "kea_not_listening"]
+    assert [e["interfaces"] for e in said] == [["eth1"]]
 
 
 def test_real_kernel_counts_dhcp4_on_loopback():
@@ -221,7 +304,10 @@ def _write(tmp_path, iface_cfg: dict | None) -> str:
 def test_intake_config_defaults_and_address_suffix(tmp_path):
     assert kea_intake_config(_write(tmp_path, None)) == IntakeConfig("raw", ("*",))
     got = kea_intake_config(
-        _write(tmp_path, {"interfaces": ["eth0/192.0.2.1", "eth1"], "dhcp-socket-type": "udp"})
+        _write(
+            tmp_path,
+            {"interfaces": ["eth0/192.0.2.1", "eth1"], "dhcp-socket-type": "udp"},
+        )
     )
     assert got == IntakeConfig("udp", ("eth0", "eth1"), (("eth0", "192.0.2.1"),))
 
@@ -277,7 +363,9 @@ def test_arrivals_reopen_when_interfaces_change():
         opened.append(s)
         return s
 
-    c = ArrivalCounter(lambda: IntakeConfig("raw", ("eth0",)), opener, lambda cfg: ifaces["v"])
+    c = ArrivalCounter(
+        lambda: IntakeConfig("raw", ("eth0",)), opener, lambda cfg: ifaces["v"]
+    )
     assert c.sample() is None
     assert c.sample() == 10
     ifaces["v"] = Resolved((2, 3), KEA)
@@ -293,14 +381,18 @@ def test_arrivals_without_net_raw_are_unmeasured_not_zero():
     def opener(prog):
         raise PermissionError(1, "Operation not permitted")
 
-    c = ArrivalCounter(lambda: IntakeConfig("raw", ("*",)), opener, lambda cfg: Resolved((2,), KEA))
+    c = ArrivalCounter(
+        lambda: IntakeConfig("raw", ("*",)), opener, lambda cfg: Resolved((2,), KEA)
+    )
     assert c.sample() is None
     assert c.sample() is None
 
 
 def test_arrivals_unresolvable_interfaces_are_unmeasured():
     c = ArrivalCounter(
-        lambda: IntakeConfig("raw", ("*",)), lambda prog: _ScriptedSocket([1]), lambda cfg: None
+        lambda: IntakeConfig("raw", ("*",)),
+        lambda prog: _ScriptedSocket([1]),
+        lambda cfg: None,
     )
     assert c.sample() is None
     assert c.sample() is None
@@ -348,7 +440,12 @@ def test_a_backlog_in_flight_at_one_read_is_not_loss():
     """700 arrive and are still queued at the read; the worker serves them
     in the next bucket. Per-bucket arithmetic would report 700 lost — on a
     default-on alert with a floor of 1."""
-    assert _feed([(100, 0, 100), (800, 0, 100), (100, 0, 800), (100, 0, 100)]) == [0, 0, 0, 0]
+    assert _feed([(100, 0, 100), (800, 0, 100), (100, 0, 800), (100, 0, 100)]) == [
+        0,
+        0,
+        0,
+        0,
+    ]
 
 
 def test_a_dip_is_never_negative_and_never_counted_twice():
@@ -482,7 +579,9 @@ def test_packet_queue_size_from_the_rendered_config(tmp_path):
 
     def cfg(mt):
         p = tmp_path / "k.conf"
-        p.write_text(json.dumps({"Dhcp4": {} if mt is None else {"multi-threading": mt}}))
+        p.write_text(
+            json.dumps({"Dhcp4": {} if mt is None else {"multi-threading": mt}})
+        )
         return p
 
     assert kea_packet_queue_size(cfg({"packet-queue-size": 1024})) == 1024

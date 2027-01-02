@@ -16,10 +16,14 @@
 
        No Service: the collector is receive-only and peers OUT to the
        operator's routers (or accepts inbound sessions the router
-       initiates) — nothing in-cluster needs to route TO it. No extra
+       initiates) — nothing in-cluster needs to route TO it. The BMP
+       listener (#4625, TCP/1790, open only while a BMP router is
+       configured) is reached on the node address the same way. No extra
        Linux capabilities: TCP/179 is a normal socket, unlike Kea's
        raw-broadcast read path. */}}
 {{- if .Values.lookingGlass.enabled }}
+{{ include "spatiumddi-appliance.agentKey.secret" (dict "name" "looking-glass" "env" "LG_AGENT_KEY" "key" .Values.lookingGlass.agentKey "ctx" $) }}
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -40,6 +44,8 @@ spec:
       maxUnavailable: 1
   template:
     metadata:
+      annotations:
+        {{- include "spatiumddi-appliance.agentKey.checksum" (dict "key" .Values.lookingGlass.agentKey) | nindent 8 }}
       labels:
         {{- include "spatiumddi-appliance.podLabels" . | nindent 8 }}
         app.kubernetes.io/name: looking-glass
@@ -103,8 +109,7 @@ spec:
             {{- if .Values.lookingGlass.controlPlaneUrl }}
             {{- include "spatiumddi-appliance.cpPin.env" . | nindent 12 }}
             {{- end }}
-            - name: LG_AGENT_KEY
-              value: {{ .Values.lookingGlass.agentKey | quote }}
+            {{- include "spatiumddi-appliance.agentKey.env" (dict "name" "looking-glass" "env" "LG_AGENT_KEY" "key" .Values.lookingGlass.agentKey "ctx" $) | nindent 12 }}
             {{- with .Values.global.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

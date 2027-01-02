@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.bacnet import BACnetDevice
 from app.models.dicom import DICOMApplicationEntity
+from app.models.lorawan import LoRaWANGateway
 from app.models.multicast import MulticastGroup, MulticastMembership
 from tests.test_dhcp_static_readdress_live_lease import (
     OLD,
@@ -38,6 +39,12 @@ async def _setup(db: AsyncSession, kind: str | None):
         db.add(MulticastMembership(group_id=g.id, ip_address_id=row_id, role="consumer"))
     elif kind == "dicom":
         db.add(DICOMApplicationEntity(ae_title="AE5129", ip_address_id=row_id, subnet_id=subnet.id))
+    elif kind == "lorawan":
+        db.add(
+            LoRaWANGateway(
+                gateway_eui="a84041ffff5129ab", ip_address_id=row_id, subnet_id=subnet.id
+            )
+        )
     ids = (subnet.id, scope.id, row_id)
     await db.commit()
     return ids
@@ -48,6 +55,8 @@ async def _child_present(db: AsyncSession, kind: str, row_id) -> bool:
         q = select(BACnetDevice).where(BACnetDevice.ip_address_id == row_id)
     elif kind == "multicast":
         q = select(MulticastMembership).where(MulticastMembership.ip_address_id == row_id)
+    elif kind == "lorawan":
+        q = select(LoRaWANGateway).where(LoRaWANGateway.ip_address_id == row_id)
     else:
         q = select(DICOMApplicationEntity).where(DICOMApplicationEntity.ip_address_id == row_id)
     return (await db.execute(q)).scalars().first() is not None
@@ -55,7 +64,7 @@ async def _child_present(db: AsyncSession, kind: str, row_id) -> bool:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("via", ["scope", "subnet", "block", "space"])
-@pytest.mark.parametrize("kind", ["bacnet", "multicast", "dicom"])
+@pytest.mark.parametrize("kind", ["bacnet", "multicast", "dicom", "lorawan"])
 async def test_trash_round_trip_keeps_vertical_child(
     kind: str, via: str, client: AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -81,6 +90,13 @@ async def test_trash_round_trip_keeps_vertical_child(
         trash = "ip_block" if via == "block" else "ip_space"
         path = "blocks" if via == "block" else "spaces"
         r = await client.delete(f"/api/v1/ipam/{path}/{rid}", headers=h)
+        if kind == "multicast" and via == "space":
+            # #5817: a multicast group holds its space, so the space is not sent to
+            # the Trash at all (it could never be purged); nothing to round-trip.
+            assert r.status_code == 409, r.text
+            assert "multicast group" in r.json()["detail"]
+            assert await _child_present(db_session, kind, row_id)
+            return
         assert r.status_code == 204, r.text
     db_session.expire_all()
     # The delete kept the row, and the child on it.
@@ -115,7 +131,7 @@ async def test_nothing_names_the_address_mirror_is_recreated(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["bacnet", "multicast", "dicom"])
+@pytest.mark.parametrize("kind", ["bacnet", "multicast", "dicom", "lorawan"])
 async def test_trash_round_trip_keeps_child_with_its_module_off(
     kind: str, client: AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -126,7 +142,7 @@ async def test_trash_round_trip_keeps_child_with_its_module_off(
 
     h = {"Authorization": f"Bearer {await _superadmin_token(db_session)}"}
     subnet_id, scope_id, row_id = await _setup(db_session, kind)
-    for mid in ("network.bacnet", "network.multicast", "network.dicom"):
+    for mid in ("network.bacnet", "network.multicast", "network.dicom", "network.lorawan"):
         db_session.add(FeatureModule(id=mid, enabled=False))
     await db_session.commit()
 
@@ -141,7 +157,7 @@ async def test_trash_round_trip_keeps_child_with_its_module_off(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["bacnet", "multicast", "dicom"])
+@pytest.mark.parametrize("kind", ["bacnet", "multicast", "dicom", "lorawan"])
 async def test_purge_of_the_trashed_scope_takes_the_kept_row(
     kind: str, client: AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -167,11 +183,18 @@ async def test_purge_of_the_trashed_scope_takes_the_kept_row(
             )
         ).scalar_one()
         assert ae.ip_address_id is None
+    if kind == "lorawan":
+        gw = (
+            await db_session.execute(
+                select(LoRaWANGateway).where(LoRaWANGateway.gateway_eui == "a84041ffff5129ab")
+            )
+        ).scalar_one()
+        assert gw.ip_address_id is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("via", ["subnet", "block"])
-@pytest.mark.parametrize("kind", ["bacnet", "multicast", "dicom"])
+@pytest.mark.parametrize("kind", ["bacnet", "multicast", "dicom", "lorawan"])
 async def test_kept_rows_dns_record_rides_the_batch(
     kind: str, via: str, client: AsyncClient, db_session: AsyncSession
 ) -> None:

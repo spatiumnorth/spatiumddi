@@ -21,17 +21,22 @@ converts those to a ``failed`` state so heartbeats surface them.
 
 from __future__ import annotations
 
+import base64
 import http.client
+import ipaddress
 import json
 import os
 import re
 import socket
 import ssl
+import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import structlog
 import yaml
@@ -225,9 +230,11 @@ def _parse_host_kubeconfig(path: Path) -> KubeConfig:
     )
 
 
-# Cache the resolved config for the supervisor's lifetime. A pod
-# restart re-resolves (which is what we want — picks up rotated
-# service-account tokens).
+# Cache the resolved config (host / port / CA) for the supervisor's
+# lifetime. The in-cluster service-account token is NOT part of that
+# cache: the kubelet rotates the projected token file in place and the
+# apiserver refuses the old one once its lifetime ends (#5587), so
+# ``current_token`` re-reads it.
 _config_cache: KubeConfig | None = None
 _config_resolved: bool = False
 
@@ -240,6 +247,50 @@ def get_config() -> KubeConfig | None:
         _config_cache = _resolve_config()
         _config_resolved = True
     return _config_cache
+
+
+# Re-read the projected token at most this often (client-go does the same).
+_TOKEN_REFRESH_SECONDS = 60.0
+_token_lock = threading.Lock()
+_token_value: str | None = None
+_token_read_at: float | None = None
+
+
+def current_token(*, force: bool = False) -> str | None:
+    """Bearer token for the kubeapi, re-read when the cached copy is older
+    than 60 s (or immediately with ``force``). Only the in-cluster
+    service-account token rotates; a kubeconfig token is returned as
+    resolved. A failed read keeps the last good token. Never logged."""
+    global _token_value, _token_read_at
+    cfg = get_config()
+    if cfg is None:
+        return None
+    if not cfg.in_cluster:
+        return cfg.token
+    with _token_lock:
+        now = time.monotonic()
+        if (
+            force
+            or _token_read_at is None
+            or now - _token_read_at >= _TOKEN_REFRESH_SECONDS
+        ):
+            try:
+                _token_value = _SA_TOKEN_PATH.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                log.warning("supervisor.k8s_api.token_reread_failed", error=str(exc))
+                if _token_value is None:
+                    _token_value = cfg.token
+            _token_read_at = now
+        return _token_value
+
+
+def rotated_token_after_401(sent: str | None) -> str | None:
+    """After a 401: re-read the token now and return it only if it differs
+    from the one that was sent, i.e. a retry can help. ``None`` means do not
+    retry, so a caller retries at most once and a genuinely refused token
+    never loops."""
+    new = current_token(force=True)
+    return new if new and new != sent else None
 
 
 def _ssl_context(ca_path: str | None) -> ssl.SSLContext:
@@ -271,27 +322,56 @@ def _ssl_context(ca_path: str | None) -> ssl.SSLContext:
     )
 
 
-def _request(
+_HOST_IP_ENV = "HOST_IP"
+# A local-apiserver attempt that finds nothing listening fails in milliseconds;
+# the cap only bounds one that hangs, so the fallback still has its turn.
+_LOCAL_APISERVER_TIMEOUT_S = 3.0
+# k3s's apiserver port: the ``kubernetes`` Service exposes it as 443.
+_LOCAL_APISERVER_PORT = 6443
+# After a connection-level failure the local apiserver is not tried again for
+# this long: a port that DROPs costs the whole timeout on every call, a refused
+# one is instant but pointless to repeat. The fallback serves meanwhile.
+_LOCAL_APISERVER_RETRY_AFTER_S = 60.0
+_local_failed_at: float | None = None
+
+
+def _local_apiserver_host(cfg: KubeConfig) -> str | None:
+    """This node's own apiserver address (#1261): ``HOST_IP`` (the downward
+    API's ``status.hostIP``), when the supervisor is a pod. k3s serves it on
+    the same port as the ``kubernetes`` Service and its certificate carries
+    the node's IPs as SANs, signed by the cluster CA the pod already trusts.
+
+    The Service spreads requests over EVERY apiserver, a leaving member's
+    included, and a member that is tearing k3s down refuses the connection or
+    presents a certificate from a new CA. Node-local, the supervisor reaches
+    the one apiserver that is staying. ``None`` off-cluster or with no
+    ``HOST_IP``: the Service path, as before."""
+    if not cfg.in_cluster:
+        return None
+    ip = os.environ.get(_HOST_IP_ENV, "").strip()
+    return ip or None
+
+
+def _http_request(
+    host: str,
+    port: int,
+    cfg: KubeConfig,
     method: str,
     path: str,
     *,
-    body: bytes | None = None,
-    content_type: str | None = None,
-    timeout: float = 10.0,
+    body: bytes | None,
+    content_type: str | None,
+    timeout: float,
+    token: str | None,
 ) -> tuple[int, bytes]:
-    """Issue a request to the kubeapi server. Returns
-    ``(status_code, response_body)``. Raises ``RuntimeError`` on
-    transport-level failures (DNS, connect timeout, TLS handshake)."""
-    cfg = get_config()
-    if cfg is None:
-        raise RuntimeError("k3s kubeapi not reachable (no config resolved)")
     conn = http.client.HTTPSConnection(
-        cfg.host, cfg.port, timeout=timeout, context=_ssl_context(cfg.ca_path)
+        host, port, timeout=timeout, context=_ssl_context(cfg.ca_path)
     )
     try:
-        headers = {"Host": cfg.host, "Accept": "application/json"}
-        if cfg.token:
-            headers["Authorization"] = f"Bearer {cfg.token}"
+        host_header = f"[{host}]" if ":" in host else host
+        headers = {"Host": host_header, "Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         if content_type:
             headers["Content-Type"] = content_type
         conn.request(method, path, body=body, headers=headers)
@@ -301,6 +381,89 @@ def _request(
         raise RuntimeError(f"kubeapi {method} {path}: {exc}") from exc
     finally:
         conn.close()
+
+
+def _request(
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    content_type: str | None = None,
+    timeout: float = 10.0,
+    _retried: bool = False,
+) -> tuple[int, bytes]:
+    """Issue a request to the kubeapi server. Returns
+    ``(status_code, response_body)``. Raises ``RuntimeError`` on
+    transport-level failures (DNS, connect timeout, TLS handshake).
+
+    In a pod with ``HOST_IP`` set the request goes to THIS node's apiserver
+    first (#1261, ``_local_apiserver_host``), and falls back to the
+    ``kubernetes`` Service only when that attempt fails at connection level
+    (refused, timed out, TLS). An HTTP answer, error status included, is
+    returned as it came: a request the apiserver took is not sent twice,
+    with one exception (#5587): a 401 in a pod whose projected token has
+    rotated since it was read is retried once with the new token."""
+    cfg = get_config()
+    if cfg is None:
+        raise RuntimeError("k3s kubeapi not reachable (no config resolved)")
+    global _local_failed_at
+    token = current_token()
+    status: int | None = None
+    data = b""
+    local = _local_apiserver_host(cfg)
+    if (
+        local
+        and local != cfg.host
+        and (
+            _local_failed_at is None
+            or time.monotonic() - _local_failed_at >= _LOCAL_APISERVER_RETRY_AFTER_S
+        )
+    ):
+        try:
+            resp = _http_request(
+                local,
+                _LOCAL_APISERVER_PORT,
+                cfg,
+                method,
+                path,
+                body=body,
+                content_type=content_type,
+                timeout=min(timeout, _LOCAL_APISERVER_TIMEOUT_S),
+                token=token,
+            )
+            _local_failed_at = None
+            status, data = resp
+        except RuntimeError as exc:
+            _local_failed_at = time.monotonic()
+            log.info(
+                "supervisor.k8s_api.local_apiserver_failed",
+                error=str(exc),
+                skipped_for_s=_LOCAL_APISERVER_RETRY_AFTER_S,
+            )
+    if status is None:
+        status, data = _http_request(
+            cfg.host,
+            cfg.port,
+            cfg,
+            method,
+            path,
+            body=body,
+            content_type=content_type,
+            timeout=timeout,
+            token=token,
+        )
+    if status == 401 and not _retried and cfg.in_cluster:
+        # #5587 — the projected token rotated under us: retry once.
+        if rotated_token_after_401(token):
+            return _request(
+                method,
+                path,
+                body=body,
+                content_type=content_type,
+                timeout=timeout,
+                _retried=True,
+            )
+    return status, data
 
 
 def check_kubeapi_ready(timeout: float = 2.0) -> bool:
@@ -367,6 +530,100 @@ def list_pods(
     return out
 
 
+def read_configmap(name: str, namespace: str = "spatium") -> dict[str, str] | None:
+    """The ``data`` of a ConfigMap in THIS node's cluster, or None when there
+    is none or it cannot be read."""
+    path = f"/api/v1/namespaces/{quote(namespace)}/configmaps/{quote(name)}"
+    try:
+        status, body = _request("GET", path)
+        if status != 200:
+            return None
+        return dict(json.loads(body).get("data") or {})
+    except (RuntimeError, OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def apply_secret(
+    name: str,
+    string_data: dict[str, str],
+    *,
+    namespace: str = "kube-system",
+) -> tuple[bool, str | None]:
+    """Create or update an ``Opaque`` Secret from ``string_data``.
+
+    Server-side apply under the supervisor's field manager, so the keys the
+    caller leaves out are dropped on the next write. Used for the chart values
+    that must not sit in a ``HelmChart``'s ``spec.valuesContent``
+    (:func:`apply_helmchart`'s ``values_secret``)."""
+    body = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": name, "namespace": namespace},
+        "type": "Opaque",
+        "stringData": string_data,
+    }
+    path = (
+        f"/api/v1/namespaces/{quote(namespace)}/secrets/{quote(name)}"
+        "?fieldManager=spatium-supervisor&force=true"
+    )
+    try:
+        status, resp = _request(
+            "PATCH",
+            path,
+            body=json.dumps(body).encode("utf-8"),
+            content_type="application/apply-patch+yaml",
+        )
+    except RuntimeError as exc:
+        return False, str(exc)
+    if status in (200, 201):
+        return True, None
+    return False, f"kubeapi status {status}: {resp[:200]!r}"
+
+
+def delete_secret(name: str, namespace: str = "kube-system") -> tuple[bool, str | None]:
+    """Delete a Secret; an absent one counts as deleted."""
+    path = f"/api/v1/namespaces/{quote(namespace)}/secrets/{quote(name)}"
+    try:
+        status, resp = _request("DELETE", path)
+    except RuntimeError as exc:
+        return False, str(exc)
+    if status in (200, 202, 404):
+        return True, None
+    return False, f"kubeapi status {status}: {resp[:200]!r}"
+
+
+def read_values_secret(name: str, key: str, *, namespace: str = "kube-system") -> dict | None:
+    """The YAML mapping stored under ``key`` of Secret ``name``.
+
+    ``{}`` when the Secret or the key is absent or empty (nothing was ever
+    written there); ``None`` when the answer is unknown (kubeapi unreachable,
+    an unexpected status, an unparseable value). Same contract as
+    :func:`_helmchart_values`: an unknown read is never an empty one."""
+    path = f"/api/v1/namespaces/{quote(namespace)}/secrets/{quote(name)}"
+    try:
+        status, resp = _request("GET", path)
+    except (RuntimeError, OSError) as exc:
+        log.warning("supervisor.values_secret.read_failed", secret=name, error=str(exc))
+        return None
+    if status == 404:
+        return {}
+    if status != 200:
+        log.warning("supervisor.values_secret.read_failed", secret=name, status=status)
+        return None
+    try:
+        raw = ((json.loads(resp).get("data") or {}).get(key) or "").strip()
+        doc = yaml.safe_load(base64.b64decode(raw).decode("utf-8")) if raw else None
+    except (ValueError, AttributeError, yaml.YAMLError):
+        log.warning("supervisor.values_secret.unparseable", secret=name)
+        return None
+    if doc is None:
+        return {}
+    if not isinstance(doc, dict):
+        log.warning("supervisor.values_secret.not_a_mapping", secret=name)
+        return None
+    return doc
+
+
 def apply_helmchart(
     name: str,
     *,
@@ -374,6 +631,7 @@ def apply_helmchart(
     values: dict[str, Any],
     target_namespace: str = "spatium",
     chart_namespace: str = "kube-system",
+    values_secret: tuple[str, str] | None = None,
 ) -> tuple[bool, str | None]:
     """Create or update a ``HelmChart`` custom resource (k3s's
     built-in helm-controller picks it up + runs helm upgrade).
@@ -387,22 +645,40 @@ def apply_helmchart(
     chart sees the operator's per-role flags + the supervisor's
     derived control-plane URL.
 
+    ``values_secret`` is ``(secret name, key)`` of a Secret in
+    ``chart_namespace`` whose YAML values helm-controller merges over
+    ``valuesContent`` (``spec.valuesSecrets``): what must not be readable from
+    the CR itself goes there.
+
+    #6605 — this release carries the cluster's DNS and DHCP servers, so a run
+    helm refuses must not uninstall it (``failurePolicy``, see
+    ``_FAILURE_POLICY``), and a field of this chart that somebody set by hand
+    must not refuse the next change: ``forceConflicts`` lets helm take it back.
+    Helm applies only what the chart renders, so what else is written to these
+    objects stays (a restart's ``restartedAt`` annotation). The control release
+    does without the flag: the seed sizes the database Cluster by hand (#1313).
+
     Returns ``(success, error_string)``. Same idempotent shape as
     apply_role_assignment in the compose path: re-applying with the
     same content is a no-op for k3s's helm-controller (Helm tracks
     revision diffs internally).
     """
     values_yaml = yaml.safe_dump(values, default_flow_style=False, sort_keys=False)
+    spec: dict[str, Any] = {
+        "chartContent": chart_content_b64,
+        "targetNamespace": target_namespace,
+        "createNamespace": True,
+        "failurePolicy": _FAILURE_POLICY,
+        "forceConflicts": True,
+        "valuesContent": values_yaml,
+    }
+    if values_secret:
+        spec["valuesSecrets"] = [{"name": values_secret[0], "keys": [values_secret[1]]}]
     body = {
         "apiVersion": "helm.cattle.io/v1",
         "kind": "HelmChart",
         "metadata": {"name": name, "namespace": chart_namespace},
-        "spec": {
-            "chartContent": chart_content_b64,
-            "targetNamespace": target_namespace,
-            "createNamespace": True,
-            "valuesContent": values_yaml,
-        },
+        "spec": spec,
     }
     payload = json.dumps(body).encode("utf-8")
     # Server-side apply with field manager — k3s's helm-controller is
@@ -1024,6 +1300,11 @@ class PostgresReclaim:
     # (pvc-protection waits for the consumer pod) — reported as pending,
     # never counted as reclaimed again
     terminating: list[str] = field(default_factory=list)
+    # the instances' Jobs that went first (#6439), and what kept one of them;
+    # that alone is no ``error``: the claims of a copy that the database wants no
+    # more go all the same, and those of one it still wants say so themselves
+    jobs: list[str] = field(default_factory=list)
+    jobs_error: str = ""
 
     def __iter__(self):
         # ``reclaimed, deferred, err = ...`` keeps working for callers that
@@ -1033,15 +1314,49 @@ class PostgresReclaim:
         yield self.error
 
 
+def _delete_jobs_of_instances(
+    instances: Iterable[str], namespace: str, cluster_name: str
+) -> tuple[list[str], str]:
+    """Delete the Jobs of ``instances``, whose storage is about to be reclaimed:
+    ``(deleted, error)``. The operator does the same when it removes an instance
+    itself. The finished ones go first; one that cannot be deleted keeps no
+    other from going."""
+    wanted = set(instances)
+    deleted: list[str] = []
+    errors: list[str] = []
+    if not wanted:
+        return deleted, ""
+    base = f"/apis/batch/v1/namespaces/{quote(namespace)}/jobs"
+    selector = quote(f"{_CNPG_CLUSTER_LABEL}={cluster_name}", safe="")
+    try:
+        jobs = _get_items(f"{base}?labelSelector={selector}")
+    except (RuntimeError, OSError) as exc:
+        return deleted, str(exc)
+    for job in sorted(jobs, key=_job_finished, reverse=True):
+        meta = job.get("metadata") or {}
+        if (meta.get("labels") or {}).get(_CNPG_INSTANCE_LABEL) not in wanted:
+            continue
+        if meta.get("deletionTimestamp"):
+            continue
+        try:
+            # Its pod is being evicted right now, so its status moves; the
+            # storage goes in any case.
+            deleted.append(_delete_copy_job(base, job, whatever_state=True))
+        except (RuntimeError, OSError) as exc:
+            errors.append(str(exc))
+    return deleted, "; ".join(errors)
+
+
 def reclaim_stranded_postgres_storage(
     *,
     evicted_nodes: Iterable[str] = (),
     namespace: str = "spatium",
     cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+    keep_place: Callable[[list[dict]], bool] | None = None,
 ) -> PostgresReclaim:
-    """Delete the CloudNativePG instance claims (and their Pending pods)
-    pinned to a node that no longer exists, so the operator re-creates the
-    instance on a live node — returns a :class:`PostgresReclaim`
+    """Delete the CloudNativePG instance claims (with the instance's Jobs and
+    its Pending pod) pinned to a node that no longer exists, so the operator
+    re-creates the instance on a live node — returns a :class:`PostgresReclaim`
     (``reclaimed`` claim names, ``deferred`` instance names, ``error``,
     and the affinity ``sources``).
 
@@ -1077,6 +1392,23 @@ def reclaim_stranded_postgres_storage(
     "Stranded" means every hostname the claim's PV is pinned to is absent
     from the Node list — a claim whose node is merely NotReady is left
     alone, because that node can come back and its data with it.
+
+    #6439: the instance's Jobs go before its claims. One that is still copying
+    would wait for the claim for good, and while a Job is unfinished the
+    operator builds no other replica. One that has finished would be taken for
+    the Job of the next copy: the operator finds that name in use, marks the
+    new, empty claim as filled, and starts the replica on nothing. So the claims
+    of a copy that the database still wants stay for as long as one of its Jobs
+    cannot be read or deleted (#6736): ``keep_place`` below raises then, and the
+    next sweep tries again. Those of a copy it wants no more go all the same. No
+    other copy takes that number before the next promote, and until then
+    :func:`delete_claimless_replica_job` finds the Job without its claim.
+
+    #6609: with the claim gone the operator asks for the next copy at once, and
+    after a Replace no node is free for it before the replacement is there: a live
+    node that rebooted got it. So the claims of a copy that the database still
+    wants are handed to ``keep_place``, which has them keep its place until there
+    is a node. Only those it wants no more, after a demote, are deleted here.
     """
     forced = {str(n) for n in evicted_nodes if n}
     cr_path = (
@@ -1149,12 +1481,17 @@ def reclaim_stranded_postgres_storage(
     sources: dict[str, str] = {}
     pinned_to: dict[str, set[str]] = {}
     already_terminating: set[str] = set()
+    counted: set[str] = set()  # as the operator does, whatever a claim's status is
+    objects: dict[str, dict] = {}
     for pvc in items:
         instance = _cnpg_instance_of(pvc, cluster_name)
         if instance is None:
             continue
         meta = pvc.get("metadata") or {}
         name = str(meta.get("name") or "")
+        objects[name] = pvc
+        if not meta.get("deletionTimestamp"):
+            counted.add(instance)
         pinned, source, pin_err = _pvc_pinned_hostnames(pvc)
         if pin_err:
             return PostgresReclaim(error=f"{name}: {pin_err}")
@@ -1166,10 +1503,16 @@ def reclaim_stranded_postgres_storage(
         if meta.get("deletionTimestamp"):
             already_terminating.add(name)
 
+    jobs, jobs_error = _delete_jobs_of_instances(
+        () if primary_unknown else stranded.keys() - primaries, namespace, cluster_name
+    )
+    answer = partial(PostgresReclaim, jobs=jobs, jobs_error=jobs_error)
+
     reclaimed: list[str] = []
     deferred: list[str] = []
     terminating: list[str] = []
     deferred_reason = ""
+    unwanted = len(counted) - want
     for instance, claims in sorted(stranded.items()):
         if primary_unknown:
             deferred.append(instance)
@@ -1179,6 +1522,19 @@ def reclaim_stranded_postgres_storage(
             deferred.append(instance)
             deferred_reason = "instance is the current or target primary; retrying next tick"
             continue
+        if keep_place and unwanted <= 0 and not already_terminating & set(claims):
+            try:
+                kept = keep_place([objects[name] for name in sorted(claims)])
+            except RuntimeError as exc:
+                return answer(reclaimed, deferred, str(exc), sources,
+                              deferred_reason, terminating=terminating)
+            if not kept:
+                deferred.append(instance)
+                deferred_reason = "a claim has changed since it was read; retrying next tick"
+                continue
+            claims = []  # they stay, and only the pod goes
+        elif instance in counted:
+            unwanted -= 1
         for name in sorted(claims):
             if name in already_terminating:
                 # Deleted on an earlier tick; pvc-protection is holding it
@@ -1192,12 +1548,12 @@ def reclaim_stranded_postgres_storage(
                     "DELETE", f"{base}/persistentvolumeclaims/{quote(name)}"
                 )
             except RuntimeError as exc:
-                return PostgresReclaim(reclaimed, deferred, str(exc), sources,
-                                       deferred_reason, terminating=terminating)
+                return answer(reclaimed, deferred, str(exc), sources,
+                              deferred_reason, terminating=terminating)
             if status not in (200, 202, 404):
-                return PostgresReclaim(reclaimed, deferred,
-                                       f"kubeapi status {status}: {resp[:200]!r}",
-                                       sources, deferred_reason, terminating=terminating)
+                return answer(reclaimed, deferred,
+                              f"kubeapi status {status}: {resp[:200]!r}",
+                              sources, deferred_reason, terminating=terminating)
             if status != 404:  # 404: vanished between the list and the delete — not ours
                 reclaimed.append(name)
         # The pod the operator re-created against the stranded claim is
@@ -1211,17 +1567,17 @@ def reclaim_stranded_postgres_storage(
         try:
             status, resp = _request("DELETE", pod_path)
         except RuntimeError as exc:
-            return PostgresReclaim(reclaimed, deferred, f"pod {instance}: {exc}", sources,
-                                   deferred_reason, terminating=terminating)
+            return answer(reclaimed, deferred, f"pod {instance}: {exc}", sources,
+                          deferred_reason, terminating=terminating)
         if status not in (200, 202, 404):
-            return PostgresReclaim(reclaimed, deferred,
-                                   f"pod {instance}: kubeapi status {status}: {resp[:200]!r}",
-                                   sources, deferred_reason, terminating=terminating)
+            return answer(reclaimed, deferred,
+                          f"pod {instance}: kubeapi status {status}: {resp[:200]!r}",
+                          sources, deferred_reason, terminating=terminating)
     pending = set()
     for instance in deferred:
         pending |= pinned_to.get(instance, set())
-    return PostgresReclaim(reclaimed, deferred, None, sources, deferred_reason, pending,
-                           terminating)
+    return answer(reclaimed, deferred, None, sources, deferred_reason, pending,
+                  terminating)
 
 
 # #2132 — re-clone a CloudNativePG instance stuck on WAL it can never get.
@@ -1301,7 +1657,8 @@ STUCK_REPORT_AFTER_S = 120
 # on this port of every instance pod. ``kubectl cnpg status`` reads the same
 # document. Reading it straight off the pod IP needs no grant on the pods
 # themselves, where the alternatives each need one much wider than the
-# question: pods/exec (a shell in any pod of the namespace) or pods/proxy.
+# question: pods/exec (a shell in any pod of the namespace, unless an
+# admission policy narrows it, as for the history files below) or pods/proxy.
 #
 # The endpoint presents the cluster's server certificate, signed by the
 # cluster CA (``<cluster>-ca``) with the cluster's service names as SANs
@@ -1325,6 +1682,16 @@ _CNPG_STATUS_NAME_SUFFIX = "-rw"
 # The slot name CNPG gives each instance's HA slot on the primary is
 # ``<prefix><instance name with - as _>``, prefix ``_cnpg_`` by default.
 _CNPG_SLOT_PREFIX = "_cnpg_"
+# #7044 — where CNPG keeps an instance's WAL, and so its timeline history
+# files. The ``pods/exec`` the supervisor may run there is narrowed to the two
+# commands below by the ValidatingAdmissionPolicy in the appliance chart
+# (supervisor-rbac.yaml, ``spatium-supervisor-exec``): change them in both.
+_PG_WAL_DIR = "/var/lib/postgresql/data/pgdata/pg_wal"
+_PG_CONTAINER = "postgres"
+_PG_HISTORY_NAME = re.compile(r"([0-9A-F]{8})\.history")
+_PG_HISTORY_LINE = re.compile(r"(\d+)\t([0-9A-F]{1,8})/([0-9A-F]{1,8})(?:\t.*)?")
+_EXEC_TIMEOUT_S = 5.0
+_EXEC_LIMIT_BYTES = 1024 * 1024
 # walStatus values under which the WAL from the slot's restart_lsn is still
 # on the primary (``unreserved``: past max_wal_size, kept until the next
 # checkpoint): the standby can stream it once it reconnects.
@@ -1395,15 +1762,17 @@ class PostgresReclone:
     "confirmed", "slot"}``; ``marked`` names the instance annotated for a
     re-clone this call (at most one); ``deferred_reason`` says why a due
     instance was not; ``held`` maps a due instance to why it is NOT being
-    re-cloned at all (its WAL still exists, or that cannot be told);
+    re-cloned at all (nothing proves it cannot recover);
     ``clock_reset`` maps an instance whose stuck clock restarted this call
-    to why."""
+    to why. ``history_forks`` maps an instance marked because its timeline
+    history differs from the primary's to both switch points."""
 
     stuck: dict[str, dict[str, Any]] = field(default_factory=dict)
     marked: list[str] = field(default_factory=list)
     deferred_reason: str = ""
     held: dict[str, str] = field(default_factory=dict)
     clock_reset: dict[str, str] = field(default_factory=dict)
+    history_forks: dict[str, str] = field(default_factory=dict)
     # Set on a call that read the primary's slots: ``slot_state_error`` says
     # why they could not be read (so every stuck instance reads ``unknown``
     # and none is re-cloned), "" when they were, with the endpoint's TLS
@@ -1584,12 +1953,260 @@ def _instance_slot(instance: str, slots: dict[str, str] | None) -> str:
     return "absent"
 
 
+def _websocket_message(stream: Any, limit: int, deadline: float) -> tuple[int, bytes]:
+    """The next data message off a server's WebSocket ``stream`` as
+    ``(opcode, payload)``, its fragments joined; a close frame reads as
+    ``(8, b"")``. Pings and pongs are skipped, not answered: the exec has to
+    end by ``deadline`` (``time.monotonic``), which the socket's own timeout
+    cannot enforce while pings arrive. ``OSError`` past it, when the stream
+    ends inside a frame, or when the message exceeds ``limit``."""
+
+    def read(count: int) -> bytes:
+        data = stream.read(count)
+        if len(data) != count:
+            raise OSError("the exec stream ended early")
+        return data
+
+    opcode = 0
+    payload = b""
+    while True:
+        if time.monotonic() > deadline:
+            raise OSError("the exec did not finish in time")
+        first, second = read(2)
+        length = second & 0x7F
+        if length == 126:
+            length = int.from_bytes(read(2), "big")
+        elif length == 127:
+            length = int.from_bytes(read(8), "big")
+        if length + len(payload) > limit:
+            raise OSError("the exec output is too long")
+        mask = read(4) if second & 0x80 else b""
+        data = read(length)
+        if mask:
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        kind = first & 0x0F
+        if kind == 8:
+            return 8, b""
+        if kind in (9, 10):
+            continue
+        opcode = kind or opcode
+        payload += data
+        if first & 0x80:
+            return opcode, payload
+
+
+def _exec_result(stream: Any) -> tuple[str | None, str]:
+    """Read one ``v4.channel.k8s.io`` exec session to its end: ``(stdout, "")``
+    when the command succeeded, else ``(None, why)``. Output without the
+    closing success status is not used: it may be cut short."""
+    out: dict[int, bytes] = {1: b"", 2: b"", 3: b""}
+    size = 0
+    deadline = time.monotonic() + _EXEC_TIMEOUT_S
+    while True:
+        opcode, message = _websocket_message(stream, _EXEC_LIMIT_BYTES, deadline)
+        if opcode == 8:
+            break
+        if not message or message[0] not in out:
+            continue
+        out[message[0]] += message[1:]
+        size += len(message)
+        if size > _EXEC_LIMIT_BYTES:
+            return None, "the exec output is too long"
+        if message[0] == 3:
+            break
+    try:
+        status = json.loads(out[3]) if out[3] else {}
+    except ValueError:
+        status = {}
+    if not isinstance(status, dict) or status.get("status") != "Success":
+        said = out[2].decode("utf-8", "replace").strip()
+        if not said and isinstance(status, dict):
+            said = str(status.get("message") or "")
+        return None, said[:200] or "the command reported no result"
+    try:
+        return out[1].decode("utf-8"), ""
+    except UnicodeDecodeError:
+        return None, "the output is not text"
+
+
+def _exec_at(
+    host: str, port: int, cfg: KubeConfig, path: str, token: str | None
+) -> tuple[int, str | None, str]:
+    """One exec over a WebSocket against the apiserver at ``host``:
+    ``(http_status, stdout, why)``. ``RuntimeError`` on a transport failure
+    before the upgrade was answered."""
+    conn = http.client.HTTPSConnection(
+        host, port, timeout=_EXEC_TIMEOUT_S, context=_ssl_context(cfg.ca_path)
+    )
+    try:
+        headers = {
+            "Host": f"[{host}]" if ":" in host else host,
+            "Connection": "Upgrade",
+            "Upgrade": "websocket",
+            "Sec-WebSocket-Version": "13",
+            "Sec-WebSocket-Key": base64.b64encode(os.urandom(16)).decode(),
+            "Sec-WebSocket-Protocol": "v4.channel.k8s.io",
+        }
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+        except (OSError, http.client.HTTPException) as exc:
+            raise RuntimeError(f"kubeapi exec: {exc}") from exc
+        if resp.status != 101:
+            try:
+                body = resp.read(512).decode("utf-8", "replace")
+            except (OSError, http.client.HTTPException) as exc:
+                body = f"(body not read: {exc})"
+            return resp.status, None, f"kubeapi status {resp.status}: {body[:200]}"
+        try:
+            # ``resp.fp`` is the buffered reader of the socket: frames that
+            # arrived with the response headers are in its buffer.
+            stdout, why = _exec_result(resp.fp)
+        except (OSError, ValueError) as exc:
+            return resp.status, None, f"the exec stream failed: {exc}"
+        return resp.status, stdout, why
+    finally:
+        conn.close()
+
+
+def _exec_in_postgres(namespace: str, pod: str, command: list[str]) -> tuple[str | None, str]:
+    """stdout of ``command`` in ``pod``'s postgres container, or ``(None,
+    why)``. The same apiserver order as :func:`_request`: this node's first,
+    and not at all while it is skipped there after a failed attempt."""
+    cfg = get_config()
+    if cfg is None:
+        return None, "k3s kubeapi not reachable (no config resolved)"
+    query = urlencode(
+        [("container", _PG_CONTAINER), ("stdout", "true"), ("stderr", "true")]
+        + [("command", part) for part in command]
+    )
+    path = f"/api/v1/namespaces/{quote(namespace)}/pods/{quote(pod)}/exec?{query}"
+    targets = [(cfg.host, cfg.port)]
+    local = _local_apiserver_host(cfg)
+    if (
+        local
+        and local != cfg.host
+        and (
+            _local_failed_at is None
+            or time.monotonic() - _local_failed_at >= _LOCAL_APISERVER_RETRY_AFTER_S
+        )
+    ):
+        targets.insert(0, (local, _LOCAL_APISERVER_PORT))
+    why = ""
+    for host, port in targets:
+        try:
+            _status, stdout, why = _exec_at(host, port, cfg, path, current_token())
+        except RuntimeError as exc:
+            why = str(exc)
+            continue
+        return stdout, why
+    return None, why
+
+
+def parse_timeline_history(text: str, timeline: int) -> list[tuple[int, int]] | None:
+    """``[(parent_timeline, switch_point_lsn), ...]`` of the history file of
+    ``timeline``, or None when ``text`` is not a whole, well-formed one: empty,
+    a last line without its newline (cut short), a line PostgreSQL does not
+    write, or parents that do not rise towards ``timeline``."""
+    if not text.endswith("\n"):
+        return None
+    entries: list[tuple[int, int]] = []
+    for line in text.split("\n"):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        match = _PG_HISTORY_LINE.fullmatch(line)
+        if match is None:
+            return None
+        parent = int(match[1])
+        if parent >= timeline or (entries and parent <= entries[-1][0]):
+            return None
+        entries.append((parent, (int(match[2], 16) << 32) | int(match[3], 16)))
+    return entries or None
+
+
+def _lsn(value: int) -> str:
+    return f"{value >> 32:X}/{value & 0xFFFFFFFF:X}"
+
+
+def _history_fork(
+    copy: str, primary: str, *, primary_timeline: int, namespace: str
+) -> tuple[str | None, str]:
+    """#7044 — proof that ``copy`` is on a history the primary is not:
+    ``(proof, "")``, or ``(None, why_not)``.
+
+    Two copies can each promote to the same new timeline number at different
+    points (all nodes down, the old primary started last). ``pg_rewind``
+    compares the numbers only and says "no rewind required", and the copy can
+    never follow. So its latest ``<timeline>.history`` is compared with the
+    primary's file of the SAME number: two different switch points under one
+    number never meet again. Anything that cannot be read is not a difference,
+    nor is one list being the start of the other. A copy that is merely behind
+    holds the same file as the primary, or one of an earlier number the primary
+    holds too.
+
+    The same file is not proof of the opposite: two copies that promoted from
+    the very same position write the same lines and still cannot follow each
+    other. That is not detected here, and such a copy stays held."""
+    listing, why = _exec_in_postgres(namespace, copy, ["ls", _PG_WAL_DIR])
+    if listing is None:
+        return None, f"its timeline history could not be read: {why}"
+    found = [m for m in map(_PG_HISTORY_NAME.fullmatch, listing.split()) if m]
+    if not found:
+        return None, "it has no timeline history file"
+    name = max(m[0] for m in found)
+    timeline = int(name.split(".")[0], 16)
+    if primary_timeline <= 0 or timeline > primary_timeline:
+        return None, (
+            f"its latest history file is of timeline {timeline} and the primary's "
+            f"timeline is {primary_timeline or 'not reported'}"
+        )
+    histories: list[list[tuple[int, int]]] = []
+    for pod, whose in ((copy, "its"), (primary, "the primary's")):
+        text, why = _exec_in_postgres(namespace, pod, ["cat", f"{_PG_WAL_DIR}/{name}"])
+        if text is None:
+            return None, f"{whose} {name} could not be read: {why}"
+        history = parse_timeline_history(text, timeline)
+        if history is None:
+            return None, f"{whose} {name} is empty or not a whole history file"
+        histories.append(history)
+    for (mine, mine_at), (theirs, theirs_at) in zip(*histories, strict=False):
+        if (mine, mine_at) != (theirs, theirs_at):
+            return (
+                f"timeline {timeline} has two histories: this copy left timeline {mine} at "
+                f"{_lsn(mine_at)}, the primary {primary} left timeline {theirs} at "
+                f"{_lsn(theirs_at)}"
+            ), ""
+    return None, f"its history of timeline {timeline} does not differ from the primary's"
+
+
+def _same_primary(cr_path: str, current: str, since: str) -> bool:
+    """True when the Cluster, read again, still names ``current`` as its one
+    primary, promoted at the same ``since``."""
+    try:
+        status, resp = _request("GET", cr_path)
+        if status != 200:
+            return False
+        cr_status = json.loads(resp).get("status") or {}
+    except (RuntimeError, ValueError, AttributeError):
+        return False
+    return (
+        cr_status.get("currentPrimary") == current
+        and cr_status.get("targetPrimary") == current
+        and str(cr_status.get("currentPrimaryTimestamp") or "") == since
+    )
+
+
 def reclone_blocker(signature: str, evidence: set[str], slot: str) -> str | None:
     """Why an instance that has looped for STUCK_INSTANCE_AFTER_S must NOT be
     re-cloned, or None when there is positive evidence it can never recover.
 
     A re-clone destroys the instance's volume and copies the whole database,
-    so it needs proof the WAL the instance needs is gone, not just a loop:
+    so it needs proof the instance cannot recover, not just a loop. These are
+    the proofs its log and its slot give; a timeline history that differs from
+    the primary's (:func:`_history_fork`, #7044) is one more, which overrides
+    every blocker here but the unreadable slot state:
 
     * the slot state could not be read: hold (fail towards keeping data);
     * a pg_rewind failure loop: re-clone. The former primary needs its own
@@ -1614,7 +2231,7 @@ def reclone_blocker(signature: str, evidence: set[str], slot: str) -> str | None
     if slot in _SLOT_WAL_PRESENT:
         return (
             f"its replication slot on the primary is {slot}: the WAL it needs "
-            "still exists, so it catches up once it reconnects"
+            "still exists, so it can catch up once it reconnects"
         )
     if evidence & _WAL_GONE_SIGNATURES:
         return None
@@ -1633,9 +2250,9 @@ def reclone_stuck_postgres_instances(
     cluster_name: str = _CNPG_DEFAULT_CLUSTER,
     stuck_after_s: float = STUCK_INSTANCE_AFTER_S,
 ) -> PostgresReclone:
-    """Find CNPG instances looping on WAL they can never get, and have CNPG
-    re-clone one of them. ``tracker`` is the caller's state across ticks
-    (mutated in place); ``now`` is a monotonic clock.
+    """Find CNPG instances looping on WAL they can never get or never follow,
+    and have CNPG re-clone one of them. ``tracker`` is the caller's state
+    across ticks (mutated in place); ``now`` is a monotonic clock.
 
     An instance counts as stuck when one of :data:`_STUCK_SIGNATURES`
     repeats (:data:`STUCK_MIN_REPEATS` lines) in its pod's last
@@ -1659,8 +2276,11 @@ def reclone_stuck_postgres_instances(
       a primary left alone (#2132's fourth occurrence: six stuck at once)
       is never asked for six base backups together;
     * there is positive evidence its WAL is gone (:func:`reclone_blocker`,
-      read against the primary's ``pg_replication_slots``). An instance that
-      fails it is reported in ``held`` and keeps its clock.
+      read against the primary's ``pg_replication_slots``), or its latest
+      timeline history file differs from the primary's file of the same
+      number (:func:`_history_fork`, #7044), with the Cluster still naming the
+      same primary after both were read. An instance that has neither is
+      reported in ``held`` and keeps its clock.
 
     Kubeapi errors are returned, never guessed around; a 403 on the log read
     means the supervisor Role predates #2132 and nothing is marked.
@@ -1684,6 +2304,9 @@ def reclone_stuck_postgres_instances(
         return PostgresReclone(error="unparseable Cluster CR")
     current = str(cr_status.get("currentPrimary") or "")
     target = str(cr_status.get("targetPrimary") or "")
+    current_since = str(cr_status.get("currentPrimaryTimestamp") or "")
+    reported = (cr_status.get("instancesReportedState") or {}).get(current) or {}
+    primary_timeline = int(reported.get("timeLineID") or 0)
     if not current or current != target:
         # A failover or switchover is under way, or the primary is unknown:
         # nothing seen now says anything about the next primary.
@@ -1813,6 +2436,22 @@ def reclone_stuck_postgres_instances(
             tracker[instance].evidence,
             out.stuck[instance].get("slot", "unknown"),
         )
+        if blocker and out.stuck[instance].get("slot", "unknown") != "unknown":
+            # #7044 — the WAL may well be there and still never fit: ask the
+            # history files.
+            proof, why = _history_fork(
+                str((instances[instance].get("metadata") or {}).get("name") or instance),
+                str((primary_pod.get("metadata") or {}).get("name") or current),
+                primary_timeline=primary_timeline,
+                namespace=namespace,
+            )
+            if proof is None:
+                blocker = f"{blocker}; {why}"
+            elif _same_primary(cr_path, current, current_since):
+                out.history_forks[instance] = proof
+                blocker = None
+            else:
+                blocker = f"{blocker}; the primary changed while the histories were read"
         if blocker:
             out.held[instance] = blocker
         else:
@@ -1840,6 +2479,677 @@ def reclone_stuck_postgres_instances(
     return out
 
 
+# #6325 — a half-made replica that keeps the primary from coming back.
+#
+# While ANY Job of a CloudNativePG Cluster is unfinished, the operator returns
+# before it creates or re-attaches a pod (1.30.1,
+# internal/controller/cluster_controller.go: ``runningJobNames``). So when the
+# primary's pod is evicted while the ``join`` Job of a new replica cannot start
+# its pod, the Job waits for the primary (it clones from it) and the primary
+# waits for the Job: the database stays down until someone deletes the Job. A
+# ``join`` pod that did start is no better off: with no primary it logs "DB not
+# available, will retry" with no limit, and runs for ever.
+# CNPG 1.31 drops the Job but keeps the same gate for a Pending instance pod
+# (``allInstancesAreActive``), so a bump does not cure it.
+#
+# Deleting the Job alone brings the primary back (the operator picks the claim
+# labelled primary first). The joining instance's claim then stays
+# ``initializing`` with no Job, which the operator waits on for ever, so it is
+# deleted too, but only once the primary is Ready.
+_CNPG_PVC_STATUS_ANNOTATION = "cnpg.io/pvcStatus"
+_CNPG_PVC_INITIALIZING = "initializing"
+_CNPG_PVC_READY = "ready"
+_CNPG_INSTANCE_ROLE_LABEL = "cnpg.io/instanceRole"
+_CNPG_PENDING_FAILOVER = "pending"
+# The Job roles that build a replica from the primary. ``snapshot-recovery``
+# also bootstraps a first primary from a volume snapshot; that one is told
+# apart by its instance being the Cluster's primary.
+_CNPG_REPLICA_JOB_ROLES = frozenset({"join", "snapshot-recovery"})
+# How long the primary's pod must have been absent, with the Job's pod not
+# running, before the Job is deleted; and the least time between two deletes.
+BLOCKING_JOIN_AFTER_S = 300
+BLOCKING_JOIN_MIN_INTERVAL_S = 600
+# Two sightings further apart than this are not one unbroken wait.
+_BLOCKING_JOIN_MAX_GAP_S = 180
+_CONTROL_PLANE_NODE_LABEL = "node-role.kubernetes.io/control-plane"
+
+
+@dataclass
+class BlockingJoinSighting:
+    """A Job seen keeping the primary away: when first, and when last."""
+
+    since: float
+    last: float
+
+
+@dataclass
+class BlockingJoinRepair:
+    """What one :func:`repair_join_blocked_primary` call saw and did.
+
+    ``job`` is the replica Job found keeping an absent primary away, or
+    ``orphan`` the instance whose half-made volume claim no Job owns any
+    more, and ``seconds`` how long it has been so; ``held`` says why nothing
+    is being done about it; ``deleted_job`` and ``deleted_claims`` are what
+    was removed (never both in one call)."""
+
+    job: str = ""
+    orphan: str = ""
+    primary: str = ""
+    seconds: int = 0
+    pod_state: str = ""
+    held: str = ""
+    deleted_claims: list[str] = field(default_factory=list)
+    deleted_job: str = ""
+    error: str | None = None
+
+
+def _get_items(path: str) -> list[dict]:
+    """The ``items`` of a list request; ``RuntimeError`` when it failed, so
+    that a failed read is never taken for an empty list."""
+    status, resp = _request("GET", path)
+    if status != 200:
+        raise RuntimeError(f"kubeapi GET {path}: status {status}: {resp[:200]!r}")
+    try:
+        items = json.loads(resp).get("items")
+    except (ValueError, AttributeError) as exc:
+        raise RuntimeError(f"kubeapi GET {path}: unparseable list") from exc
+    return items or []
+
+
+def _job_finished(job: dict) -> bool:
+    """CNPG's own test (``JobHasOneCompletion``): the Job has succeeded."""
+    want = (job.get("spec") or {}).get("completions")
+    got = (job.get("status") or {}).get("succeeded") or 0
+    return got >= (1 if want is None else want)
+
+
+def _join_pod_progressing(pod: dict) -> bool:
+    """True when a Job pod can still get somewhere with no primary: it has
+    succeeded, or it runs a container (init containers included) and is not a
+    streaming ``join`` (a ``snapshot-recovery`` reads its snapshot, not the
+    primary). A pod being deleted does not count: its containers are going
+    away, or its node is gone and the status is the last one it sent."""
+    meta = pod.get("metadata") or {}
+    if meta.get("deletionTimestamp"):
+        return False
+    status = pod.get("status") or {}
+    if status.get("phase") == "Succeeded":
+        return True
+    if (meta.get("labels") or {}).get(_CNPG_JOB_ROLE_LABEL) == "join":
+        return False
+    return any(
+        "running" in (c.get("state") or {})
+        for key in ("initContainerStatuses", "containerStatuses")
+        for c in status.get(key) or []
+    )
+
+
+def _join_pod_state(pods: list[dict]) -> str:
+    """One line for the journal on the state of the Job's pod."""
+    for pod in pods:
+        if (pod.get("metadata") or {}).get("deletionTimestamp"):
+            continue
+        status = pod.get("status") or {}
+        for c in status.get("containerStatuses") or []:
+            reason = ((c.get("state") or {}).get("waiting") or {}).get("reason")
+            if reason:
+                return f"{status.get('phase')}: {reason}"
+        if not (pod.get("spec") or {}).get("nodeName"):
+            return f"{status.get('phase')}: not scheduled"
+        return str(status.get("phase"))
+    return "no pod"
+
+
+def _cluster_set_aside(cr: dict) -> str:
+    """Why no replica Job or claim of the Cluster may be touched now; "" when
+    it is an ordinary running one with one primary."""
+    meta = cr.get("metadata") or {}
+    status = cr.get("status") or {}
+    annotations = meta.get("annotations") or {}
+    current = str(status.get("currentPrimary") or "")
+    if meta.get("deletionTimestamp"):
+        return "the Cluster is being deleted"
+    if (
+        annotations.get("cnpg.io/hibernation") == "on"
+        or annotations.get("cnpg.io/reconciliationLoop") == "disabled"
+        or annotations.get("cnpg.io/fencedInstances") not in (None, "", "[]")
+    ):
+        return "the Cluster is hibernated, fenced or not being reconciled"
+    if not current:
+        return "the Cluster names no primary (being installed or restored)"
+    if current != str(status.get("targetPrimary") or ""):
+        return "a switchover or failover is under way"
+    return ""
+
+
+def _is_ready_instance(pod: dict) -> bool:
+    labels = (pod.get("metadata") or {}).get("labels") or {}
+    return not labels.get(_CNPG_JOB_ROLE_LABEL) and _pod_ready(pod)
+
+
+def is_blocking_join_actor(node_name: str) -> bool:
+    """True on the one node that may repair: the first, by name, of the
+    control-plane nodes that are Ready. Not the seed as such: its node going
+    away is one of the ways the primary is lost. ``RuntimeError`` when the
+    node list cannot be read."""
+    ready = []
+    for node in _get_items("/api/v1/nodes"):
+        meta = node.get("metadata") or {}
+        if (meta.get("labels") or {}).get(_CONTROL_PLANE_NODE_LABEL) != "true":
+            continue
+        conditions = (node.get("status") or {}).get("conditions") or []
+        if any(
+            c.get("type") == "Ready" and c.get("status") == "True" for c in conditions
+        ):
+            ready.append(str(meta.get("name") or ""))
+    return bool(ready) and min(ready) == node_name
+
+
+def _delete_exact(path: str, meta: dict, **extra: Any) -> None:
+    """DELETE the object that was read, not a later one of the same name, and
+    only if it has not changed since (409 otherwise)."""
+    preconditions = {
+        key: meta[key] for key in ("uid", "resourceVersion") if meta.get(key)
+    }
+    status, resp = _request(
+        "DELETE",
+        path,
+        body=json.dumps(
+            {
+                "apiVersion": "v1",
+                "kind": "DeleteOptions",
+                "preconditions": preconditions,
+                **extra,
+            }
+        ).encode(),
+        content_type="application/json",
+    )
+    if status not in (200, 202, 404):
+        raise RuntimeError(f"kubeapi DELETE {path}: status {status}: {resp[:200]!r}")
+
+
+def _delete_copy_job(jobs_base: str, job: dict, *, whatever_state: bool = False) -> str:
+    """Delete a Job whose copy is lost; its name. A finished one is gone when
+    this returns. Another one goes only after its pod, as when the operator
+    removes an instance itself, so that this pod can never take the claim that
+    the next Job of the same name gets. Never a later Job of that name, and one
+    that has changed since it was read only with ``whatever_state``."""
+    meta = job["metadata"]
+    name = str(meta["name"])
+    _delete_exact(
+        f"{jobs_base}/{quote(name)}",
+        {"uid": meta.get("uid")} if whatever_state else meta,
+        propagationPolicy="Background" if _job_finished(job) else "Foreground",
+    )
+    return name
+
+
+def _claims_of_half_made_replicas(
+    claims: list[dict], jobs: list[dict], cluster_name: str
+) -> dict[str, list[dict]]:
+    """``{instance: claims}`` for every replica whose data claim is still
+    marked ``initializing`` with no Job left to finish it. Only claims that
+    carry that mark and that no Job mounts are listed, the data claim last,
+    so that a delete that fails part way leaves it to be found again."""
+    mounted: set[str] = set()
+    for job in jobs:
+        spec = ((job.get("spec") or {}).get("template") or {}).get("spec") or {}
+        for volume in spec.get("volumes") or []:
+            source = volume.get("persistentVolumeClaim") or {}
+            mounted.add(str(source.get("claimName")))
+
+    by_instance: dict[str, list[dict]] = {}
+    for claim in claims:
+        meta = claim.get("metadata") or {}
+        labels = meta.get("labels") or {}
+        instance = str(labels.get(_CNPG_INSTANCE_LABEL) or "")
+        if (
+            instance
+            and labels.get(_CNPG_CLUSTER_LABEL) == cluster_name
+            and labels.get(_CNPG_INSTANCE_ROLE_LABEL) != "primary"
+            and (meta.get("annotations") or {}).get(_CNPG_PVC_STATUS_ANNOTATION)
+            == _CNPG_PVC_INITIALIZING
+            and not meta.get("deletionTimestamp")
+            and str(meta.get("name")) not in mounted
+        ):
+            by_instance.setdefault(instance, []).append(claim)
+    return {
+        instance: sorted(found, key=lambda c: c["metadata"]["name"] == instance)
+        for instance, found in by_instance.items()
+        if any(c["metadata"]["name"] == instance for c in found)
+    }
+
+
+def _waited(tracker: dict[str, BlockingJoinSighting], key: str, now: float) -> int:
+    """Seconds ``key`` has been seen without a break; nothing else is kept."""
+    for gone in set(tracker) - {key}:
+        tracker.pop(gone)
+    seen = tracker.get(key)
+    if seen is None or now - seen.last > _BLOCKING_JOIN_MAX_GAP_S:
+        seen = tracker[key] = BlockingJoinSighting(now, now)
+    seen.last = now
+    return int(now - seen.since)
+
+
+def repair_join_blocked_primary(
+    tracker: dict[str, BlockingJoinSighting],
+    *,
+    now: float,
+    node_name: str,
+    last_action: float | None = None,
+    namespace: str = "spatium",
+    cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+) -> BlockingJoinRepair:
+    """Delete the replica Job that keeps an absent primary from being
+    re-created, and later the half-made claim it leaves behind. ``tracker``
+    is the caller's state across calls (mutated in place, keyed by uid);
+    ``now`` and ``last_action`` are monotonic.
+
+    **The Job** goes when all of this has held on every call for
+    :data:`BLOCKING_JOIN_AFTER_S`:
+
+    * the Cluster has an unfinished ``join`` / ``snapshot-recovery`` Job, and
+      no unfinished Job of another kind;
+    * the Cluster is not being deleted, hibernated, fenced or set aside from
+      reconciliation, names a primary that is not the Job's instance, and has
+      no switchover or failover under way (current and target primary agree);
+    * no pod of that primary exists, so no primary is up and none is on its
+      way, and no other instance is Ready;
+    * the primary's data claim is Bound, marked ``ready`` (it has been a
+      working instance, not one still being installed or restored) and
+      labelled primary, which is what makes the operator pick it first;
+    * no Job pod has succeeded, and none runs that could still finish: a
+      running ``join`` streams from the primary that is not there, so it
+      cannot; a running ``snapshot-recovery`` is left alone.
+
+    No volume is touched then: deleting the Job is all the primary needs.
+
+    **The claim** goes only once the current primary is Ready again, so the
+    copy it was being made from is known to be there: with no unfinished Job,
+    a replica whose data claim has stayed ``initializing``, with no Job and
+    no pod, for the same time. The operator never finishes such a claim by
+    itself ("Selected PVC is not ready yet") and builds no replica while it
+    exists. While the primary is not Ready the claim is kept: it may be a
+    finished copy the cluster was never told about (a join node cut off).
+
+    A failed read neither counts nor starts the wait again: the apiserver of an
+    overloaded host fails one now and then, and five clean minutes may never
+    come. Two successful checks more than :data:`_BLOCKING_JOIN_MAX_GAP_S`
+    apart are not one wait. Only one node acts, and a Job is deleted at most
+    once per :data:`BLOCKING_JOIN_MIN_INTERVAL_S`.
+    """
+    base = f"/api/v1/namespaces/{quote(namespace)}"
+    jobs_base = f"/apis/batch/v1/namespaces/{quote(namespace)}/jobs"
+    selector = quote(f"{_CNPG_CLUSTER_LABEL}={cluster_name}", safe="")
+    out = BlockingJoinRepair()
+    try:
+        jobs = _get_items(f"{jobs_base}?labelSelector={selector}")
+        unfinished = [
+            job
+            for job in jobs
+            if not _job_finished(job)
+            and not (job.get("metadata") or {}).get("deletionTimestamp")
+        ]
+        claims: list[dict] = []
+        orphans: dict[str, list[dict]] = {}
+        if not unfinished:
+            claims = _get_items(f"{base}/persistentvolumeclaims")
+            orphans = _claims_of_half_made_replicas(claims, jobs, cluster_name)
+            if not orphans:
+                tracker.clear()
+                return out
+        cr_path = (
+            f"/apis/postgresql.cnpg.io/v1/namespaces/{quote(namespace)}"
+            f"/clusters/{quote(cluster_name)}"
+        )
+        status, resp = _request("GET", cr_path)
+        if status == 404:
+            tracker.clear()
+            return out
+        if status != 200:
+            raise RuntimeError(
+                f"kubeapi GET {cr_path}: status {status}: {resp[:200]!r}"
+            )
+        cr = json.loads(resp)
+        pods = _get_items(f"{base}/pods?labelSelector={selector}")
+
+        cr_status = cr.get("status") or {}
+        current = str(cr_status.get("currentPrimary") or "")
+        target = str(cr_status.get("targetPrimary") or "")
+        primaries = {current, target} - {"", _CNPG_PENDING_FAILOVER}
+        # A pod that has ended (evicted by the kubelet) stays in the list: the
+        # operator removes it only after its check for unfinished Jobs.
+        primary_pods = [
+            p
+            for p in pods
+            if str((p.get("metadata") or {}).get("name")) in primaries
+            and (p.get("status") or {}).get("phase") not in ("Failed", "Succeeded")
+        ]
+        if unfinished and primary_pods:
+            tracker.clear()  # a primary is up, or its pod is on the way
+            return out
+
+        out.primary = current
+        if unfinished:
+            job = min(unfinished, key=lambda j: str(j["metadata"].get("name")))
+            meta = job.get("metadata") or {}
+            name = str(meta.get("name") or "")
+            instance = str((meta.get("labels") or {}).get(_CNPG_INSTANCE_LABEL) or "")
+            out.job = name
+        else:
+            instance = min(orphans)
+            out.orphan = instance
+
+        def held(why: str) -> BlockingJoinRepair:
+            tracker.clear()
+            out.held = why
+            return out
+
+        why = _cluster_set_aside(cr)
+        if why:
+            return held(why)
+
+        def act_now(key: str) -> bool:
+            """Whether the wait is over and this is the node that acts."""
+            out.seconds = _waited(tracker, key, now)
+            if out.seconds < BLOCKING_JOIN_AFTER_S:
+                return False
+            if not is_blocking_join_actor(node_name):
+                out.held = "another control-plane node does the repair"
+                return False
+            return True
+
+        if not unfinished:
+            if instance in primaries:
+                return held("the unfinished volume claim is the primary's")
+            if any(
+                ((p.get("metadata") or {}).get("labels") or {}).get(
+                    _CNPG_INSTANCE_LABEL
+                )
+                == instance
+                for p in pods
+            ):
+                tracker.clear()  # the instance has a pod: not abandoned
+                out.orphan = ""
+                return out
+            if not any(
+                not (p.get("metadata") or {}).get("deletionTimestamp")
+                and _is_ready_instance(p)
+                for p in primary_pods
+            ):
+                return held(
+                    "the primary is not Ready; the unfinished volume claim is kept"
+                )
+            found = orphans[instance]
+            if not act_now(str(found[-1]["metadata"].get("uid") or instance)):
+                return out
+            for claim in found:
+                claim_name = str(claim["metadata"]["name"])
+                _delete_exact(
+                    f"{base}/persistentvolumeclaims/{quote(claim_name)}",
+                    claim["metadata"],
+                )
+                out.deleted_claims.append(claim_name)
+            tracker.clear()
+            return out
+
+        if any(_is_ready_instance(p) for p in pods):
+            return held("another instance is Ready")
+        roles = {
+            str((j.get("metadata") or {}).get("labels", {}).get(_CNPG_JOB_ROLE_LABEL))
+            for j in unfinished
+        }
+        if not roles <= _CNPG_REPLICA_JOB_ROLES:
+            return held(
+                f"an unfinished Job is not a replica join ({', '.join(sorted(roles))})"
+            )
+        if not instance or instance in primaries:
+            return held("the unfinished Job builds the primary itself")
+
+        job_pods = [
+            p
+            for p in pods
+            if ((p.get("metadata") or {}).get("labels") or {}).get(_CNPG_JOB_ROLE_LABEL)
+        ]
+        if any(_join_pod_progressing(p) for p in job_pods):
+            return held("the Job can still finish without the primary")
+
+        claims = _get_items(f"{base}/persistentvolumeclaims")
+        by_name = {str((c.get("metadata") or {}).get("name")): c for c in claims}
+        for primary in sorted(primaries):
+            claim = by_name.get(primary)
+            claim_meta = (claim or {}).get("metadata") or {}
+            if (
+                claim is None
+                or claim_meta.get("deletionTimestamp")
+                or (claim.get("status") or {}).get("phase") != "Bound"
+                or (claim_meta.get("annotations") or {}).get(
+                    _CNPG_PVC_STATUS_ANNOTATION
+                )
+                != _CNPG_PVC_READY
+                or (claim_meta.get("labels") or {}).get(_CNPG_INSTANCE_ROLE_LABEL)
+                != "primary"
+            ):
+                return held(
+                    f"the primary's volume claim {primary} is not there, ready and "
+                    "labelled primary"
+                )
+
+        out.pod_state = _join_pod_state(
+            [
+                p
+                for p in job_pods
+                if p["metadata"]["labels"].get(_CNPG_INSTANCE_LABEL) == instance
+            ]
+        )
+        if not act_now(str(meta.get("uid") or name)):
+            return out
+        if last_action is not None and now - last_action < BLOCKING_JOIN_MIN_INTERVAL_S:
+            out.held = "a Job was deleted less than 10 minutes ago"
+            return out
+        # resourceVersion too: a Job that finished since the list is left alone.
+        _delete_exact(
+            f"{jobs_base}/{quote(name)}", meta, propagationPolicy="Background"
+        )
+        out.deleted_job = name
+        tracker.clear()
+        return out
+    except (RuntimeError, OSError, ValueError, KeyError, AttributeError) as exc:
+        out.error = str(exc)
+        return out
+
+
+# #6439: a replica Job left behind without its volume claim.
+#
+# The gate above (while a Job is unfinished the operator makes no pod, no claim
+# and no other Job) also holds while the primary is well. A node that leaves the
+# cluster, or is replaced, while the database is being copied to it loses the
+# instance's claim to ``reclaim_stranded_postgres_storage``. If its Job stays, it
+# makes a new pod, which waits for that claim for good: the operator makes a
+# replica's claims only together with the Job (1.30.1, ``joinReplicaInstance``),
+# and removes an instance's Jobs itself only behind the same gate
+# (``ensureInstanceJobAreDeleted``). The database then works on with the
+# instances it had and never gets another replica.
+#
+# A FINISHED Job without its claim is a trap of its own. The operator removes
+# finished Jobs only once every instance is up (``cleanupCompletedJobs``). Until
+# then the next copy of that replica finds the name in use and takes the old Job
+# for its own ("Job already exists, adopting it"), marks the new, empty claim as
+# filled (``MarkPVCReadyForCompletedJobs``) and starts the replica on an empty
+# volume, where it fails for good.
+#
+# The reclaim therefore takes an instance's Jobs along with its claims. What
+# follows here finds the ones that are left all the same: from before an upgrade
+# to this version, or because a delete failed.
+#
+# For an unfinished Job a claim that is missing once proves nothing: the operator
+# makes the Job first and its claims right after, each with one request. An
+# apiserver ends a request after 60 s, so a claim still missing after twice that
+# is not on its way. A finished Job had its claim, so there is nothing to wait for.
+CLAIMLESS_JOB_AFTER_S = 120
+
+
+@dataclass
+class ClaimlessJobRepair:
+    """What one :func:`delete_claimless_replica_job` call saw and did: ``job``
+    is the unfinished replica Job, ``claim`` the volume claim it waits for that
+    does not exist, ``seconds`` how long that has been so, ``held`` why nothing
+    is being done about it, and ``deleted`` that the Job was removed.
+    ``finished`` names the finished Jobs without a claim that were removed."""
+
+    finished: list[str] = field(default_factory=list)
+    job: str = ""
+    claim: str = ""
+    seconds: int = 0
+    pod_state: str = ""
+    held: str = ""
+    deleted: bool = False
+    error: str | None = None
+
+
+def _replica_data_claim(job: dict) -> str:
+    """The data claim, named like its instance, that a replica Job mounts; ""
+    for a Job of another kind."""
+    labels = (job.get("metadata") or {}).get("labels") or {}
+    if labels.get(_CNPG_JOB_ROLE_LABEL) not in _CNPG_REPLICA_JOB_ROLES:
+        return ""
+    instance = str(labels.get(_CNPG_INSTANCE_LABEL) or "")
+    template = (job.get("spec") or {}).get("template") or {}
+    mounted = {
+        str((volume.get("persistentVolumeClaim") or {}).get("claimName"))
+        for volume in (template.get("spec") or {}).get("volumes") or []
+    }
+    return instance if instance in mounted else ""
+
+
+def delete_claimless_replica_job(
+    tracker: dict[str, BlockingJoinSighting],
+    *,
+    now: float,
+    node_name: str,
+    namespace: str = "spatium",
+    cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+) -> ClaimlessJobRepair:
+    """Delete the replica Jobs whose volume claim does not exist, so that the
+    operator builds the replica anew. ``tracker`` is the caller's state across
+    calls, not the one of :func:`repair_join_blocked_primary`; ``now`` is
+    monotonic.
+
+    Only ``join`` / ``snapshot-recovery`` Jobs of the Cluster count, only while
+    the data claim they mount does not exist (one that is being deleted still
+    does: it waits for a pod that uses it), and never the primary's. Nothing is
+    done while the Cluster is being deleted, hibernated, fenced or set aside
+    from reconciliation, has a switchover or failover under way, or names no
+    primary.
+
+    **A finished one** goes when it is seen, and always before an unfinished
+    one: with that gone the operator starts on the missing replicas at once,
+    and would take the finished Job for a new copy. If it cannot be deleted,
+    the unfinished one stays until the next call.
+
+    **An unfinished one** goes when this has held on every call for
+    :data:`CLAIMLESS_JOB_AFTER_S`, no pod of it runs, and the primary is Ready.
+    With no primary pod the other repair decides, so the two never delete the
+    same Job.
+
+    Neither has any data, so nothing is lost with it; a wrong hit would cost
+    one copy that is started again. Failed reads and gaps count as in
+    :func:`repair_join_blocked_primary`, and one node acts.
+    """
+    base = f"/api/v1/namespaces/{quote(namespace)}"
+    jobs_base = f"/apis/batch/v1/namespaces/{quote(namespace)}/jobs"
+    selector = quote(f"{_CNPG_CLUSTER_LABEL}={cluster_name}", safe="")
+    out = ClaimlessJobRepair()
+    try:
+        # The Jobs first, then the claims: a claim made in between is seen.
+        claimless = [
+            (instance, job)
+            for job in _get_items(f"{jobs_base}?labelSelector={selector}")
+            if (instance := _replica_data_claim(job))
+        ]
+        if claimless:
+            claims = {
+                str((claim.get("metadata") or {}).get("name"))
+                for claim in _get_items(f"{base}/persistentvolumeclaims")
+            }
+            claimless = [found for found in claimless if found[0] not in claims]
+        if not claimless:
+            tracker.clear()
+            return out
+        cr_path = (
+            f"/apis/postgresql.cnpg.io/v1/namespaces/{quote(namespace)}"
+            f"/clusters/{quote(cluster_name)}"
+        )
+        status, resp = _request("GET", cr_path)
+        if status == 404:
+            tracker.clear()
+            return out
+        if status != 200:
+            raise RuntimeError(
+                f"kubeapi GET {cr_path}: status {status}: {resp[:200]!r}"
+            )
+        cr = json.loads(resp)
+        why = _cluster_set_aside(cr)
+        primary = str((cr.get("status") or {}).get("currentPrimary") or "")
+        # Asked once: the node that may delete the unfinished one has seen the
+        # finished ones go.
+        acts = is_blocking_join_actor(node_name)
+        waiting: dict[str, dict] = {}
+        for instance, job in claimless:
+            if not _job_finished(job):
+                if not job["metadata"].get("deletionTimestamp"):
+                    waiting[instance] = job
+            elif acts and not why and instance != primary:
+                out.finished.append(_delete_copy_job(jobs_base, job))
+        if not waiting:
+            tracker.clear()
+            return out
+        pods = _get_items(f"{base}/pods?labelSelector={selector}")
+
+        instance = min(waiting)
+        meta = waiting[instance]["metadata"]
+        out.job, out.claim = str(meta["name"]), instance
+        staying = [
+            p for p in pods if not (p.get("metadata") or {}).get("deletionTimestamp")
+        ]
+        job_pods = [
+            p
+            for p in staying
+            if ((p["metadata"].get("labels") or {}).get(_CNPG_JOB_ROLE_LABEL))
+            and p["metadata"]["labels"].get(_CNPG_INSTANCE_LABEL) == instance
+        ]
+        out.pod_state = _join_pod_state(job_pods)
+        if not why and instance == primary:
+            why = "the unfinished Job builds the primary itself"
+        if not why and any(
+            (p.get("status") or {}).get("phase") == "Running" for p in job_pods
+        ):
+            why = "a pod of the Job is running"
+        if not why and not any(
+            p["metadata"].get("name") == primary and _is_ready_instance(p)
+            for p in staying
+        ):
+            why = "the primary is not Ready"
+        if why:
+            tracker.clear()
+            out.held = why
+            return out
+
+        out.seconds = _waited(tracker, str(meta.get("uid") or out.job), now)
+        if out.seconds < CLAIMLESS_JOB_AFTER_S:
+            return out
+        if not acts:
+            out.held = "another control-plane node does the repair"
+            return out
+        _delete_copy_job(jobs_base, waiting[instance])
+        out.deleted = True
+        tracker.clear()
+        return out
+    except (RuntimeError, OSError, ValueError, KeyError, AttributeError) as exc:
+        out.error = str(exc)
+        return out
+
+
 # #272 — durable control-plane state via k3s HelmChartConfig.
 #
 # The seed supervisor reflects cluster state (control-plane member count,
@@ -1863,7 +3173,6 @@ def _merge_owned_overrides(
     owned: dict[str, Any] | Callable[[dict], dict[str, Any]],
     *,
     namespace: str = "kube-system",
-    failure_policy_on_create: str | None = None,
 ) -> tuple[bool, str | None]:
     """Merge the supervisor's ``owned`` keys into the HelmChartConfig
     ``name`` and write it back only if that changes anything.
@@ -1913,9 +3222,8 @@ def _merge_owned_overrides(
     ``owned`` may be a callable taking the current document, for overrides
     that depend on it (the slot-image mirror latch, #787).
 
-    ``failure_policy_on_create`` is written as ``spec.failurePolicy`` when
-    this call CREATES the CR, and never on a PATCH (#2826, see
-    ``_CONTROL_FAILURE_POLICY``)."""
+    ``spec.failurePolicy`` is written when this call CREATES the CR, and never
+    on a PATCH (#2826, #6605, see ``_FAILURE_POLICY``)."""
     path = (
         f"/apis/helm.cattle.io/v1/namespaces/{quote(namespace)}"
         f"/helmchartconfigs/{quote(name)}"
@@ -1993,9 +3301,7 @@ def _merge_owned_overrides(
             return False, "HelmChartConfig changed under us; retrying next heartbeat"
         return False, f"PATCH status {st}: {rb[:200]!r}"
     base = f"/apis/helm.cattle.io/v1/namespaces/{quote(namespace)}/helmchartconfigs"
-    spec: dict[str, Any] = {"valuesContent": values_yaml}
-    if failure_policy_on_create:
-        spec["failurePolicy"] = failure_policy_on_create
+    spec = {"failurePolicy": _FAILURE_POLICY, "valuesContent": values_yaml}
     body = json.dumps(
         {
             "apiVersion": "helm.cattle.io/v1",
@@ -2355,15 +3661,26 @@ _API_CPU_MAX = 4
 # 1.6 GiB of private memory (~14 MiB each, most of it transparent huge
 # pages), 660 MiB of shared buffers and 150 MiB of page tables.
 #
+# #6381 — 14 MiB is a young backend. They grow with the work they have done,
+# and the api kept its connections for good: a long import on seven nodes
+# averaged 46 MB a backend and the primary was killed nine times. The api now
+# closes a pooled connection after 600 s (``app.db.REQUEST_POOL_RECYCLE_S``),
+# and ten minutes into the fastest stretch of that import the primary held 31
+# MB for each connection, which is the figure budgeted now — as far as the
+# node can give it. A limit above what is free beside the other pods would
+# only move the kill from Postgres to whatever the kernel picks, so the raise
+# stops at MemTotal less the reserve and the pods of this node
+# (``postgres_limit_mib``), and never goes below what 14 MiB a backend gave.
+#
 # Two halves, so the envelope is closed from both sides:
 #
 # * the api's pool per pod shrinks as pods are added, so the cluster's api
 #   connections stop at ~120 instead of growing 30 per node (``api_db_pool``):
 #   unchanged up to four nodes, 13 per pod at nine;
-# * the limit is never below shared_buffers + a fixed allowance + the
-#   connections that can then be open x what one backend costs
-#   (``postgres_connection_budget``). One backend is the issue's measured
-#   ~14 MiB of private memory (with THP) plus its page tables for mapping
+# * the limit holds shared_buffers + a fixed allowance + the connections that
+#   can then be open (``postgres_connection_budget``) x what one backend
+#   costs: always at 14 MiB, and at 32 MiB (#6381) as far as the node has the
+#   room. To either, a backend adds its page tables for mapping
 #   shared_buffers in 4 KiB pages (8 bytes per page, so shared_buffers / 512).
 #
 # #2782 — the after-commit event publisher and audit forwarder share one
@@ -2391,7 +3708,16 @@ _HOOK_DB_CONN_PER_PROCESS = 2
 # #2944 — the readiness probe's own engine, per api pod.
 _PROBE_DB_CONN_PER_API_POD = 1
 _PG_CONN_RESERVE = 10
-_PG_BACKEND_BASE_MIB = 14
+# One backend's private memory: a young one (#2156), which every node is given
+# whatever its size, and one that has worked for ten minutes (#6381), which it
+# is given as far as it fits.
+_PG_BACKEND_GRANTED_MIB = 14
+_PG_BACKEND_BASE_MIB = 32
+# The other memory limits on a control-plane node beside the api and worker
+# figures above: the frontend pod's and the api pod's TLS sidecar's
+# (charts/spatiumddi/values.yaml).
+_FRONTEND_MEM_MIB = 128
+_TLS_LISTENER_MEM_MIB = 128
 _PG_FIXED_MIB = 256
 # The appliance's floor: charts/spatiumddi/values.yaml's pre-#2955 200. The
 # chart now derives max_connections (and the memory limit) from its own pools
@@ -2437,11 +3763,37 @@ def postgres_connection_budget(cp_size: int, worker_concurrency: int) -> int:
     return cp * per_node + (cp - 1) + _PG_CONN_RESERVE + beat_hooks
 
 
-def postgres_backend_mib(shared_buffers_mb: int) -> int:
+def postgres_backend_mib(shared_buffers_mb: int, base_mib: int = _PG_BACKEND_BASE_MIB) -> int:
     """PURE (#2156): what one Postgres backend costs the instance's cgroup, in
-    MiB: the measured private memory plus the page tables mapping
-    shared_buffers (rounded up)."""
-    return _PG_BACKEND_BASE_MIB + (shared_buffers_mb + 511) // 512
+    MiB: its private memory (``base_mib``, by default that of one that has
+    worked for ten minutes, #6381) plus the page tables mapping shared_buffers
+    (rounded up)."""
+    return base_mib + (shared_buffers_mb + 511) // 512
+
+
+def postgres_limit_mib(
+    mem_total_mib: int,
+    cp_size: int,
+    share_mib: int,
+    api_mib: int,
+    worker_mib: int,
+    shared_buffers_mb: int,
+    connections: int,
+) -> int:
+    """PURE (#2156, #6381): the Postgres memory limit. ``granted`` is the share
+    of the node, raised to hold ``connections`` young backends. It is raised
+    further, to hold them at ten minutes old, only up to what the node has
+    left beside the platform reserve and its api and worker pods (with more
+    than one node, the frontend pod and the api's TLS sidecar as well).
+    Never below ``granted``. firstboot's ``_pg_limit_mib`` is the same rule."""
+    fixed = shared_buffers_mb + _PG_FIXED_MIB
+    young = postgres_backend_mib(shared_buffers_mb, _PG_BACKEND_GRANTED_MIB)
+    granted = max(share_mib, fixed + connections * young)
+    wanted = fixed + connections * postgres_backend_mib(shared_buffers_mb)
+    room = mem_total_mib - _PLATFORM_RESERVE_MIB - api_mib - worker_mib
+    if cp_size > 1:
+        room -= _FRONTEND_MEM_MIB + _TLS_LISTENER_MEM_MIB
+    return max(granted, min(wanted, room))
 
 
 def _clamp_mib(total_mib: int, fraction: float, lo: int, hi: int) -> int:
@@ -2486,11 +3838,16 @@ def control_plane_sizing(mem_total_mib: int, cp_size: int = 1) -> dict[str, int]
     # #2156 — the limit holds the connections the cluster can open. The share
     # still sets shared_buffers, the request and what the worker is left, so
     # this only ever RAISES the limit, and only where the share was too small
-    # for the connections (a node under ~6 GiB, or a multi-node cluster).
+    # for the connections.
     connections = postgres_connection_budget(cp_size, concurrency)
-    postgres_mib = max(
+    postgres_mib = postgres_limit_mib(
+        mem_total_mib,
+        cp_size,
         postgres_mib,
-        shared_buffers_mb + _PG_FIXED_MIB + connections * postgres_backend_mib(shared_buffers_mb),
+        api_mib,
+        worker_mib,
+        shared_buffers_mb,
+        connections,
     )
     return {
         "api": api_mib,
@@ -2577,6 +3934,55 @@ def control_plane_resources(
             },
         )
     return out
+
+
+#: #5582 — how far past the current size ``_postgres_across_shrink`` looks for
+#: the control plane the live Postgres limit was sized for.
+_SHRINK_LOOKBACK_NODES = 32
+
+
+def _postgres_across_shrink(
+    sized: dict[str, Any], mem_total_mib: int | None, cp_size: int, current_doc: dict
+) -> dict[str, Any]:
+    """PURE (#5582): ``sized``, the ``postgresql`` block of
+    ``control_plane_resources``, with the memory limit and ``max_connections``
+    that are live in ``current_doc`` kept when they are exactly what this
+    release sizes for a LARGER control plane on the same RAM.
+
+    The limit holds the connections ``cp_size`` nodes can open (#2156), so it
+    fell with the node count, and CloudNativePG restarts an instance to change
+    its limit. After a demote to one node there is one instance left to
+    restart: the database went away for the length of the restart, the api with
+    it, and nothing had been gained, because a limit is a ceiling and not a
+    reservation. The larger limit also holds every connection the smaller
+    control plane can open, and a later promote back finds it in place.
+
+    The two are kept as the pair one size gives, so whatever else is live (a
+    RAM change, #1585; a release that sizes differently; a hand edit of a key
+    the supervisor owns) is replaced by ``sized`` as before. ``shared_buffers``
+    and the memory request do not depend on the node count."""
+
+    def live(*keys: str) -> Any:
+        node: Any = current_doc
+        for key in keys:
+            node = node.get(key) if isinstance(node, dict) else None
+        return node
+
+    if not mem_total_mib or mem_total_mib <= 0:
+        return sized
+    limit = live("postgresql", "resources", "limits", "memory")
+    connections = live("postgresql", "cnpg", "parameters", "max_connections")
+    for size in range(cp_size + 1, cp_size + 1 + _SHRINK_LOOKBACK_NODES):
+        larger = control_plane_sizing(mem_total_mib, size)
+        if (limit, connections) == (f"{larger['postgres']}Mi", str(larger["max_connections"])):
+            return _deep_merge(
+                sized,
+                {
+                    "resources": {"limits": {"memory": limit}},
+                    "cnpg": {"parameters": {"max_connections": connections}},
+                },
+            )
+    return sized
 
 
 def node_memory_mib() -> int | None:
@@ -2754,8 +4160,8 @@ def dns_sizing_memory_mib(timeout: float = 5.0) -> tuple[int | None, str | None]
     return mib, None
 
 
-# #2826: the failure policy the control release's HelmChartConfig is created
-# with.
+# #2826: the failure policy every HelmChartConfig is created with, and (#6605)
+# the role HelmChart's own.
 #
 # helm-controller hands klipper-helm the HelmChartConfig's failurePolicy in
 # place of the HelmChart's whenever the Config carries one, and the
@@ -2771,9 +4177,217 @@ def dns_sizing_memory_mib(timeout: float = 5.0) -> tuple[int | None, str | None]
 # override writes 44 s apart left the release failed and it was uninstalled and
 # installed again, the seed's web ports refused for 34 s.
 #
-# Only the create carries it. An existing Config's policy is the pin's to set,
-# and every later write stays a merge-patch of valuesContent (#2024).
-_CONTROL_FAILURE_POLICY = "retry"
+# #6605: the releases of the DNS and DHCP servers and of MetalLB ran under
+# 'reinstall' on both objects, so one refused helm run stopped every DNS and
+# DHCP server of the cluster at once; where the install was refused as well (a
+# memory request above the limit in the operator's own values), they stayed
+# away until the value was corrected. Under 'retry' they run on as they are.
+#
+# Only the create carries it. An existing Config's policy is the pin's to set
+# (firstboot's pin_failure_policy), and every later write stays a merge-patch of
+# valuesContent (#2024).
+_FAILURE_POLICY = "retry"
+
+
+def postgres_synchronous_values(cfg: Any, instances: int) -> dict[str, Any]:
+    """PURE (#1261): the chart's ``postgresql.cnpg.synchronous`` block for the
+    operator's setting ``cfg`` (the heartbeat's ``desired_postgres_synchronous``,
+    ``{enabled, method, number, data_durability}``) on a cluster of
+    ``instances``. Anything not a dict, or with ``enabled`` false, renders the
+    chart's own defaults (asynchronous), so a control plane that never sets it
+    changes nothing.
+
+    The chart refuses to render ``number >= instances`` or a single instance,
+    and the instance count moves with the control-plane size (a demote, a
+    dead-node replace). A failed render here would roll the release back, so the
+    saved setting is CLAMPED to the live count instead: ``number`` is held to
+    ``instances - 1``, and below two instances the block renders off. It
+    returns to the saved value by itself when the cluster grows back.
+
+    ``instances`` is the size the cluster is moving to — the smaller of the
+    control-plane size and the Cluster's current count — never the count a
+    refused shrink left behind: CloudNativePG's webhook refuses
+    ``instances`` <= ``number``, so keying on the stale count kept the block
+    on forever and, with ``required``, every commit waited on a standby that
+    was gone."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    method = cfg.get("method") if cfg.get("method") in ("any", "first") else "any"
+    durability = (
+        cfg.get("data_durability")
+        if cfg.get("data_durability") in ("required", "preferred")
+        else "required"
+    )
+    try:
+        number = max(1, int(cfg.get("number") or 1))
+    except (TypeError, ValueError):
+        number = 1
+    enabled = bool(cfg.get("enabled")) and instances >= 2
+    if enabled:
+        number = min(number, instances - 1)
+    return {
+        "enabled": enabled,
+        "method": method,
+        "number": number,
+        "dataDurability": durability,
+    }
+
+
+def _synchronous_override(
+    cfg: Any, instances: int, current_doc: dict, ready: int | None, streaming: int | None
+) -> dict[str, Any]:
+    """The ``cnpg.synchronous`` key for the owned overrides (#1261). Off is
+    rendered as ``{"enabled": False}`` only to switch off a block this
+    supervisor wrote earlier; otherwise it is left out, so an install that
+    never opted in keeps the exact values firstboot rendered (#1005).
+
+    #7107 — with ``required`` every commit waits for ``number`` copies beside
+    the primary, so it asks for no more of them than there are. A new instance
+    is asked for minutes before its copy exists, and the block used to be
+    written with it: until that copy streamed nobody could sign in. A copy is
+    there when it is Ready (``ready`` counts the primary too; None is not known,
+    so none) and streams, by the control plane's count (``streaming``; None from
+    one that does not say, and Ready decides). Ready alone comes late: a copy
+    that stopped counts for another 20 seconds, and one that runs without
+    replicating for good. What is in force already stays, or a copy that is away
+    for a moment would take the guarantee off. The rest follows on the first
+    heartbeat that finds the copies there."""
+    vals = postgres_synchronous_values(cfg, instances)
+    current = ((current_doc.get("postgresql") or {}).get("cnpg") or {}).get("synchronous") or {}
+    if vals["enabled"]:
+        if vals["dataDurability"] == "required":
+            in_force = (
+                int(current.get("number") or 1)
+                if current.get("enabled") and current.get("dataDurability") == "required"
+                else 0
+            )
+            there = (ready or 0) - 1
+            if streaming is not None:
+                there = min(there, streaming)
+            vals["number"] = min(vals["number"], max(in_force, there))
+        return {"synchronous": vals} if vals["number"] > 0 else {}
+    return {"synchronous": {"enabled": False}} if current.get("enabled") else {}
+
+
+#: #6129 — written beside ``frontend.trustedProxyCidrs`` whenever this
+#: supervisor wrote it, so an empty setting clears only its own value and never
+#: one an operator put into the HelmChartConfig by hand. The chart ignores it.
+_TRUSTED_PROXY_MARKER = "trustedProxyCidrsManaged"
+
+
+def _trusted_proxy_override(cidrs: list[str] | None, current_doc: dict) -> dict[str, Any]:
+    """PURE (#6129): the ``frontend`` keys for the trusted reverse proxy.
+
+    ``None`` — the control plane did not say (one that predates the field):
+    nothing is owned, so the value in the release stays. A non-empty list is
+    written as the comma-separated string the chart puts into
+    ``FRONTEND_TRUSTED_PROXY_CIDRS``. An empty list writes ``""`` only over a
+    value this supervisor wrote (a merge cannot remove a key); otherwise
+    nothing, so an install that never used the setting keeps the values
+    firstboot rendered and records no extra helm revision (#1005).
+
+    Every entry is parsed again here: one that nginx refused would stop the
+    frontend from starting. A list with no usable entry at all changes
+    nothing."""
+    if cidrs is None:
+        return {}
+    good: list[str] = []
+    for raw in cidrs:
+        entry = str(raw).strip()
+        try:
+            # strict: host bits are not masked off, which would widen the
+            # entry. A zone id parses here and nginx refuses it.
+            if "%" in entry:
+                raise ValueError(entry)
+            good.append(str(ipaddress.ip_network(entry)))
+        except ValueError:
+            log.warning("supervisor.trusted_proxy.entry_skipped", entry=str(raw)[:64])
+    if good:
+        return {"trustedProxyCidrs": ",".join(good), _TRUSTED_PROXY_MARKER: True}
+    if cidrs:
+        return {}
+    frontend = current_doc.get("frontend")
+    if isinstance(frontend, dict) and frontend.get(_TRUSTED_PROXY_MARKER):
+        return {"trustedProxyCidrs": "", _TRUSTED_PROXY_MARKER: False}
+    return {}
+
+
+_FRONTEND_DEPLOYMENT = "spatium-control-spatiumddi-frontend"
+_TRUSTED_PROXY_ENV = "FRONTEND_TRUSTED_PROXY_CIDRS"
+
+
+def _trusted_proxy_reapply(current_doc: dict) -> dict[str, Any]:
+    """PURE (#6129): a changed value, so that helm runs after the variable was
+    removed even when the list itself did not change; otherwise the frontend
+    would trust nothing until the next upgrade. The chart ignores it."""
+    frontend = current_doc.get("frontend")
+    last = frontend.get("trustedProxyCidrsReapplied") if isinstance(frontend, dict) else 0
+    return {"trustedProxyCidrsReapplied": (last if isinstance(last, int) else 0) + 1}
+
+
+def release_trusted_proxy_env(value: str) -> tuple[bool, str | None]:
+    """#6129 — take back a hand-set ``FRONTEND_TRUSTED_PROXY_CIDRS``.
+
+    Someone who ran ``kubectl set env`` on the frontend (the only way before
+    this setting) owns that field, and helm applies server-side without
+    forcing: every upgrade of the release then fails with a conflict, the
+    setting never arrives, and nothing else in the release moves either.
+    Remove the variable, so the next helm run can set it, only when a manager
+    other than helm owns it and it differs from ``value``. Returns
+    ``(removed, error)``."""
+    path = f"/apis/apps/v1/namespaces/spatium/deployments/{_FRONTEND_DEPLOYMENT}"
+    try:
+        status, body = _request("GET", path)
+        if status != 200:
+            return False, f"GET status {status}"
+        deployment = json.loads(body)
+        containers = deployment["spec"]["template"]["spec"]["containers"]
+        env = next(c.get("env") or [] for c in containers if c.get("name") == "frontend")
+        live = next((e.get("value") for e in env if e.get("name") == _TRUSTED_PROXY_ENV), None)
+        if live is None or live == value:
+            return False, None
+        for entry in deployment["metadata"].get("managedFields") or []:
+            if entry.get("manager") == "helm":
+                continue
+            node: Any = entry.get("fieldsV1") or {}
+            for key in (
+                "f:spec",
+                "f:template",
+                "f:spec",
+                "f:containers",
+                'k:{"name":"frontend"}',
+                "f:env",
+            ):
+                node = node.get(key) or {}
+            if f'k:{{"name":"{_TRUSTED_PROXY_ENV}"}}' in node:
+                break
+        else:
+            return False, None
+        patch = {
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            {
+                                "name": "frontend",
+                                "env": [{"name": _TRUSTED_PROXY_ENV, "$patch": "delete"}],
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+        status, body = _request(
+            "PATCH",
+            path,
+            body=json.dumps(patch).encode("utf-8"),
+            content_type="application/strategic-merge-patch+json",
+        )
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError, StopIteration) as exc:
+        return False, str(exc)
+    if status != 200:
+        return False, f"PATCH status {status}: {body[:200]!r}"
+    log.info("supervisor.trusted_proxy.hand_set_env_removed", was=str(live)[:200])
+    return True, None
 
 
 def apply_control_plane_overrides(
@@ -2784,6 +4398,11 @@ def apply_control_plane_overrides(
     mem_total_mib: int | None = None,
     cpu_count: int | None = None,
     cnpg_instances: int | None = None,
+    cnpg_ready: int | None = None,
+    cnpg_streaming: int | None = None,
+    postgres_synchronous: dict[str, Any] | None = None,
+    cp_target: int | None = None,
+    trusted_proxy_cidrs: list[str] | None = None,
 ) -> tuple[bool, str | None]:
     """Durably set the spatium-control overrides: api / frontend / worker
     replicas + CNPG instances + redis sentinel replicas = ``cp_size``,
@@ -2803,13 +4422,15 @@ def apply_control_plane_overrides(
     it; the #1005 guard in ``_merge_owned_overrides`` keeps every later
     heartbeat quiet.
 
-    #2156 — the Postgres limit follows ``cp_size``, so a promote or demote
-    that moves it is also one CloudNativePG rolling restart (replicas first,
+    #2156 — the Postgres limit grows with ``cp_size``, so a promote that
+    raises it is also one CloudNativePG rolling restart (replicas first,
     then, with two or more instances, a switchover to an updated replica, so
     the primary moves to another node: the chart sets
     ``primaryUpdateMethod: switchover``, #2831; a single instance is still
     restarted in place), and a promote past four nodes is one api rollout
-    for the smaller pool.
+    for the smaller pool. #5582 — a demote keeps the limit it finds (see
+    ``_postgres_across_shrink``): lowering it bought nothing and restarted
+    the one instance a demote to one node leaves.
 
     #1313 — CNPG instances are ``cnpg_instances`` when given: the count
     ``patch_cnpg_instances`` left on the Cluster this tick
@@ -2818,6 +4439,23 @@ def apply_control_plane_overrides(
     re-applies the Cluster on every upgrade and may not force the field the
     supervisor's patch wrote, so rendering ``cp_size`` there failed the
     upgrade, and the helm-controller's recovery uninstalled the release.
+
+    #1261 — ``cp_target`` is the size an accepted demote is taking the
+    control plane to, while its leavers are still counted in ``cp_size``; the
+    synchronous block is rendered for it, matching what
+    ``lower_cnpg_synchronous`` already wrote to the Cluster.
+
+    #1261 — ``postgres_synchronous`` (the operator's opt-in, see
+    ``postgres_synchronous_values``) renders ``postgresql.cnpg.synchronous``,
+    clamped to the CNPG instance count; ``None`` (an older control plane that
+    does not send it) renders the chart defaults, i.e. asynchronous. #7107 —
+    ``cnpg_ready`` is the Cluster's count of Ready instances (``CnpgScale.ready``)
+    and ``cnpg_streaming`` the control plane's count of the copies that stream;
+    both hold ``required`` back until its copies are there.
+
+    #6129 — ``trusted_proxy_cidrs`` is the reverse proxy the frontend nginx
+    trusts (see ``_trusted_proxy_override``). A change to it changes the
+    frontend's env, so the Deployment rolls; an unchanged one writes nothing.
 
     #285 Phase 6 — ``web_ui_allowed_cidrs`` (empty = open) also lands on the
     frontend as ``loadBalancerSourceRanges``, so the MetalLB VIP path is
@@ -2864,6 +4502,14 @@ def apply_control_plane_overrides(
         "tolerations": _CONTROL_PLANE_FAST_EVICT,
     }
     sized = control_plane_resources(mem_total_mib, cpu_count, cp_size)
+    # #6129 — on every beat with a list set, not only when it is written: a
+    # release already failing on a hand-set variable has its values in place.
+    env_removed = False
+    wanted = _trusted_proxy_override(trusted_proxy_cidrs, {}).get("trustedProxyCidrs")
+    if wanted:
+        env_removed, env_err = release_trusted_proxy_env(wanted)
+        if env_err:
+            log.warning("supervisor.trusted_proxy.env_check_failed", error=env_err)
 
     def owned(current_doc: dict) -> dict[str, Any]:
         # The slot-image mirror latch (#787) reads the live document, so
@@ -2874,12 +4520,17 @@ def apply_control_plane_overrides(
             # #2156 — the pool per api pod shrinks as pods are added, so the
             # connections Postgres' limit is sized for are all it can be sent.
             | {"databasePool": api_db_pool(cp_size)}
-            | {"service": {"trafficDistribution": _NODE_LOCAL_API, "nodeLocal": True}},
+            | {"service": {"trafficDistribution": _NODE_LOCAL_API, "nodeLocal": True}}
+            # #4430 — the TLS sidecar the supervisors' heartbeats use; written
+            # with ``service`` and rendered by firstboot too (#1005).
+            | {"tlsListener": {"enabled": True}},
             "frontend": dict(scaled)
             | {
                 "controlPlaneVIP": vip,
                 "loadBalancerSourceRanges": cidrs,
-            },
+            }
+            | _trusted_proxy_override(trusted_proxy_cidrs, current_doc)
+            | (_trusted_proxy_reapply(current_doc) if env_removed else {}),
             "worker": dict(scaled) | sized.get("worker", {}),
             "slotImageMirror": {
                 "enabled": _slot_image_mirror_enabled(cp_size, current_doc)
@@ -2898,8 +4549,26 @@ def apply_control_plane_overrides(
                         "instances": cnpg_instances if cnpg_instances else cp_size,
                         "nodeLocalApiServer": {"enabled": True},
                     }
+                    | _synchronous_override(
+                        postgres_synchronous,
+                        # The size the cluster is MOVING TO, not the count a
+                        # refused shrink left behind (#1261): the smaller of
+                        # the two, so the block is lowered or off in the
+                        # values whichever of patch and render runs first.
+                        min(
+                            cp_size,
+                            cnpg_instances or cp_size,
+                            cp_target or cp_size,
+                        ),
+                        current_doc,
+                        cnpg_ready,
+                        cnpg_streaming,
+                    )
                 },
-                sized.get("postgresql", {}),
+                # #5582 — a render for fewer nodes does not lower the limit.
+                _postgres_across_shrink(
+                    sized.get("postgresql", {}), mem_total_mib, cp_size, current_doc
+                ),
             ),
             # ``kind`` is stated, not assumed: ``sentinel.replicas`` is only
             # read by the chart under ``kind: sentinel``, and firstboot is the
@@ -2934,10 +4603,8 @@ def apply_control_plane_overrides(
     # supervisor-owned HelmChartConfig (#2024).
     #
     # #2826: a Config this write CREATES runs the release under 'retry', not
-    # the CRD's 'reinstall' (``_CONTROL_FAILURE_POLICY``).
-    return _merge_owned_overrides(
-        "spatium-control", owned, failure_policy_on_create=_CONTROL_FAILURE_POLICY
-    )
+    # the CRD's 'reinstall' (``_FAILURE_POLICY``).
+    return _merge_owned_overrides("spatium-control", owned)
 
 
 def apply_metallb_overrides(
@@ -2947,6 +4614,7 @@ def apply_metallb_overrides(
     bgp_enabled: bool = False,
     bgp_peers: list[dict] | None = None,
     bgp_advertisements: list[dict] | None = None,
+    hold_frrk8s_external: bool = False,
 ) -> tuple[bool, str | None]:
     """Durably set the MetalLB overrides (L2 pool + BGP mode) on the
     spatium-metallb HelmChartConfig (#272 / #566).
@@ -2964,13 +4632,24 @@ def apply_metallb_overrides(
     ``aggregation_length``) — translated here to the chart's camelCase
     BGPPeer/BGPAdvertisement CR field names (myASN/peerASN/peerAddress/
     peerPort/holdTime, ipAddressPools/communities/aggregationLength).
-    ``frrk8s.enabled`` is driven by the SAME ``bgp_enabled`` flag as
-    ``bgp.enabled`` — the chart's speaker/controller only wire up to
-    frr-k8s when frrk8s.enabled is true, and BGP peers/advertisements
-    are inert without it. ``speaker.frr.enabled`` is NEVER written here
-    — it stays the chart's baked ``false`` (mutually exclusive with
-    frrk8s.enabled; the chart's own template hard-``fail``s if both are
-    true).
+    ``frrk8s.external`` is driven by the SAME ``bgp_enabled`` flag as
+    ``bgp.enabled`` — it points the speaker at the chart's own ``frr-k8s``
+    dependency (and is that dependency's ``condition``, #2245), and BGP
+    peers/advertisements are inert without it. ``frrk8s.enabled`` (the
+    frr-k8s 0.0.21 vendored inside metallb) is written ``false`` in every
+    state: it cannot run the pinned frr-k8s and the chart refuses it.
+    ``speaker.frr.enabled`` is NEVER written here — it stays the chart's
+    baked ``false`` (mutually exclusive with frrk8s.external; the metallb
+    chart's own template hard-``fail``s if both are true).
+
+    ``hold_frrk8s_external`` (#5702): a switch to a release older than the
+    ``external`` key was accepted and the node has not rebooted yet. That
+    release's supervisor only writes ``frrk8s.enabled`` and cannot delete a
+    key, and its MetalLB chart refuses ``external: true`` in every
+    combination, so ``external`` is written ``false`` whatever ``bgp_enabled``
+    says. The VIP stops being announced from here until the reboot (the older
+    release's own supervisor turns BGP back on); the alternative is a
+    MetalLB that never installs on the old slot.
 
     Every key is written explicitly in both states (``enabled: false``,
     empty lists) because the write MERGES into the live document (#2024)
@@ -3004,7 +4683,10 @@ def apply_metallb_overrides(
         "metallb": {
             "enabled": bool(metallb_enabled),
             "ipPool": {"addresses": pool},
-            "frrk8s": {"enabled": bool(bgp_enabled)},
+            "frrk8s": {
+                "enabled": False,
+                "external": bool(bgp_enabled) and not hold_frrk8s_external,
+            },
             "bgp": {
                 "enabled": bool(bgp_enabled),
                 "peers": [_peer(p) for p in (bgp_peers or [])],
@@ -3050,6 +4732,11 @@ def apply_dataplane_vip_overrides(
     return _merge_owned_overrides("spatiumddi-appliance", owned)
 
 
+#: #6514: the annotation :func:`publish_cluster_peers` writes. Must stay
+#: byte-identical to PEERS_ANNOTATION in the appliance's spatium-etcd-evict.
+CLUSTER_PEERS_ANNOTATION = "spatium.io/cluster-peers"
+
+
 def patch_node_labels(
     node_name: str,
     set_labels: dict[str, str | None],
@@ -3072,11 +4759,30 @@ def patch_node_labels(
     """
     if not set_labels:
         return True, None
+    return _patch_node_metadata(node_name, "labels", set_labels)
+
+
+def publish_cluster_peers(node_name: str, cidrs: list[str]) -> tuple[bool, str | None]:
+    """#6514: write on this node's Node object which control-plane members the
+    control plane wants beside it (its ``cluster_peer_cidrs``).
+
+    A node that Replace removed reads it there before it joins again
+    (``spatium-etcd-evict --member-removed``), so an empty list is written too:
+    no annotation means a seed that does not say. A patch that changes nothing
+    is not stored, so the caller sends it on every heartbeat, and a Node object
+    that came back from a snapshot is put right as well."""
+    return _patch_node_metadata(
+        node_name, "annotations", {CLUSTER_PEERS_ANNOTATION: ",".join(cidrs)}
+    )
+
+
+def _patch_node_metadata(
+    node_name: str, field: str, values: dict[str, Any]
+) -> tuple[bool, str | None]:
     # JSON merge-patch on a Node resource: ``{"metadata":
     # {"labels": {"key": "value"}}}`` sets a label;
-    # ``{"key": null}`` removes it.
-    labels: dict[str, str | None] = dict(set_labels)
-    payload = json.dumps({"metadata": {"labels": labels}}).encode("utf-8")
+    # ``{"key": null}`` removes it. Annotations the same.
+    payload = json.dumps({"metadata": {field: values}}).encode("utf-8")
     path = f"/api/v1/nodes/{quote(node_name)}"
     try:
         status, resp = _request(
@@ -3128,6 +4834,152 @@ def daemonset_template_env(
             if (env or {}).get("name") == env_name and "value" in env:
                 return True, str(env.get("value") or ""), None
     return True, None, None
+
+
+_AGENT_KEY_ENV_SUFFIX = "_AGENT_KEY"
+
+
+def _literal_agent_key_envs(pod_spec: dict) -> list[str]:
+    """Names of the ``*_AGENT_KEY`` env entries of ``pod_spec`` that carry a
+    literal ``value`` (no ``valueFrom``). Names only: the value is never read
+    out, logged or stored."""
+    found: list[str] = []
+    for group in ("containers", "initContainers"):
+        for container in pod_spec.get(group) or []:
+            for env in (container or {}).get("env") or []:
+                if not isinstance(env, dict):
+                    continue
+                name = str(env.get("name") or "")
+                if (
+                    name.endswith(_AGENT_KEY_ENV_SUFFIX)
+                    and env.get("value")
+                    and "valueFrom" not in env
+                ):
+                    found.append(name)
+    return sorted(set(found))
+
+
+def _list_items(path: str) -> tuple[list[dict] | None, str | None]:
+    try:
+        status, body = _request("GET", path)
+    except (RuntimeError, OSError) as exc:
+        return None, str(exc)
+    if status != 200:
+        return None, f"kubeapi status {status} on {path}"
+    try:
+        doc = json.loads(body)
+    except (json.JSONDecodeError, ValueError):
+        return None, f"unparseable list from {path}"
+    items = doc.get("items") if isinstance(doc, dict) else None
+    return [i for i in (items or []) if isinstance(i, dict)], None
+
+
+def _owner(meta: dict, kind: str) -> str:
+    for ref in meta.get("ownerReferences") or []:
+        if (ref or {}).get("kind") == kind:
+            return str(ref.get("name") or "")
+    return ""
+
+
+def prune_literal_agent_key_history(
+    namespace: str = "spatium",
+) -> tuple[list[tuple[str, str, list[str]]], str | None]:
+    """Delete the rollout history that still carries an agent key as a literal.
+
+    Before the agent keys moved into Secrets, the api Deployment and the agent
+    DaemonSets set ``*_AGENT_KEY`` as a plain env ``value``. After the upgrade
+    the live template reads a ``secretKeyRef``, but the superseded ReplicaSets
+    (scaled to 0, kept as rollout history) and the DaemonSets' older
+    ControllerRevisions keep the old template, for ``revisionHistoryLimit``
+    upgrades. This removes those, in ``namespace`` only.
+
+    Never the object a workload is using: a ReplicaSet with replicas, or the
+    Deployment's current revision; a DaemonSet's highest-revision
+    ControllerRevision, or a StatefulSet's current / update revision. If the
+    current one still carries a literal the rollout has not finished, so it is
+    skipped and the next call tries again.
+
+    Returns ``([(kind, name, env_names)] deleted, error)``. One list per kind,
+    filtered here, deleted by name; nothing deleted on a fresh install."""
+    ns = quote(namespace)
+    rss, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/replicasets")
+    if rss is None:
+        return [], err
+    deployments, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/deployments")
+    if deployments is None:
+        return [], err
+    revisions, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/controllerrevisions")
+    if revisions is None:
+        return [], err
+
+    dep_rev = {
+        (d.get("metadata") or {}).get("name"): ((d.get("metadata") or {}).get("annotations") or {})
+        .get("deployment.kubernetes.io/revision")
+        for d in deployments
+    }
+    victims: list[tuple[str, str, list[str]]] = []
+    for rs in rss:
+        meta = rs.get("metadata") or {}
+        envs = _literal_agent_key_envs(
+            ((rs.get("spec") or {}).get("template") or {}).get("spec") or {}
+        )
+        if not envs:
+            continue
+        in_use = (
+            int((rs.get("spec") or {}).get("replicas") or 0) > 0
+            or int((rs.get("status") or {}).get("replicas") or 0) > 0
+        )
+        owner = _owner(meta, "Deployment")
+        current = dep_rev.get(owner)
+        rev = (meta.get("annotations") or {}).get("deployment.kubernetes.io/revision")
+        if in_use or (current is not None and current == rev):
+            continue
+        victims.append(("replicaset", str(meta.get("name") or ""), envs))
+
+    ds_top: dict[str, int] = {}
+    for cr in revisions:
+        owner = _owner(cr.get("metadata") or {}, "DaemonSet")
+        if owner:
+            ds_top[owner] = max(ds_top.get(owner, 0), int(cr.get("revision") or 0))
+    sts_current: dict[str, set[str]] = {}
+    sts, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/statefulsets")
+    if sts is None:
+        return [], err
+    for s in sts:
+        st = s.get("status") or {}
+        sts_current[str((s.get("metadata") or {}).get("name") or "")] = {
+            str(st.get("updateRevision") or ""),
+            str(st.get("currentRevision") or ""),
+        }
+    for cr in revisions:
+        meta = cr.get("metadata") or {}
+        pod_spec = ((((cr.get("data") or {}).get("spec") or {}).get("template") or {}).get("spec")) or {}
+        envs = _literal_agent_key_envs(pod_spec)
+        if not envs:
+            continue
+        name = str(meta.get("name") or "")
+        ds = _owner(meta, "DaemonSet")
+        st_owner = _owner(meta, "StatefulSet")
+        if ds and int(cr.get("revision") or 0) >= ds_top.get(ds, 0):
+            continue
+        if st_owner and name in sts_current.get(st_owner, set()):
+            continue
+        if not ds and not st_owner:
+            continue
+        victims.append(("controllerrevision", name, envs))
+
+    deleted: list[tuple[str, str, list[str]]] = []
+    for kind, name, envs in victims:
+        path = f"/apis/apps/v1/namespaces/{ns}/{kind}s/{quote(name)}"
+        try:
+            status, resp = _request("DELETE", path)
+        except (RuntimeError, OSError) as exc:
+            return deleted, str(exc)
+        if status in (200, 202, 404):
+            deleted.append((kind, name, envs))
+        else:
+            return deleted, f"kubeapi status {status} deleting {kind} {name}"
+    return deleted, None
 
 
 def count_nodes(timeout: float = 5.0) -> tuple[int, int, str | None]:
@@ -3293,6 +5145,33 @@ def _merge_patch(target: Any, patch: Any) -> Any:
     return merged
 
 
+def _coredns_rollout_settled(dep: dict) -> bool:
+    """PURE (#5582): whether every CoreDNS pod runs the Deployment's current
+    template, and one of them answers when more than one is wanted.
+
+    The other half of #750's question. A rollout that cannot finish on one node
+    always has a pod of an OLDER template (the one that holds the node), so
+    ``updatedReplicas`` is below ``replicas``. With one replica wanted and
+    none of an older template there is nothing to heal, ready or not: the pod
+    is starting, after a reboot say. A status that is missing, unreadable or
+    older than the spec settles nothing."""
+    status = dep.get("status")
+    if not isinstance(status, dict):
+        return False
+    try:
+        generation = int((dep.get("metadata") or {}).get("generation") or 0)
+        observed = int(status.get("observedGeneration") or 0)
+        pods = int(status.get("replicas") or 0)
+        updated = int(status.get("updatedReplicas") or 0)
+        ready = int(status.get("readyReplicas") or 0)
+        wanted = int((dep.get("spec") or {}).get("replicas") or 0)
+    except (TypeError, ValueError):
+        return False
+    if generation < 1 or observed < generation or updated != pods:
+        return False
+    return wanted <= 1 or ready >= 1
+
+
 def ensure_coredns_ha() -> tuple[bool, str | None]:
     """Match the k3s-bundled CoreDNS to the cluster's NODE COUNT — returns
     (changed, error); ``(False, None)`` means converged or deferred.
@@ -3363,6 +5242,19 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
     many hostname domains exist, and they survive NotReady, so a node
     *outage* cannot scale cluster DNS down at the moment #590 needs it up.
 
+    #5582 — a demote to one node keeps the template it finds. Putting the
+    stock one back is a rollout, and it replaced the only CoreDNS pod the last
+    node has: for the seconds until its successor was up nothing on the node
+    resolved a name, in the same minute in which the api and Postgres were
+    being sized down. The required spread costs a lone pod nothing (there is
+    no second pod for it to repel), and at one replica a later rollout cannot
+    deadlock on it, because ``maxUnavailable: 1`` then lets the old pod go
+    first. So once every pod runs the HA template and one answers
+    (``_coredns_rollout_settled``), only ``replicas`` changes, and promoting
+    again only scales. #750's stuck rollout has a pod of an older template by
+    definition and still goes back to stock, as does any template this build
+    does not send.
+
     Consequences worth knowing:
 
     * A fresh single-node install is now a total no-op. Stock already *is*
@@ -3426,7 +5318,15 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
     # "not what we send", and all get repaired. Tolerations we do not manage
     # ride along in ``keep``, so this never fights another controller.
     keep = [t for t in tolerations if t.get("key") not in _FAST_EVICT_KEYS]
-    if want_ha:
+    # #5582 — the last node of a demote: its pod already runs the HA template,
+    # so leave that alone and change the replica count only.
+    keep_spread = (
+        not want_ha
+        and keep == tolerations
+        and affinity.get("podAntiAffinity") == _COREDNS_SPREAD["podAntiAffinity"]
+        and _coredns_rollout_settled(dep)
+    )
+    if want_ha or keep_spread:
         affinity_patch: Any = _COREDNS_SPREAD
     elif set(affinity) <= {"podAntiAffinity"}:
         # ``null`` DELETES the key under a JSON merge-patch, restoring the
@@ -3458,6 +5358,21 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
     )
 
     if current_replicas == desired and not rewrites_template:
+        return False, None
+
+    ready = int((dep.get("status") or {}).get("readyReplicas") or 0) if keep_spread else 0
+    if ready > registered:
+        # #5582 — more DNS pods read ready than there are nodes, so some of
+        # them belong to a node that is gone: they keep their last status until
+        # Kubernetes collects them, about a minute after the Node. Kubernetes
+        # picks which ready pod a scale-down deletes, and it could pick the one
+        # on this node and keep one of theirs. Wait for the next heartbeat.
+        log.info(
+            "supervisor.k8s_api.coredns_scale_deferred",
+            registered_nodes=registered,
+            ready_pods=ready,
+            desired_replicas=desired,
+        )
         return False, None
 
     if rewrites_template and schedulable < desired:
@@ -3503,7 +5418,7 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
             "supervisor.k8s_api.coredns_reconciled",
             registered_nodes=registered,
             replicas=desired,
-            shape="ha" if want_ha else "stock",
+            shape="ha" if want_ha else "kept" if keep_spread else "stock",
         )
         return True, None
     return False, f"kubeapi status {status}: {resp[:200]!r}"
@@ -3585,6 +5500,10 @@ _CNPG_OPERATOR_SPREAD_TERM = {
 #: Two replicas plus the surge pod a pod-template rollout adds while the old
 #: pods still hold their nodes.
 _CNPG_OPERATOR_REQUIRED_MIN_NODES = 3
+#: #5682: how many old operator pods a rollout may stop at once below three
+#: nodes. The Deployment's default 25% rounds down to zero of two, and even
+#: one is not enough when the only Ready pod is the one in the way.
+_CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE = "100%"
 
 
 def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
@@ -3617,9 +5536,26 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
       without one. While fewer than three nodes are Ready and uncordoned the
       change is deferred to a later heartbeat, as ``ensure_coredns_ha``
       defers its own.
-    * **fewer**: the term is removed, which is the chart's own template.
-      Never deferred: a preferred-only rollout can always place its surge
-      pod.
+    * **fewer**: the term is removed, which is the chart's own template,
+      and in the same patch the Deployment may stop both old pods at once
+      (``maxUnavailable: 100%``). Never deferred.
+
+    #5682: removing the term starts a rollout too, and the pods it replaces
+    still carry the required term. A required term also keeps every new
+    operator pod off the node its pod runs on, so after a demote to one
+    node the surge pod is refused there, while ``maxUnavailable`` 25%
+    (zero of two) keeps the old pod until a new one is Ready: one pod
+    Running, two Pending, for good. With 100% the Deployment stops the old
+    pods first and the new ones start on whatever nodes remain: a few
+    seconds without an operator on a cluster that has no standby to promote
+    anyway. Below three nodes the reconciler keeps that value (it also frees
+    a rollout an older supervisor left stuck, and it is not part of the pod
+    template, so setting it restarts nothing). From three nodes it puts the
+    Deployment's own default back in the patch that adds the term, so that
+    rollout and every later one keep an operator running throughout: the
+    deferral below guarantees the surge pod a free node. Only the value set
+    here is taken back; a strategy of ``Recreate`` already stops the old
+    pods first and is left alone.
 
     Registered Node objects, not ``control_plane_size``, for the reasons
     ``ensure_coredns_ha`` gives: they are the hostname domains that exist, and
@@ -3627,7 +5563,9 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
     it matters.
 
     The patch is a JSON merge-patch that carries only
-    ``requiredDuringSchedulingIgnoredDuringExecution``. The chart's preferred
+    ``requiredDuringSchedulingIgnoredDuringExecution`` and
+    ``strategy.rollingUpdate.maxUnavailable``, each only when it differs.
+    The chart's preferred
     term and every other field stay exactly as Helm rendered them, so a later
     helm upgrade of spatium-bootstrap (a slot upgrade) has nothing of its own
     to revert: a three-way merge leaves a field the chart has never set. If a
@@ -3657,14 +5595,30 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
         return False, "unparseable cnpg operator deployment"
     if not isinstance(dep, dict):
         return False, "unparseable cnpg operator deployment"
-    tmpl_spec = ((dep.get("spec") or {}).get("template") or {}).get("spec") or {}
+    dep_spec = dep.get("spec") or {}
+    tmpl_spec = (dep_spec.get("template") or {}).get("spec") or {}
     anti = (tmpl_spec.get("affinity") or {}).get("podAntiAffinity") or {}
     current = anti.get("requiredDuringSchedulingIgnoredDuringExecution")
+    strategy = dep_spec.get("strategy") or {}
+    max_unavailable = (strategy.get("rollingUpdate") or {}).get("maxUnavailable")
 
     desired = [_CNPG_OPERATOR_SPREAD_TERM] if want_required else None
-    if (current or None) == desired:
+    term_ok = (current or None) == desired
+    if strategy.get("type") == "Recreate":
+        # Stops every old pod before it starts a new one already, and the
+        # API refuses a rollingUpdate block next to it.
+        strategy_ok = True
+    elif want_required:
+        strategy_ok = max_unavailable != _CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE
+    else:
+        strategy_ok = max_unavailable == _CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE
+    if term_ok and strategy_ok:
         return False, None
-    if want_required and schedulable < _CNPG_OPERATOR_REQUIRED_MIN_NODES:
+    if (
+        want_required
+        and not term_ok
+        and schedulable < _CNPG_OPERATOR_REQUIRED_MIN_NODES
+    ):
         log.info(
             "supervisor.k8s_api.cnpg_operator_spread_deferred",
             registered_nodes=registered,
@@ -3673,22 +5627,28 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
         return False, None
 
     # ``null`` deletes the key under a JSON merge-patch, restoring the chart's
-    # template; a list replaces the key whole.
-    payload = json.dumps(
-        {
+    # template (the term) or the Deployment's default (maxUnavailable 25%); a
+    # list replaces the key whole.
+    patch_spec: dict[str, Any] = {}
+    if not strategy_ok:
+        patch_spec["strategy"] = {
+            "rollingUpdate": {
+                "maxUnavailable": (
+                    None if want_required else _CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE
+                )
+            }
+        }
+    if not term_ok:
+        patch_spec["template"] = {
             "spec": {
-                "template": {
-                    "spec": {
-                        "affinity": {
-                            "podAntiAffinity": {
-                                "requiredDuringSchedulingIgnoredDuringExecution": desired
-                            }
-                        }
+                "affinity": {
+                    "podAntiAffinity": {
+                        "requiredDuringSchedulingIgnoredDuringExecution": desired
                     }
                 }
             }
         }
-    ).encode("utf-8")
+    payload = json.dumps({"spec": patch_spec}).encode("utf-8")
     try:
         status, resp = _request(
             "PATCH",
@@ -3703,9 +5663,218 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
             "supervisor.k8s_api.cnpg_operator_spread_reconciled",
             registered_nodes=registered,
             shape="required" if want_required else "chart",
+            template_changed=not term_ok,
+            max_unavailable=(
+                (None if want_required else _CNPG_OPERATOR_SMALL_MAX_UNAVAILABLE)
+                if not strategy_ok
+                else max_unavailable
+            ),
         )
         return True, None
     return False, f"kubeapi status {status}: {resp[:200]!r}"
+
+
+_UNCHANGED: Any = object()
+
+
+def _shrunk_synchronous(current_sync: Any, instances: int) -> Any:
+    """PURE (#1261): the merge-patch value for ``spec.postgresql.synchronous``
+    when the Cluster shrinks to ``instances``. ``None`` removes the block
+    (below two instances), ``{"number": n}`` lowers it, ``_UNCHANGED`` leaves
+    it (no block, or one the webhook already accepts)."""
+    if not isinstance(current_sync, dict) or not current_sync:
+        return _UNCHANGED
+    if instances < 2:
+        return None
+    try:
+        number = int(current_sync.get("number") or 1)
+    except (TypeError, ValueError):
+        number = 1
+    if number >= instances:
+        return {"number": instances - 1}
+    return _UNCHANGED
+
+
+def lower_cnpg_synchronous(
+    target: int,
+    *,
+    cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+    namespace: str = "spatium",
+) -> tuple[bool, str | None]:
+    """Lower the Cluster's synchronous block for a control plane that is
+    shrinking to ``target`` members, as its OWN merge-patch (#1261).
+
+    ``patch_cnpg_instances`` lowers the block only in the patch that writes
+    the smaller ``instances``, and that patch comes after the leaving members
+    have gone: a demote's count drops when the leaver reports ``left``. In the
+    minutes between, the leavers' standbys no longer stream but CloudNativePG
+    still counts their pods ready, so the primary keeps ``synchronous_standby_names``
+    naming them and every commit waits (sign-in hangs, the heartbeat 503s) —
+    with ``preferred`` as well, whose fallback to asynchronous only follows
+    CNPG's own view of the standbys. The heartbeat therefore calls this as
+    soon as the backend names the target, before anything is drained or scaled.
+
+    Only the block changes (``instances`` is left, so the webhook's
+    ``number < instances`` always holds); no-op when there is no Cluster, no
+    block, a target not below the Cluster's current count, or a block that
+    already fits — so a repeat call writes nothing. Returns
+    ``(changed, error)``."""
+    if target < 1:
+        return False, "target < 1"
+    path = (
+        f"/apis/postgresql.cnpg.io/v1/namespaces/{quote(namespace)}"
+        f"/clusters/{quote(cluster_name)}"
+    )
+    try:
+        status, resp = _request("GET", path)
+    except (RuntimeError, OSError) as exc:
+        return False, str(exc)
+    if status == 404:
+        return False, None
+    if status != 200:
+        return False, f"kubeapi GET status {status}: {resp[:200]!r}"
+    try:
+        spec = json.loads(resp).get("spec", {}) or {}
+        current = spec.get("instances")
+        current_sync = (spec.get("postgresql") or {}).get("synchronous")
+    except (ValueError, TypeError, AttributeError):
+        return False, None
+    if not isinstance(current, int) or target >= current:
+        return False, None
+    sync_patch = _shrunk_synchronous(current_sync, target)
+    if sync_patch is _UNCHANGED:
+        return False, None
+    payload = json.dumps({"spec": {"postgresql": {"synchronous": sync_patch}}}).encode("utf-8")
+    try:
+        status, resp = _request(
+            "PATCH", path, body=payload, content_type="application/merge-patch+json"
+        )
+    except (RuntimeError, OSError) as exc:
+        return False, str(exc)
+    if status in (200, 201):
+        log.info(
+            "supervisor.k8s_api.cnpg_synchronous_lowered",
+            target=target,
+            number=None if sync_patch is None else sync_patch["number"],
+        )
+        return True, None
+    return False, f"kubeapi PATCH status {status}: {resp[:200]!r}"
+
+
+# #1261 — the lowering's retry within one heartbeat: the heartbeat that names
+# the target is the one that has to land it (once commits block, the next ones
+# 503 and the target never arrives again), so a transient failure (refused,
+# TLS, 5xx, the CNPG webhook not answering) is tried again after a backoff.
+_SYNC_LOWER_BACKOFF_S: tuple[float, ...] = (2.0, 4.0, 8.0)
+
+
+def _is_permanent_error(err: str) -> bool:
+    """A 4xx answer (a webhook refusal, RBAC, a bad request) is the same on
+    every try; only connection-level errors, 5xx, 408 and 429 are worth one."""
+    m = re.search(r"status (\d{3})", err)
+    if not m:
+        return False
+    code = int(m.group(1))
+    return 400 <= code < 500 and code not in (408, 429)
+
+
+def lower_cnpg_synchronous_with_retry(
+    target: int,
+    *,
+    sleep: Callable[[float], None] | None = None,
+    **kwargs: Any,
+) -> tuple[bool, str | None]:
+    """``lower_cnpg_synchronous``, retried on an error: up to
+    ``len(_SYNC_LOWER_BACKOFF_S) + 1`` tries over about 14 s plus the calls'
+    own time, then it gives up until the next heartbeat. A 4xx answer is not retried. Each failure is
+    logged once with its reason. ``(changed, error)`` of the last try."""
+    sleep = sleep or time.sleep
+    changed, err = lower_cnpg_synchronous(target, **kwargs)
+    for attempt, delay in enumerate(_SYNC_LOWER_BACKOFF_S, start=1):
+        if not err or _is_permanent_error(err):
+            break
+        log.warning(
+            "supervisor.k8s_api.cnpg_synchronous_lower_retry",
+            target=target,
+            attempt=attempt,
+            error=err,
+            retry_in_s=delay,
+        )
+        sleep(delay)
+        changed, err = lower_cnpg_synchronous(target, **kwargs)
+    return changed, err
+
+
+#: The label the read-write Service finds the primary's pod by, and its older
+#: name. CloudNativePG's operator writes both.
+_CNPG_INSTANCE_ROLE_LABELS = ("cnpg.io/instanceRole", "role")
+
+
+def cnpg_primary_must_move(
+    node_name: str,
+    *,
+    cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+    namespace: str = "spatium",
+) -> str:
+    """Why ``node_name``, a member told to leave, must not stop its k3s yet: the
+    Postgres primary does not run on a node that stays (#5582). ``""`` when it
+    does, and when nothing has to move (no Cluster, one instance, or one that
+    never had a primary).
+
+    A node stays when it is neither this one nor cordoned: a demote cordons the
+    nodes it takes out before it tells any of them. The move is over when the
+    Cluster names one primary (``currentPrimary`` is ``targetPrimary``) and that
+    pod carries the primary's role label. The label is the operator's last step
+    and the ``-rw`` Service follows it, so an operator lost or held up before it
+    leaves a promoted primary that no client reaches. The other instances' health
+    is not asked.
+
+    Reads only (#1005). What cannot be read is a reason to wait too: the caller
+    bounds the wait (``heartbeat._LeavePrimaryGate``)."""
+    cluster_path = (
+        f"/apis/postgresql.cnpg.io/v1/namespaces/{quote(namespace)}"
+        f"/clusters/{quote(cluster_name)}"
+    )
+    pods = f"/api/v1/namespaces/{quote(namespace)}/pods"
+    try:
+        status, resp = _request("GET", cluster_path)
+        if status == 404:
+            return ""
+        if status != 200:
+            return f"the Cluster reads kubeapi status {status}"
+        cluster = json.loads(resp)
+        instances = (cluster.get("spec") or {}).get("instances")
+        cr_status = cluster.get("status") or {}
+        primary = str(cr_status.get("currentPrimary") or "")
+        target = str(cr_status.get("targetPrimary") or "")
+        if not isinstance(instances, int) or instances < 2 or not primary:
+            return ""
+        if primary != target:
+            return f"the primary is moving from {primary} to {target or 'no one yet'}"
+
+        status, resp = _request("GET", f"{pods}/{quote(primary)}")
+        if status != 200:
+            return f"the primary's pod {primary} reads kubeapi status {status}"
+        pod = json.loads(resp)
+        host = str((pod.get("spec") or {}).get("nodeName") or "")
+        if not host:
+            return f"the primary's pod {primary} has no node"
+        if host == node_name:
+            return f"the primary {primary} runs on this node"
+
+        status, resp = _request("GET", f"/api/v1/nodes/{quote(host)}")
+        if status != 200:
+            return f"the primary's node {host} reads kubeapi status {status}"
+        if (json.loads(resp).get("spec") or {}).get("unschedulable"):
+            return f"the primary {primary} runs on {host}, which is cordoned"
+    except (RuntimeError, OSError) as exc:
+        return f"the kubeapi does not answer: {exc}"
+    except (ValueError, AttributeError, TypeError):
+        return "the kubeapi gave an answer that cannot be read"
+    labels = (pod.get("metadata") or {}).get("labels") or {}
+    if "primary" not in (labels.get(name) for name in _CNPG_INSTANCE_ROLE_LABELS):
+        return f"{primary} does not carry the primary's role label yet"
+    return ""
 
 
 @dataclass
@@ -3745,6 +5914,28 @@ class CnpgScale:
         if self.current is not None:
             return self.current
         return None if self.error else requested
+
+
+def _one_node_runs_the_primary(primary: str, namespace: str) -> bool:
+    """#6269 — True when this cluster is a single node and ``primary`` is Ready
+    on it. With one instance per node, no other instance can then run at all.
+    False whenever that cannot be read."""
+    try:
+        nodes = _get_items("/api/v1/nodes")
+        if len(nodes) != 1:
+            return False
+        status, resp = _request(
+            "GET", f"/api/v1/namespaces/{quote(namespace)}/pods/{quote(primary)}"
+        )
+        if status != 200:
+            return False
+        pod = json.loads(resp)
+        return (
+            _is_ready_instance(pod)
+            and (pod.get("spec") or {}).get("nodeName") == nodes[0]["metadata"]["name"]
+        )
+    except (RuntimeError, OSError, ValueError, KeyError, AttributeError):
+        return False
 
 
 def patch_cnpg_instances(
@@ -3820,6 +6011,13 @@ def patch_cnpg_instances(
     reporting), and then the smaller spec is what stops it re-creating them
     on the nodes that are left.
 
+    #6269 — the same is lifted, with nobody saying so, for a scale-down to ONE
+    instance on a cluster that is ONE node with the primary Ready on it. That
+    needs no memory of who left: a restore of a larger control plane's backup,
+    or a Replace on an earlier release, leaves a Cluster asking for copies that
+    have no node, and no eviction is left to announce them. A node that only
+    reboots or is cut off is still a node, so this never applies then.
+
     Note the affinity patch can strand an instance whose PVC is already
     bound to a node that now hosts another instance — it goes Pending until
     the operator deletes that REPLICA's PVC (never the primary's) and lets
@@ -3850,6 +6048,7 @@ def patch_cnpg_instances(
     if status != 200:
         return CnpgScale(error=f"kubeapi GET status {status}: {resp[:200]!r}")
     ready = reported = None
+    primary = target_primary = ""
     try:
         doc = json.loads(resp)
         spec = doc.get("spec", {}) or {}
@@ -3857,13 +6056,16 @@ def patch_cnpg_instances(
         current_affinity = spec.get("affinity", {}) or {}
         current_aa = current_affinity.get("podAntiAffinityType")
         current_enabled = current_affinity.get("enablePodAntiAffinity")
+        current_sync = (spec.get("postgresql") or {}).get("synchronous")
         cr_status = doc.get("status") or {}
         ready_raw = cr_status.get("readyInstances")
         reported_raw = cr_status.get("instances")
         ready = int(ready_raw) if ready_raw is not None else None
         reported = int(reported_raw) if reported_raw is not None else None
+        primary = str(cr_status.get("currentPrimary") or "")
+        target_primary = str(cr_status.get("targetPrimary") or "")
     except (ValueError, TypeError, AttributeError):
-        current = current_aa = current_enabled = None
+        current = current_aa = current_enabled = current_sync = None
     size_change = current != instances
     affinity_change = not (current_aa == pod_anti_affinity_type and current_enabled is True)
     deferred = ""
@@ -3872,7 +6074,15 @@ def patch_cnpg_instances(
             deferred = hold_reason or "scale-down held by the caller"
         elif ready is None or reported is None:
             deferred = "the Cluster reports no readiness yet"
-        elif ready < reported and not (shrink_past_unready and instances >= ready):
+        elif ready < reported and not (
+            (shrink_past_unready and instances >= ready)
+            or (
+                instances == ready == 1
+                and primary
+                and primary == target_primary
+                and _one_node_runs_the_primary(primary, namespace)
+            )
+        ):
             deferred = f"readyInstances {ready} < instances {reported}"
     result = CnpgScale(current=current if isinstance(current, int) else None,
                        ready=ready, reported=reported, deferred=deferred)
@@ -3889,6 +6099,17 @@ def patch_cnpg_instances(
     }
     if not deferred:
         spec_patch["instances"] = instances
+        if size_change and isinstance(current, int) and instances < current:
+            # #1261 — CloudNativePG's webhook refuses a Cluster whose
+            # ``synchronous.number`` is not below ``instances``, so a shrink
+            # that leaves the block as it was is refused for good (and with
+            # ``required`` every commit then waits on a standby that is gone).
+            # Lower it in the SAME patch: removed at one instance, held to
+            # ``instances - 1`` otherwise. The chart renders the same
+            # clamp (``postgres_synchronous_values``) afterwards.
+            sync_patch = _shrunk_synchronous(current_sync, instances)
+            if sync_patch is not _UNCHANGED:
+                spec_patch["postgresql"] = {"synchronous": sync_patch}
     payload = json.dumps({"spec": spec_patch}).encode("utf-8")
     try:
         status, resp = _request(
@@ -3920,7 +6141,12 @@ __all__ = [
     "delete_helmchart",
     "delete_node",
     "get_config",
+    "current_token",
+    "lower_cnpg_synchronous",
+    "lower_cnpg_synchronous_with_retry",
+    "rotated_token_after_401",
     "patch_cnpg_instances",
     "patch_node_labels",
+    "publish_cluster_peers",
     "list_pods",
 ]

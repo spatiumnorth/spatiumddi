@@ -15,6 +15,8 @@ const BUILTIN_ROLE_TYPES = [
   "dicom_ae",
   "dnsbl",
   "e911_location",
+  "icon",
+  "lorawan_gateway",
   "manage_asns",
   "manage_domains",
   "manage_block_sync",
@@ -61,6 +63,8 @@ describe("GRANT_RESOURCE_TYPES", () => {
     // match, so a grant on `asn` or `domain` reads nothing.
     expect(offered.has("asn")).toBe(false);
     expect(offered.has("domain")).toBe(false);
+    // Every Looking Glass route checks bgp_lg_peer, collectors included (#6523).
+    expect(offered.has("looking_glass_collector")).toBe(false);
   });
 
   it("has no duplicates", () => {

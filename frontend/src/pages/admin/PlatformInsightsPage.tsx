@@ -1,4 +1,6 @@
 import { countNoun } from "@/lib/count-noun";
+import { passRate, passRateText } from "@/lib/conformity";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -496,7 +498,7 @@ function ContainersPanel() {
     queryKey: ["container-stats", prefix, includeStopped],
     queryFn: () =>
       containersApi.stats({ prefix, include_stopped: includeStopped }),
-    refetchInterval: 5_000,
+    refetchInterval: pollUnlessRefused(5_000),
     // No operator-facing Docker socket on the k3s appliance — don't poll it;
     // we point at Appliance → Pods instead (below). Also skipped once the
     // backends probe says there is no docker socket (#3761).
@@ -728,8 +730,9 @@ export function PlatformInsightsPage() {
         </div>
 
         <div className="border-b">
-          <div className="flex gap-1">
+          <div className="flex gap-1" {...tabListProps("Insights sections")}>
             <button
+              {...tabButtonProps(tab === "postgres")}
               onClick={() => setTab("postgres")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -742,6 +745,7 @@ export function PlatformInsightsPage() {
               Postgres
             </button>
             <button
+              {...tabButtonProps(tab === "redis")}
               onClick={() => setTab("redis")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -754,6 +758,7 @@ export function PlatformInsightsPage() {
               Redis
             </button>
             <button
+              {...tabButtonProps(tab === "containers")}
               onClick={() => setTab("containers")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -766,6 +771,7 @@ export function PlatformInsightsPage() {
               Containers
             </button>
             <button
+              {...tabButtonProps(tab === "services")}
               onClick={() => setTab("services")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -778,6 +784,7 @@ export function PlatformInsightsPage() {
               Services
             </button>
             <button
+              {...tabButtonProps(tab === "conformity")}
               onClick={() => setTab("conformity")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -790,6 +797,7 @@ export function PlatformInsightsPage() {
               Conformity
             </button>
             <button
+              {...tabButtonProps(tab === "copilot")}
               onClick={() => setTab("copilot")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -1082,13 +1090,6 @@ function ConformityPanel() {
       ) : (
         <div className="mt-3 grid gap-2 md:grid-cols-2 xl:grid-cols-4">
           {summary.frameworks.map((fw) => {
-            const fwTotal =
-              fw.pass_count +
-              fw.warn_count +
-              fw.fail_count +
-              fw.not_applicable_count;
-            const passPct =
-              fwTotal > 0 ? Math.round((fw.pass_count / fwTotal) * 100) : 0;
             return (
               <div
                 key={fw.framework}
@@ -1100,7 +1101,7 @@ function ConformityPanel() {
                   {countNoun(fw.policies_total, "policy", "policies")} enabled
                 </p>
                 <p className="mt-1 text-lg font-bold tabular-nums">
-                  {passPct}%
+                  {passRateText(passRate(fw))}
                 </p>
                 <p className="text-[11px] text-muted-foreground">
                   <span className="text-emerald-600 dark:text-emerald-400">
@@ -1113,7 +1114,8 @@ function ConformityPanel() {
                   ·{" "}
                   <span className="text-red-600 dark:text-red-400">
                     {fw.fail_count} fail
-                  </span>
+                  </span>{" "}
+                  · <span>{fw.not_applicable_count} n/a</span>
                 </p>
               </div>
             );

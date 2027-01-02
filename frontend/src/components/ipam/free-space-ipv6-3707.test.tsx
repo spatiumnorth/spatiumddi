@@ -72,7 +72,7 @@ describe("IPv6 allocation map (#3707)", () => {
     await waitFor(() =>
       expect(screen.getByLabelText(/fd71:a7:0:8000::\/49/)).toBeTruthy(),
     );
-    expect(screen.queryByText("No allocation data")).toBeNull();
+    expect(screen.queryByText("No free space")).toBeNull();
     const el = screen.getByLabelText(/fd71:a7:0:8000::\/49/) as HTMLElement;
     expect(el.style.left).toBe("50%");
     expect(el.style.width).toBe("50%");

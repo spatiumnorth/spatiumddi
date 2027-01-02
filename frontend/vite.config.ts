@@ -3,19 +3,9 @@ import { fileURLToPath } from "url";
 import { defineConfig } from "vitest/config";
 import type { Plugin } from "vite";
 import react from "@vitejs/plugin-react";
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from "fs";
+import { copyFileSync, existsSync, mkdirSync } from "fs";
 import license, { type Dependency } from "rollup-plugin-license";
-
-const pkg = JSON.parse(
-  readFileSync(new URL("./package.json", import.meta.url), "utf-8"),
-) as {
-  version: string;
-};
-
-// Prefer the release-workflow stamp (VITE_APP_VERSION build arg) over
-// the value baked into package.json — package.json is a convenience
-// default for local `npm run dev`, not the release source of truth.
-const appVersion = process.env.VITE_APP_VERSION || pkg.version;
+import { mdiVirtual } from "./vite-plugin-mdi.ts";
 
 // #2895 — the legal files the About page shows: NOTICE, LICENSE and the npm
 // notice list. They are written to ``dist-legal/``, deliberately OUTSIDE
@@ -129,6 +119,8 @@ function thirdPartyText(dependencies: Dependency[]): string {
 export default defineConfig({
   plugins: [
     react(),
+    // #5022 - virtual modules for the lazy Material Design Icons set.
+    mdiVirtual(),
     // #2895 — Vite strips licence comments from the minified bundle, so
     // MIT / BSD / ISC notices stop travelling with the copies we serve.
     // This lists exactly the packages that ended up in the bundle (not
@@ -155,9 +147,6 @@ export default defineConfig({
     }),
     legalFiles(),
   ],
-  define: {
-    __APP_VERSION__: JSON.stringify(appVersion),
-  },
   // #996 — component tests need a DOM. The pre-existing suites
   // (``lib/enrolment``, ``lib/qr``) are pure logic and ran happily under
   // vitest's default ``node`` environment; ``HeaderMenu`` is a keyboard-

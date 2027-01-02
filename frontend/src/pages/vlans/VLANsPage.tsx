@@ -24,8 +24,9 @@ import {
   type SubnetRole,
   formatApiError,
 } from "@/lib/api";
-import { ResizablePane } from "@/components/ui/resizable-pane";
+import { ResizablePane, useFoldingPane } from "@/components/ui/resizable-pane";
 import { copyToClipboard } from "@/lib/clipboard";
+import { breakLongWords } from "@/lib/longWords";
 import { cn, zebraBodyCls } from "@/lib/utils";
 
 /** Small pill rendering for ``Subnet.subnet_role`` (issue #112 phase
@@ -113,10 +114,37 @@ export function VLANsPage() {
     });
   }
 
+  // #6207 — below md the tree folds behind a button naming the selection.
+  // The VLAN's tag comes from the same list its router's tree row reads.
+  const vlanRouterId =
+    selection?.kind === "vlan" ? selection.routerId : undefined;
+  const { data: selectedRouterVlans } = useQuery({
+    queryKey: ["vlans", vlanRouterId],
+    queryFn: () => vlansApi.listVlans(vlanRouterId!),
+    enabled: !!vlanRouterId,
+  });
+  const selectedVlan =
+    selection?.kind === "vlan"
+      ? selectedRouterVlans?.find((v) => v.id === selection.id)
+      : undefined;
+  const fold = useFoldingPane(
+    selectedVlan
+      ? `${selectedVlan.vlan_id} ${selectedVlan.name}`
+      : selection?.kind === "router"
+        ? (routers.find((r) => r.id === selection.id)?.name ?? null)
+        : null,
+  );
+  function pickFromTree(sel: Selection) {
+    setSelection(sel);
+    fold.pick();
+  }
+
   return (
-    <div className="flex h-[calc(100vh-3.5rem)]">
+    <div className="flex h-[calc(100vh-3.5rem)] max-md:flex-col">
       {/* Sidebar */}
       <ResizablePane
+        fold={fold}
+        foldName={selection?.kind === "vlan" ? "VLAN" : "Router"}
         storageKey="vlans"
         defaultWidth={288}
         label="Resize routers tree"
@@ -172,14 +200,20 @@ export function VLANsPage() {
               expanded={expanded.has(r.id)}
               selection={selection}
               onToggle={() => toggleExpand(r.id)}
-              onSelect={setSelection}
+              onSelect={pickFromTree}
             />
           ))}
         </div>
       </ResizablePane>
 
       {/* Main detail */}
-      <main className="flex-1 overflow-y-auto p-6">
+      <main
+        {...fold.detailProps}
+        className={cn(
+          "flex-1 overflow-y-auto p-6 max-md:p-4",
+          fold.detailClassName,
+        )}
+      >
         {selection === null && (
           <div className="flex flex-col items-center justify-center h-full text-muted-foreground">
             <RouterIcon className="h-12 w-12 mb-2 opacity-40" />
@@ -226,7 +260,7 @@ function RouterSidebarItem({
   onToggle: () => void;
   onSelect: (s: Selection) => void;
 }) {
-  const { data: vlans = [] } = useQuery({
+  const { data: vlans = [], error: vlansError } = useQuery({
     queryKey: ["vlans", router.id],
     queryFn: () => vlansApi.listVlans(router.id),
     enabled: expanded,
@@ -267,7 +301,9 @@ function RouterSidebarItem({
         <div className="ml-5 border-l pl-2 mt-0.5 space-y-0.5">
           {vlans.length === 0 && (
             <p className="text-[11px] text-muted-foreground italic py-1">
-              No VLANs
+              <ListEmpty error={vlansError} what="the VLANs">
+                No VLANs
+              </ListEmpty>
             </p>
           )}
           {vlans.map((v) => {
@@ -327,7 +363,7 @@ function RouterDetail({
     queryKey: ["vlans", "router", routerId],
     queryFn: () => vlansApi.getRouter(routerId),
   });
-  const { data: vlans = [] } = useQuery({
+  const { data: vlans = [], error: vlansError } = useQuery({
     queryKey: ["vlans", routerId],
     queryFn: () => vlansApi.listVlans(routerId),
   });
@@ -457,7 +493,9 @@ function RouterDetail({
                     colSpan={4}
                     className="px-3 py-3 text-center text-muted-foreground italic"
                   >
-                    No VLANs yet.
+                    <ListEmpty error={vlansError} what="the VLANs">
+                      No VLANs yet.
+                    </ListEmpty>
                   </td>
                 </tr>
               )}
@@ -585,8 +623,15 @@ function VLANRow({ vlan, onClick }: { vlan: VLAN; onClick: () => void }) {
           className="border-t cursor-pointer hover:bg-muted/40"
         >
           <td className="px-3 py-1.5 font-mono">{vlan.vlan_id}</td>
-          <td className="px-3 py-1.5">{vlan.name}</td>
-          <td className="px-3 py-1.5 text-muted-foreground">
+          <td className={cn("px-3 py-1.5", breakLongWords(vlan.name))}>
+            {vlan.name}
+          </td>
+          <td
+            className={cn(
+              "px-3 py-1.5 text-muted-foreground",
+              breakLongWords(vlan.description),
+            )}
+          >
             {vlan.description || "—"}
           </td>
           <td className="px-3 py-1.5 text-right">{subnets.length}</td>
@@ -641,7 +686,7 @@ function VLANDetail({
     queryKey: ["vlans", "router", routerId],
     queryFn: () => vlansApi.getRouter(routerId),
   });
-  const { data: subnets = [] } = useQuery({
+  const { data: subnets = [], error: subnetsError } = useQuery({
     queryKey: ["subnets-by-vlan", vlanId],
     queryFn: () => ipamApi.listSubnets({ vlan_ref_id: vlanId }),
   });
@@ -722,14 +767,18 @@ function VLANDetail({
                     colSpan={4}
                     className="px-3 py-3 text-center text-muted-foreground italic"
                   >
-                    No subnets reference this VLAN.
+                    <ListEmpty error={subnetsError} what="the subnets">
+                      No subnets reference this VLAN.
+                    </ListEmpty>
                   </td>
                 </tr>
               )}
               {subnets.map((s: Subnet) => (
                 <tr key={s.id} className="border-t">
                   <td className="px-3 py-1.5 font-mono">{s.network}</td>
-                  <td className="px-3 py-1.5">{s.name || "—"}</td>
+                  <td className={cn("px-3 py-1.5", breakLongWords(s.name))}>
+                    {s.name || "—"}
+                  </td>
                   <td className="px-3 py-1.5">
                     <SubnetRoleChip role={s.subnet_role ?? null} />
                   </td>

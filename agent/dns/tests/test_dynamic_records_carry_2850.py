@@ -16,6 +16,8 @@ built image).
 
 from __future__ import annotations
 
+import errno
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -637,3 +639,166 @@ def test_a_type_with_a_hyphen_is_a_valid_sidecar_line(tmp_path: Path) -> None:
     sidecar = tmp_path / "z.db.owned"
     sidecar.write_text("+dyn.test. SOA\n+x.dyn.test. NSAP-PTR\n")
     assert _read_owned(sidecar) == {"dyn.test. SOA", "x.dyn.test. NSAP-PTR"}
+
+
+# ── #6445: a list that ends in half a line ──────────────────────────────────
+
+
+def _op(kind: str, name: str) -> dict[str, Any]:
+    record = {"name": name, "type": "A", "value": "192.0.2.3"}
+    return {"op": kind, "zone_name": ZONE, "record": record}
+
+
+def _render_after(
+    driver: Bind9Driver,
+    monkeypatch: pytest.MonkeyPatch,
+    live_file: Path,
+    records: list[tuple[str, str, str]],
+    holds: tuple[str, ...],
+    dumped: bool = False,
+) -> str:
+    """Boot on ``records`` while named holds www, ``holds`` and a DC's."""
+    state = NAMED_STATE + "".join(
+        f"{n}.dyn.test.\t300 IN A\t192.0.2.3\n" for n in holds
+    )
+    if dumped:
+        live_file.write_text(NAMED_DUMP)
+    live_file.with_name(live_file.name + ".jnl").write_bytes(b"journal")
+    monkeypatch.setattr(bind9.subprocess, "run", Named(state=state))
+    _boot(driver, monkeypatch)
+    driver.render(_bundle(records))
+    driver.swap_and_reload()
+    return live_file.read_text()
+
+
+WWW = [("www", "A", "192.0.2.1")]
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        b"+www.exa",  # a power cut in the owner
+        b"+",  # after the mark alone
+        b"-old.dyn.te",  # in the zone's own name
+        b"+x.dyn.test. AA",  # in the type: the half line reads as a record
+        b"\x00" * 12,  # NUL bytes where the data never reached the disk
+    ],
+)
+def test_a_record_noted_behind_half_a_line_can_be_deleted(
+    driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch, tail: bytes
+) -> None:
+    live_file = _previous_tree(driver, WWW)
+    sidecar = live_file.with_name(f"{ZONE}.db.owned")
+    sidecar.write_bytes(sidecar.read_bytes() + tail)
+
+    driver.note_record_op_applied(_op("create", "api"))
+    driver.note_record_op_applied(_op("create", "keep"))
+
+    # Still known to be damaged, after further appends.
+    assert _read_owned(sidecar, ORIGIN) is None
+    served = _render_after(driver, monkeypatch, live_file, WWW, ("api", "keep"))
+    assert "api.dyn.test." not in served
+    assert "keep.dyn.test." not in served
+    assert "dc01.dyn.test. 600 IN A 10.9.9.9" in served
+
+
+@pytest.mark.parametrize("emptied", [False, True])
+def test_a_damaged_list_after_named_rewrote_the_zone(
+    driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch, emptied: bool
+) -> None:
+    """A freeze writes named's dump over the render. The whole lines of the
+    list still tell the third party's dc01 from what was deleted; with none
+    left, nothing is carried."""
+    live_file = _previous_tree(driver, WWW)
+    sidecar = live_file.with_name(f"{ZONE}.db.owned")
+    sidecar.write_bytes(b"" if emptied else sidecar.read_bytes() + b"+www.exa")
+    driver.note_record_op_applied(_op("create", "api"))
+
+    served = _render_after(driver, monkeypatch, live_file, WWW, ("api",), dumped=True)
+    assert "api.dyn.test." not in served
+    assert ("dc01" in served) is not emptied
+
+
+def test_a_record_noted_in_an_emptied_list_is_not_the_whole_list(
+    driver: Bind9Driver,
+) -> None:
+    sidecar = _previous_tree(driver, WWW).with_name(f"{ZONE}.db.owned")
+    sidecar.write_bytes(b"")
+    driver.note_record_op_applied(_op("create", "api"))
+    assert _read_owned(sidecar, ORIGIN) is None
+
+
+def test_a_short_write_on_a_full_disk_is_marked_by_the_next_note(
+    driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_file = _previous_tree(driver, WWW)
+    sidecar = live_file.with_name(f"{ZONE}.db.owned")
+    real_fsync = os.fsync
+
+    def full_disk(fd: int) -> None:
+        # Only part of the line reached the disk before it filled.
+        os.ftruncate(fd, os.fstat(fd).st_size - 6)
+        real_fsync(fd)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(bind9.os, "fsync", full_disk)
+    driver.note_record_op_applied(_op("create", "lost"))
+    monkeypatch.setattr(bind9.os, "fsync", real_fsync)
+    driver.note_record_op_applied(_op("create", "api"))
+
+    assert _read_owned(sidecar, ORIGIN) is None
+    served = _render_after(driver, monkeypatch, live_file, WWW, ("api",))
+    assert "api.dyn.test." not in served
+
+
+@pytest.mark.parametrize(
+    "glued",
+    [
+        "+www.exa+api.dyn.test. A",
+        "++api.dyn.test. A",
+        "+-api.dyn.test. A",
+        "+www.dyn.test.-api.dyn.test. A",
+        "+www.ex\x00\x00+api.dyn.test. A",
+        "+www.example.org. A",
+    ],
+)
+def test_a_list_glued_before_the_upgrade_reads_as_damaged(
+    tmp_path: Path, glued: str
+) -> None:
+    sidecar = tmp_path / "z.db.owned"
+    sidecar.write_text(f"+dyn.test. SOA\n{glued}\n")
+    assert _read_owned(sidecar, ORIGIN) is None
+
+
+def test_a_record_in_a_list_glued_before_the_upgrade_can_be_deleted(
+    driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live_file = _previous_tree(driver, WWW)
+    sidecar = live_file.with_name(f"{ZONE}.db.owned")
+    sidecar.write_text(sidecar.read_text() + "+www.exa+api.dyn.test. A\n")
+
+    served = _render_after(driver, monkeypatch, live_file, WWW, ("api",))
+    assert "api.dyn.test." not in served
+    assert "dc01.dyn.test. 600 IN A 10.9.9.9" in served
+
+
+def test_a_rendered_name_with_a_plus_is_no_damage(tmp_path: Path) -> None:
+    """A mirror of a third party's record may be spelled so."""
+    sidecar = tmp_path / "z.db.owned"
+    sidecar.write_text("+dyn.test. SOA\n+a+b.dyn.test. A\n")
+    known = {"a+b.dyn.test. A"}
+    assert _read_owned(sidecar, ORIGIN, known) == {"dyn.test. SOA", *known}
+
+
+@pytest.mark.parametrize("name", ["a+b", "-old"])
+def test_an_odd_name_the_render_held_can_still_be_deleted(
+    driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """A mirrored or older row can hold a name no new record may have. Gone
+    from the render, its line reads like a glued one: it stays the control
+    plane's all the same, after named has rewritten the zone too."""
+    live_file = _previous_tree(driver, [*WWW, (name, "A", "192.0.2.3")])
+
+    served = _render_after(driver, monkeypatch, live_file, WWW, (name,), dumped=True)
+    assert f"{name}.dyn.test." not in served
+    assert "dc01.dyn.test. 600 IN A 10.9.9.9" in served

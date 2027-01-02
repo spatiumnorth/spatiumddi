@@ -13,7 +13,7 @@ pushed vs errored?":
 Propose write (default-DISABLED per NN #13 — broad blast radius + an
 off-prem firewall/gateway write): the model surfaces a create as a
 propose→Apply card; the tool itself only persists a proposal. The real
-mutation lands only when a human clicks Apply, which routes through the
+mutation lands only when a human clicks Approve, which routes through the
 same ``create_network_block`` operation the REST endpoint uses (and its
 two-person approval gate when armed).
 """
@@ -60,8 +60,10 @@ class FindNetworkBlocksArgs(BaseModel):
         "detect→block loop (#601). Each row carries kind, value, reason, "
         "source (manual / new_device / rogue_dhcp), enabled state, optional "
         "expiry, and the per-target push status (pushed / pending / error) "
-        "on each armed OPNsense firewall / UniFi controller. Use for 'what's "
-        "blocked upstream?' or 'did the block for aa:bb:… land?'. Read-only."
+        "on each armed OPNsense firewall / UniFi controller. A push with "
+        "there_before was on the device before the block, so lifting the block "
+        "leaves it blocked there. Use for 'what's blocked upstream?' or 'did "
+        "the block for aa:bb:… land?'. Read-only."
     ),
     args_model=FindNetworkBlocksArgs,
     category="read",
@@ -114,6 +116,7 @@ async def find_network_blocks(
                         "target_id": str(p.target_id),
                         "push_status": p.push_status,
                         "last_error": p.last_error,
+                        "there_before": p.there_before,
                     }
                     for p in pushes.get(b.id, [])
                 ],
@@ -186,7 +189,7 @@ async def count_network_blocks(
         "(pushed as an L2 quarantine on armed UniFi controllers). Pass "
         "kind ('ip'|'mac'), value, and optional reason / description / "
         "source. The proposal must be applied by a human operator clicking "
-        "Apply; the real write routes through the create_network_block "
+        "Approve; the real write routes through the create_network_block "
         "operation (including its two-person approval gate when a policy "
         "matches). Default-disabled: enabling it lets the copilot stage "
         "firewall/gateway blocks (broad blast radius + off-prem write). "

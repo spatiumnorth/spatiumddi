@@ -1,0 +1,15 @@
+[Unit]
+Description=Renew this node's k3s certificates (issue #5368)
+Documentation=https://github.com/spatiumnorth/spatiumddi/issues/5368
+After=etc.mount local-fs.target
+Requires=etc.mount
+
+[Service]
+Type=oneshot
+# stop + rotate + start; each step is bounded inside the runner.
+TimeoutStartSec=900
+# GHSA-h2j9-qrg7-grfw — act only on a trigger written by root, the
+# supervisor or the api. See spatiumddi-trigger-guard.
+ExecCondition=/usr/local/bin/spatiumddi-trigger-guard /var/lib/spatiumddi/release-state/k3s-cert-rotate-pending
+ExecStart=/usr/local/bin/spatiumddi-k3s-cert-rotate
+# No Install section — only invoked by the matching .path unit.

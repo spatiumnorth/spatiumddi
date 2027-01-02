@@ -61,7 +61,8 @@ async def test_improving_reading_keeps_peak_and_shows_now(
     ev = (await _open_events(db_session, rule))[0]
     assert ev.severity == "warning" and ev.fired_at == fired_at
     assert "86%" in ev.message  # the peak survives
-    assert "[now: 82%" in ev.message
+    assert "[latest reading: /var on " in ev.message
+    assert " is 82% full" in ev.message.split("[latest reading: ")[1]
     assert len(sent) == 1  # a text change never re-notifies
 
 
@@ -77,7 +78,8 @@ async def test_worsening_at_the_same_severity_keeps_the_peak_and_shows_now(
     ev = (await _open_events(db_session, rule))[0]
     assert ev.severity == "warning"
     assert "84%" in ev.message  # still the message from when it fired
-    assert "[now: 86%" in ev.message
+    assert "[latest reading: /var on " in ev.message
+    assert " is 86% full" in ev.message.split("[latest reading: ")[1]
     assert len(sent) == 1
 
 
@@ -95,7 +97,8 @@ async def test_unchanged_reading_does_not_write_or_notify(
     assert (ev.message, dict(ev.last_observed_value or {})) == before
     assert not db_session.dirty
     assert len(sent) == 1
-    assert "[now: 82%" in ev.message
+    assert "[latest reading: /var on " in ev.message
+    assert " is 82% full" in ev.message.split("[latest reading: ")[1]
 
 
 async def test_severity_raise_still_notifies_with_the_new_message(

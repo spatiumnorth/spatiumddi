@@ -31,10 +31,12 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace, Subnet
 from app.models.panos import FirewallObject, PANOSFirewall
+from app.services.firewall_mirror import readable_ranges
 from app.services.integration_ownership import release_integration_rows
 from app.services.panos.client import PANOSClient, PANOSClientError
 
@@ -45,6 +47,21 @@ router = APIRouter(
 
 
 # ── Pydantic schemas ─────────────────────────────────────────────────
+
+
+def _clean_host(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("host is required")
+    if "://" in v:
+        v = v.split("://", 1)[1]
+    return v.rstrip("/")
+
+
+def _check_port(v: int) -> int:
+    if v < 1 or v > 65535:
+        raise ValueError("port must be in 1..65535")
+    return v
 
 
 class FirewallBase(BaseModel):
@@ -70,19 +87,12 @@ class FirewallBase(BaseModel):
     @field_validator("host")
     @classmethod
     def _strip_host(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("host is required")
-        if "://" in v:
-            v = v.split("://", 1)[1]
-        return v.rstrip("/")
+        return _clean_host(v)
 
     @field_validator("port")
     @classmethod
     def _valid_port(cls, v: int) -> int:
-        if v < 1 or v > 65535:
-            raise ValueError("port must be in 1..65535")
-        return v
+        return _check_port(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -128,6 +138,27 @@ class FirewallUpdate(BaseModel):
     mirror_interfaces: bool | None = None
     mirror_dhcp_leases: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(PANOSFirewall)
+
+    @field_validator("host")
+    @classmethod
+    def _strip_host_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_host(v)
+
+    @field_validator("port")
+    @classmethod
+    def _valid_port_update(cls, v: int | None) -> int | None:
+        return None if v is None else _check_port(v)
+
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _floor_interval(cls, v: int | None) -> int | None:
+        # Same floor as Create (#5384): an edit must not store an interval
+        # the create would refuse.
+        if v is not None and v < 30:
+            raise ValueError("sync_interval_seconds must be ≥ 30")
+        return v
 
     _check_api_key = field_validator("api_key")(header_secret)
 
@@ -216,6 +247,8 @@ class DriftReport(BaseModel):
     objects_unlinked: int  # firewall objects with a CIDR but no IPAM row
     subnets_uncovered: int  # in-space subnets with no matching firewall object
     subnets_uncovered_cidrs: list[str]
+    # True when some ranges are left out: the caller may not read the subnet.
+    subnet_ranges_withheld: bool = False
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -516,7 +549,7 @@ async def list_objects(
 
 
 @router.get("/firewalls/{firewall_id}/drift", response_model=DriftReport)
-async def drift_report(firewall_id: uuid.UUID, db: DB, _: CurrentUser) -> DriftReport:
+async def drift_report(firewall_id: uuid.UUID, db: DB, current_user: CurrentUser) -> DriftReport:
     """Two-way drift between the firewall's address objects and IPAM:
     objects that resolve to a CIDR/IP but link no IPAM row, and in-space
     subnets that no firewall object covers."""
@@ -561,13 +594,15 @@ async def drift_report(firewall_id: uuid.UUID, db: DB, _: CurrentUser) -> DriftR
             select(Subnet.id, Subnet.network).where(Subnet.space_id == f.ipam_space_id)
         )
     ).all()
-    uncovered = [str(net) for sid, net in space_subnets if sid not in covered_subnet_ids]
+    uncovered = [(sid, str(net)) for sid, net in space_subnets if sid not in covered_subnet_ids]
+    ranges = readable_ranges(current_user, uncovered)
 
     return DriftReport(
         objects_total=int(total),
         objects_unlinked=int(unlinked),
         subnets_uncovered=len(uncovered),
-        subnets_uncovered_cidrs=uncovered[:200],
+        subnets_uncovered_cidrs=ranges[:200],
+        subnet_ranges_withheld=len(ranges) < len(uncovered),
     )
 
 
@@ -591,7 +626,13 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="Palo Alto firewall not found")
         require_secret_for_changed_connection(
             stored,
-            {"host": body.host, "port": body.port, "api_key": body.api_key},
+            {
+                "host": body.host,
+                "port": body.port,
+                "api_key": body.api_key,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("host", "port"),
             secrets={"api_key": stored.api_key_encrypted},
         )

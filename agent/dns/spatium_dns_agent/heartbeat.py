@@ -16,6 +16,7 @@ from .config import AgentConfig
 from .config_apply import ApplyStatus
 from .drivers.base import DriverBase
 from .instance import AGENT_INSTANCE, AGENT_INSTANCE_HEADER
+from .key_id import AGENT_KEY_ID_HEADER, key_id
 from .memory_stats import memory_report
 from .oom_watch import cgroup_memory_limit_bytes
 from .spool import SpoolManager
@@ -25,6 +26,25 @@ log = structlog.get_logger(__name__)
 
 # The control plane's ``ops_ack`` bound (``AgentHeartbeatRequest``).
 MAX_ACKS_PER_HEARTBEAT = 5000
+# #5367 — a send that times out halves the next batch down to this floor, and
+# a success doubles it back. The control plane commits a heartbeat the agent
+# gave up on, so resending the same 5000 acks changes nothing server-side
+# (a resent ack is a no-op) while the queue head never moves.
+MIN_ACKS_PER_HEARTBEAT = 250
+# The read timeout of a heartbeat that carries acks: one that applies 5000
+# acks and resets stale ops is slower than the bare liveness ping, and a
+# timeout here costs a resent batch (#5367). The bare ping keeps 15 s.
+HEARTBEAT_TIMEOUT = 15.0
+HEARTBEAT_ACK_TIMEOUT = 45.0
+# #5366 — acks queued beyond this send the next heartbeat early instead of
+# waiting out the interval: the control plane ships no more ops while it holds
+# too many unacknowledged, so a slow ack path throttles the whole queue.
+ACK_FLUSH_THRESHOLD = 1000
+# Never two flush-triggered heartbeats closer together than this.
+ACK_FLUSH_MIN_GAP = 2.0
+# #7429 — the goodbye of a stopping agent (``supervisor.GOODBYE_WAIT_SECONDS``
+# bounds the wait for it as a whole).
+GOODBYE_TIMEOUT = 2.0
 
 
 class HeartbeatClient:
@@ -40,6 +60,13 @@ class HeartbeatClient:
         self.token_ref = token_ref
         self._stop = threading.Event()
         self.pending_acks: list[dict[str, Any]] = []
+        # #5367 — (op_id, dispatch, result) of every ack in ``pending_acks``,
+        # so an op queued twice (a re-shipped op applied again) is acked once.
+        self._ack_keys: set[tuple[Any, Any, Any]] = set()
+        self._ack_batch = MAX_ACKS_PER_HEARTBEAT
+        # #5366 — set when enough acks are queued that the next heartbeat
+        # should not wait out the interval.
+        self._flush = threading.Event()
         self.daemon_status: dict[str, Any] = {}
         # #882 — set by SyncLoop (which is constructed after this object and
         # assigns itself in). Its ``as_dict()`` rides the heartbeat's
@@ -107,6 +134,35 @@ class HeartbeatClient:
 
     def stop(self) -> None:
         self._stop.set()
+        self._flush.set()
+
+    def goodbye(self) -> None:
+        """Tell the control plane that this agent is being stopped (#7429).
+
+        During a Fleet engine switch it lets the new engine's agent register
+        at once. One short call, best effort: a control plane that predates it
+        answers 404, and neither that nor a failure changes anything here (in
+        particular no re-registration from a process that is ending).
+        """
+        try:
+            with self._client(timeout=GOODBYE_TIMEOUT) as c:
+                c.post("/api/v1/dns/agents/goodbye", headers=self._auth_headers())
+        except Exception as exc:  # noqa: BLE001 — never costs the exit
+            log.info("dns_agent_goodbye_failed", error=str(exc))
+
+    def queue_ack(self, ack: dict[str, Any]) -> None:
+        """Queue one op ack for the next heartbeat (#5366, #5367).
+
+        An ack already queued for the same op, dispatch and verdict is dropped,
+        and a backlog of ``ACK_FLUSH_THRESHOLD`` acks asks for an early
+        heartbeat. Called from the sync thread."""
+        key = (ack.get("op_id"), ack.get("dispatch"), ack.get("result"))
+        if key in self._ack_keys:
+            return
+        self._ack_keys.add(key)
+        self.pending_acks.append(ack)
+        if len(self.pending_acks) >= ACK_FLUSH_THRESHOLD:
+            self._flush.set()
 
     def _client(self, timeout: float = 15.0) -> httpx.Client:
         verify = self.cfg.httpx_verify()
@@ -123,6 +179,8 @@ class HeartbeatClient:
         return {
             "Authorization": f"Bearer {self.token_ref[0]}",
             AGENT_INSTANCE_HEADER: AGENT_INSTANCE,
+            # #4738
+            AGENT_KEY_ID_HEADER: key_id(self.cfg.dns_agent_key),
         }
 
     def announce(self) -> None:
@@ -153,7 +211,7 @@ class HeartbeatClient:
         # list (422), and with nothing ever removed the agent would wedge on
         # it for good. Two 5000-op pages can drain between heartbeats; the
         # rest go on the next one.
-        acks = list(self.pending_acks[:MAX_ACKS_PER_HEARTBEAT])
+        acks = list(self.pending_acks[: self._ack_batch])
         body: dict[str, Any] = {
             "agent_version": __version__,
             # #638 — the DNS DAEMON's version (e.g. "5.0.5" / "9.20.26"),
@@ -195,7 +253,8 @@ class HeartbeatClient:
         # so it can no longer read those signals anyway.
         sent_token = self.token_ref[0]
         try:
-            with (self._client(timeout=3.0) if announce else self._client()) as c:
+            timeout = HEARTBEAT_ACK_TIMEOUT if acks else HEARTBEAT_TIMEOUT
+            with (self._client(timeout=3.0) if announce else self._client(timeout)) as c:
                 resp = c.post(
                     "/api/v1/dns/agents/heartbeat",
                     json=body,
@@ -233,6 +292,11 @@ class HeartbeatClient:
             if resp.status_code == 200:
                 data = resp.json()
                 del self.pending_acks[: len(acks)]
+                for sent in acks:
+                    self._ack_keys.discard(
+                        (sent.get("op_id"), sent.get("dispatch"), sent.get("result"))
+                    )
+                self._ack_batch = min(MAX_ACKS_PER_HEARTBEAT, self._ack_batch * 2)
                 rotated = data.get("rotated_token")
                 if rotated:
                     self.token_ref[0] = rotated
@@ -254,7 +318,11 @@ class HeartbeatClient:
             else:
                 log.warning("heartbeat_failed", status=resp.status_code)
         except httpx.HTTPError as e:
-            log.warning("heartbeat_http_error", error=str(e))
+            if isinstance(e, httpx.TimeoutException) and acks and not announce:
+                # #5367 — the server may well have committed this batch; the
+                # resend must be cheaper, not identical.
+                self._ack_batch = max(MIN_ACKS_PER_HEARTBEAT, self._ack_batch // 2)
+            log.warning("heartbeat_http_error", error=str(e), ack_batch=self._ack_batch)
 
     def run(self) -> None:
         while not self._stop.is_set():
@@ -267,4 +335,7 @@ class HeartbeatClient:
                 log.warning("dns_agent_host_retry_failed", error=str(exc))
             # ±3s jitter on the 30s interval
             interval = self.cfg.heartbeat_interval + random.uniform(-3, 3)
-            self._stop.wait(timeout=max(5.0, interval))
+            # #5366 — woken early when a backlog of acks is queued.
+            if self._flush.wait(timeout=max(5.0, interval)) and not self._stop.is_set():
+                self._flush.clear()
+                self._stop.wait(timeout=ACK_FLUSH_MIN_GAP)

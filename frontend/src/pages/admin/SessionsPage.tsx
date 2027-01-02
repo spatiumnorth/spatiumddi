@@ -2,8 +2,15 @@ import { armRemovalFocus } from "@/components/ui/focus-return";
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { LogOut, Monitor, RefreshCcw } from "lucide-react";
-import { authApi, sessionsApi, type UserSessionRow } from "@/lib/api";
+import {
+  authApi,
+  formatApiError,
+  sessionsApi,
+  type UserSessionRow,
+} from "@/lib/api";
 import { cn, zebraBodyCls } from "@/lib/utils";
+import { ListEmpty } from "@/components/ui/list-read-error";
+import { FormError } from "@/components/ui/form-error";
 
 const headerCls =
   "flex shrink-0 items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm hover:bg-muted disabled:opacity-50";
@@ -62,7 +69,7 @@ export function SessionsPage() {
   const [includeExpired, setIncludeExpired] = useState(false);
   const qc = useQueryClient();
 
-  const { data, isLoading, refetch, isFetching } = useQuery({
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ["sessions", scope, includeExpired],
     queryFn: () =>
       scope === "all"
@@ -75,7 +82,8 @@ export function SessionsPage() {
 
   const revoke = useMutation({
     mutationFn: (id: string) => sessionsApi.revoke(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["sessions"] }),
+    // Also after a refusal: the row it was about may have changed or gone.
+    onSettled: () => qc.invalidateQueries({ queryKey: ["sessions"] }),
   });
 
   return (
@@ -142,6 +150,10 @@ export function SessionsPage() {
           </div>
         </div>
 
+        <FormError className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm">
+          {revoke.error ? formatApiError(revoke.error) : null}
+        </FormError>
+
         <div className="overflow-x-auto rounded-lg border">
           <table className="w-full min-w-[840px] text-sm">
             <thead>
@@ -173,7 +185,9 @@ export function SessionsPage() {
                     colSpan={8}
                     className="px-4 py-6 text-center text-muted-foreground"
                   >
-                    No sessions match the current filter.
+                    <ListEmpty error={error} what="the sessions">
+                      No sessions match the current filter.
+                    </ListEmpty>
                   </td>
                 </tr>
               )}

@@ -13,6 +13,8 @@
        ``spatium.io/role-dhcp=true`` node label — pod sits in
        Pending until the supervisor labels the node. */}}
 {{- if .Values.dhcpKea.enabled }}
+{{ include "spatiumddi-appliance.agentKey.secret" (dict "name" "dhcp-kea" "env" "SPATIUM_AGENT_KEY" "key" .Values.dhcpKea.agentKey "ctx" $) }}
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -26,6 +28,8 @@ spec:
       app.kubernetes.io/name: dhcp-kea
   template:
     metadata:
+      annotations:
+        {{- include "spatiumddi-appliance.agentKey.checksum" (dict "key" .Values.dhcpKea.agentKey) | nindent 8 }}
       labels:
         {{- include "spatiumddi-appliance.podLabels" . | nindent 8 }}
         app.kubernetes.io/name: dhcp-kea
@@ -105,8 +109,7 @@ spec:
             {{- if .Values.dhcpKea.controlPlaneUrl }}
             {{- include "spatiumddi-appliance.cpPin.env" . | nindent 12 }}
             {{- end }}
-            - name: SPATIUM_AGENT_KEY
-              value: {{ .Values.dhcpKea.agentKey | quote }}
+            {{- include "spatiumddi-appliance.agentKey.env" (dict "name" "dhcp-kea" "env" "SPATIUM_AGENT_KEY" "key" .Values.dhcpKea.agentKey "ctx" $) | nindent 12 }}
             {{- with .Values.global.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

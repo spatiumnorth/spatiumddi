@@ -712,6 +712,17 @@ def _pod_role(pod: dict[str, Any]) -> str | None:
     return labels.get("cnpg.io/instanceRole") or labels.get("role")
 
 
+def _is_instance_pod(pod: dict[str, Any]) -> bool:
+    """A pod that runs a CNPG instance: not an initdb / join Job's, not an ended one."""
+    labels = (pod.get("metadata") or {}).get("labels") or {}
+    phase = (pod.get("status") or {}).get("phase")
+    return bool(
+        labels.get("cnpg.io/cluster")
+        and _pod_owner_kind(pod) != "Job"
+        and phase not in ("Succeeded", "Failed")
+    )
+
+
 def _instance_rows(pods: list[dict[str, Any]], current_primary: str | None) -> list[dict[str, Any]]:
     """One row per CNPG instance pod (#2856), primary first.
 
@@ -838,6 +849,26 @@ def _attach_instances(
     )
     row["target_primary"] = target_primary
     postgres_instances.apply(row, None)
+
+
+def database_instances(cluster: dict[str, Any], pods: list[dict[str, Any]]) -> dict[str, Any]:
+    """The database row's per-instance part for one CNPG Cluster (#7069), for a
+    caller that needs no whole snapshot. ``pods`` may be any pods of its
+    namespace; :func:`postgres_instances.evaluate` judges the result."""
+    name = (cluster.get("metadata") or {}).get("name")
+    status = cluster.get("status") or {}
+    row: dict[str, Any] = {}
+    _attach_instances(
+        row,
+        [
+            p
+            for p in pods
+            if _is_instance_pod(p) and p["metadata"]["labels"]["cnpg.io/cluster"] == name
+        ],
+        status.get("currentPrimary"),
+        status.get("targetPrimary"),
+    )
+    return row
 
 
 def get_cluster_health() -> dict[str, Any]:
@@ -1007,7 +1038,7 @@ def get_cluster_health() -> dict[str, Any]:
             cnpg_clusters.add((str(cnpg_name), ns))
             cnpg_components.add(_pod_component(p))
         phase = status.get("phase") or "Unknown"
-        if cnpg_name and _pod_owner_kind(p) != "Job" and phase not in ("Succeeded", "Failed"):
+        if _is_instance_pod(p):
             cnpg_instance_pods.append(p)
         pods_by_phase[phase] = pods_by_phase.get(phase, 0) + 1
         if phase == "Running":

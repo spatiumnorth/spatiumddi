@@ -18,6 +18,7 @@ const state = vi.hoisted(() => ({
   anchors: [] as unknown[],
   servers: [] as { driver: string }[],
   warnings: [] as string[],
+  superadmin: true,
 }));
 
 vi.mock("@/lib/api", async () => {
@@ -66,7 +67,7 @@ vi.mock("@/hooks/usePermissions", async () => {
     ...actual,
     usePermissions: () => ({
       can: () => true,
-      isSuperadmin: true,
+      isSuperadmin: state.superadmin,
       isLoading: false,
     }),
   };
@@ -84,6 +85,7 @@ afterEach(() => {
   state.anchors = [];
   state.servers = [];
   state.warnings = [];
+  state.superadmin = true;
 });
 
 function renderTab() {
@@ -168,4 +170,19 @@ describe("dnssec_validation yes needs a trust anchor (#3560)", () => {
     expect((await yesOption()).disabled).toBe(false);
     expect(await screen.findByText(/rendered as 'auto'/)).toBeTruthy();
   });
+
+  it.each([
+    [true, /Add an anchor below, or use "auto"/, /needs a superadmin/],
+    [false, /needs a superadmin/, /Add an anchor below/],
+  ])(
+    "words the note by the anchor editor's gate (#5770), superadmin=%s",
+    async (su, want, notWant) => {
+      state.superadmin = su;
+      state.servers = [{ driver: "bind9" }];
+      renderTab();
+      const hint = await screen.findByText(/needs a trust anchor first/);
+      expect(hint.textContent).toMatch(want);
+      expect(hint.textContent).not.toMatch(notWant);
+    },
+  );
 });

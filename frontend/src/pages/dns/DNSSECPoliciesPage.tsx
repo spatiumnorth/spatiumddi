@@ -131,16 +131,31 @@ export function DNSSECPoliciesPage() {
                   <td className="px-3 py-2">
                     {p.nsec3 ? `iter ${p.nsec3_iterations}` : "—"}
                   </td>
-                  <td className="px-3 py-2 tabular-nums">
-                    {p.ksk_lifetime_days === 0
-                      ? "unlimited"
-                      : `${p.ksk_lifetime_days}d`}
-                  </td>
-                  <td className="px-3 py-2 tabular-nums">
-                    {p.zsk_lifetime_days === 0
-                      ? "unlimited"
-                      : `${p.zsk_lifetime_days}d`}
-                  </td>
+                  {p.is_builtin ? (
+                    // BIND's own default policy signs with one combined key
+                    // (CSK) that never rolls; the stored 0 / 90 are never sent
+                    // to BIND (#5636).
+                    <td
+                      colSpan={2}
+                      className="px-3 py-2 text-muted-foreground"
+                      title="BIND's built-in default policy signs with a single combined signing key (CSK) with an unlimited lifetime: no separate KSK / ZSK, nothing rolls."
+                    >
+                      CSK, unlimited
+                    </td>
+                  ) : (
+                    <>
+                      <td className="px-3 py-2 tabular-nums">
+                        {p.ksk_lifetime_days === 0
+                          ? "unlimited"
+                          : `${p.ksk_lifetime_days}d`}
+                      </td>
+                      <td className="px-3 py-2 tabular-nums">
+                        {p.zsk_lifetime_days === 0
+                          ? "unlimited"
+                          : `${p.zsk_lifetime_days}d`}
+                      </td>
+                    </>
+                  )}
                   <td className="px-3 py-2 text-right">
                     {!p.is_builtin && (
                       <span className="inline-flex gap-1">
@@ -195,7 +210,9 @@ export function DNSSECPoliciesPage() {
           <>
             Delete <strong>{toDelete?.name}</strong>? Zones using it fall back
             to BIND&rsquo;s built-in <code>default</code> policy on the next
-            config sync.
+            config sync. That policy signs with a single combined key (CSK): on
+            BIND9 a signed zone gets a new key, and its new DS record has to be
+            published at the parent.
           </>
         }
         onConfirm={() => toDelete && del.mutate(toDelete.id)}

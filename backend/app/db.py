@@ -28,8 +28,27 @@ def _json_serializer(value: Any) -> str:
     return json.dumps(value, default=str)
 
 
+# #6381 — the longest a request-pool connection is kept. A Postgres backend
+# grows with the work it has done (catalogue and plan caches, freed heap it
+# never gives back), and a pool that never closes its connections keeps all of
+# it: a long import on a seven-node cluster left the primary's backends at 46
+# MB each on average (100 MB at most) until its memory cgroup killed it, again
+# and again. SQLAlchemy checks the age at CHECKOUT only, so a connection in use
+# (one long transaction) is never cut; a session takes a new checkout after
+# every commit, so a long job that commits as it goes is recycled too. The
+# Postgres memory limit is sized for backends this young: the appliance's
+# ``k8s_api._PG_BACKEND_BASE_MIB``.
+REQUEST_POOL_RECYCLE_S = 600
+
+#: Rows SQLAlchemy puts into one INSERT (its default is 1,000). A PostgreSQL
+#: backend keeps the memory of the largest statement it has run while its
+#: connection lives: with bulk allocates of 900 the pooled connections grew by
+#: about 90 MiB each until the kernel killed PostgreSQL on an appliance (#6334).
+_INSERT_PAGE_SIZE = 100
+
 engine = create_async_engine(
     settings.database_url,
+    insertmanyvalues_page_size=_INSERT_PAGE_SIZE,
     pool_size=settings.database_pool_size,
     max_overflow=settings.database_max_overflow,
     echo=settings.debug,
@@ -50,6 +69,7 @@ engine = create_async_engine(
     #     produce the same symptom without pre-ping; with it, the
     #     pool quietly recycles and the request succeeds.
     pool_pre_ping=True,
+    pool_recycle=REQUEST_POOL_RECYCLE_S,
     # #590 — pre-ping only helps when a dead connection FAILS FAST
     # (postgres restarted on a live host → RST). A node death is a
     # BLACK HOLE: the peer vanishes mid-connection, nothing answers,
@@ -77,6 +97,23 @@ engine = create_async_engine(
         "command_timeout": 30,
     },
 )
+
+
+# #6381 — no JIT on the request pool. PostgreSQL compiles an expensive query
+# with LLVM, and the backend keeps that memory: one tag-key autocomplete over
+# 125k addresses and 200k records left its backend at 24 MB of private memory
+# instead of 7 MB, and took twice as long. With every pooled connection doing
+# it that is most of an appliance's Postgres memory limit, within the first ten
+# minutes, where the recycling above cannot help. The api's queries are too
+# short to win compile time back (see also ``disable_jit_for_transaction``).
+# A statement after connecting, not a startup parameter: a connection pooler in
+# front of an external database may refuse one it does not know.
+@event.listens_for(engine.sync_engine, "connect")
+def _connect_without_jit(dbapi_connection: Any, _record: Any) -> None:
+    # Through asyncpg itself, outside a transaction: a SET the pool's rollback
+    # undid would be worth nothing.
+    dbapi_connection.run_async(lambda conn: conn.execute("SET jit = off"))
+
 
 AsyncSessionLocal = async_sessionmaker(
     engine,
@@ -230,6 +267,7 @@ async def task_sessionmaker(
     # in the finally below, releasing that connection at task end (#15).
     task_engine = create_async_engine(
         settings.database_url,
+        insertmanyvalues_page_size=_INSERT_PAGE_SIZE,
         future=True,
         json_serializer=_json_serializer,
         pool_size=1,
@@ -509,7 +547,12 @@ def _implicit_soft_delete_froms(select: Any, table_names: frozenset[str]) -> lis
     return out
 
 
-def _filter_implicit_froms(statement: Any, selects: list[Any], soft_tables: set[str]) -> Any:
+def _filter_implicit_froms(
+    statement: Any,
+    selects: list[Any],
+    soft_tables: set[str],
+    predicate: Any = None,
+) -> Any:
     """Add ``<from>.deleted_at IS NULL`` to every SELECT in ``statement``
     that reaches a soft-deletable table only through its WHERE clause.
 
@@ -517,6 +560,11 @@ def _filter_implicit_froms(statement: Any, selects: list[Any], soft_tables: set[
     SELECT needs it. Otherwise rebuilds the tree once with
     ``replacement_traverse``, rewriting innermost SELECTs first so a
     filtered subquery nested inside another filtered one keeps its filter.
+
+    ``predicate(from_obj)`` builds the clause added per FROM (default:
+    ``deleted_at IS NULL``); the tenant filter (``app.services.tenancy``,
+    #4263) reuses this walk with its own predicate and may return ``None`` for
+    a table it does not scope.
     """
     from sqlalchemy.sql import visitors
 
@@ -543,7 +591,15 @@ def _filter_implicit_froms(statement: Any, selects: list[Any], soft_tables: set[
 
         new = visitors.replacement_traverse(el, {}, replace)
         if key in needs:
-            new = new.where(*[f.c.deleted_at.is_(None) for f in needs[key]])
+            preds = [
+                p
+                for p in (
+                    predicate(f) if predicate else f.c.deleted_at.is_(None) for f in needs[key]
+                )
+                if p is not None
+            ]
+            if preds:
+                new = new.where(*preds)
         done[key] = new
         return new
 
@@ -562,6 +618,39 @@ def _audit_chain_hash(session: Session, _flush_context: Any, _instances: Any) ->
     from app.services.audit_chain import compute_audit_hashes
 
     compute_audit_hashes(session)
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _filter_tenant_scope(execute_state: Any) -> None:
+    """Narrow IPAM SELECTs to the request's tenant scope (#4263), stage 1: the
+    WHERE-only FROMs. Stage 2 (the loader criteria) is
+    ``_filter_tenant_scope_options`` below, registered after the soft-delete
+    hook, whose own rewrite cannot run over a statement already carrying
+    loader criteria. A session with no scope (every non-tenant caller, every
+    Celery task) does nothing."""
+    if execute_state.session.info.get("tenant_scope") is None:
+        return
+    from app.services.tenancy import on_orm_execute
+
+    on_orm_execute(execute_state)
+
+
+@event.listens_for(Session, "before_flush")
+def _guard_signed_zone_ttls(session: Session, _flush_context: Any, _instances: Any) -> None:
+    """Keep a TTL named refuses out of a DNSSEC-signed zone (#6541)."""
+    from app.services.dns.signed_zone_ttl import check_flush
+
+    check_flush(session)
+
+
+@event.listens_for(Session, "before_flush")
+def _guard_tenant_writes(session: Session, flush_context: Any, instances: Any) -> None:
+    """Refuse a flush that writes outside the session's tenant scope (#4263)."""
+    if session.info.get("tenant_scope") is None:
+        return
+    from app.services.tenancy import on_before_flush
+
+    on_before_flush(session, flush_context, instances)
 
 
 @event.listens_for(Session, "do_orm_execute")
@@ -594,6 +683,19 @@ def _filter_soft_deleted(execute_state: Any) -> None:
     if execute_state.execution_options.get("include_deleted", False):
         return
     execute_state.statement = _apply_soft_delete_filter(execute_state.statement)
+
+
+@event.listens_for(Session, "do_orm_execute")
+def _filter_tenant_scope_options(execute_state: Any) -> None:
+    """Tenant scope (#4263), stage 2: ``with_loader_criteria`` on every
+    tenant-scoped entity. Registered after ``_filter_soft_deleted`` on
+    purpose (see ``_filter_tenant_scope``); listeners run in registration
+    order."""
+    if execute_state.session.info.get("tenant_scope") is None:
+        return
+    from app.services.tenancy import on_orm_execute_options
+
+    on_orm_execute_options(execute_state)
 
 
 def _apply_soft_delete_filter(statement: Any) -> Any:

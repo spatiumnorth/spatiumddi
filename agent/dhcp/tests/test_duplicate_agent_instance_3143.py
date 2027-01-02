@@ -216,3 +216,23 @@ def test_heartbeat_sends_the_instance_id(
     hb.send_once()
     assert sent and sent[0][AGENT_INSTANCE_HEADER] == AGENT_INSTANCE
     assert sent[0]["Authorization"] == "Bearer tok"
+
+
+def test_the_whole_refusal_is_logged(
+    agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#7429 — the message ends with what to do; 400 characters cut it off."""
+    ensure_layout(agent_cfg.state_dir)
+    refusal = _duplicate()
+    refusal.text = "x" * 600 + " the end"
+    answers = [refusal, _ok()]
+    logged: list[str] = []
+    monkeypatch.setattr(bootstrap_mod, "_client", lambda cfg: _Client(answers, []))
+    monkeypatch.setattr(bootstrap_mod.time, "sleep", lambda s: None)
+    monkeypatch.setattr(
+        bootstrap_mod.log, "error", lambda event, **kw: logged.append(kw["body"])
+    )
+
+    bootstrap_mod.register(agent_cfg)
+
+    assert logged == [refusal.text]

@@ -216,12 +216,12 @@ describe("Backup page", () => {
     withClient(<BackupPage />);
     await screen.findByText("Restore from file");
     fireEvent.click(screen.getByRole("tab", { name: "Destinations" }));
-    fireEvent.click(await screen.findByTitle("Run now"));
+    fireEvent.click(await screen.findByLabelText("Run now"));
     await waitFor(() =>
       expect(screen.getByText("a run is already in progress")).toBeTruthy(),
     );
     expect(screen.queryByText(/status code 409/)).toBeNull();
-    fireEvent.click(screen.getByTitle("Test connection"));
+    fireEvent.click(screen.getByLabelText("Test connection"));
     await waitFor(() =>
       expect(screen.getByText("backup target not found")).toBeTruthy(),
     );

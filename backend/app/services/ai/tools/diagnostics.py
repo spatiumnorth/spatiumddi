@@ -31,7 +31,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import is_effective_superadmin
 from app.models.auth import User
-from app.models.diagnostics import InternalError
+from app.models.diagnostics import InternalError, InternalErrorOccurrence
+from app.services import secrets_health
 from app.services.ai.tools.base import register_tool
 from app.services.dns_names_report import scan_name_conformance
 
@@ -243,6 +244,88 @@ async def get_internal_error(
     return summary
 
 
+# ── find_internal_error_occurrences ───────────────────────────────────
+
+
+class FindInternalErrorOccurrencesArgs(BaseModel):
+    id: str = Field(
+        ...,
+        description="UUID of the internal_error row (from ``find_internal_errors``).",
+    )
+    limit: int = Field(default=20, ge=1, le=200)
+    offset: int = Field(default=0, ge=0)
+
+
+@register_tool(
+    name="find_internal_error_occurrences",
+    permission="superadmin",
+    description=(
+        "List the individual occurrences of one uncaught exception, "
+        "newest first (superadmin only): time, request id, and route or "
+        "task. History is bounded to the newest 50 per error, so "
+        "``recorded`` can be below the error's ``occurrence_count`` "
+        "(the exact total). Use for 'when did this crash start and how "
+        "often does it recur?'."
+    ),
+    args_model=FindInternalErrorOccurrencesArgs,
+    category="ops",
+    default_enabled=False,
+)
+async def find_internal_error_occurrences(
+    db: AsyncSession,
+    user: User,
+    args: FindInternalErrorOccurrencesArgs,
+) -> dict[str, Any]:
+    gate = _superadmin_gate(user)
+    if gate:
+        return gate
+    try:
+        row_id = uuid.UUID(args.id)
+    except (ValueError, AttributeError):
+        return {"error": f"'{args.id}' is not a valid UUID"}
+    row = await db.get(InternalError, row_id)
+    if row is None:
+        return {"error": f"no internal_error with id {args.id}"}
+    recorded = (
+        await db.execute(
+            select(func.count())
+            .select_from(InternalErrorOccurrence)
+            .where(InternalErrorOccurrence.error_id == row_id)
+        )
+    ).scalar_one()
+    occ = (
+        (
+            await db.execute(
+                select(InternalErrorOccurrence)
+                .where(InternalErrorOccurrence.error_id == row_id)
+                .order_by(
+                    InternalErrorOccurrence.occurred_at.desc(),
+                    InternalErrorOccurrence.id.desc(),
+                )
+                .limit(args.limit)
+                .offset(args.offset)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {
+        "id": str(row.id),
+        "first_seen_at": row.timestamp.isoformat(),
+        "last_seen_at": row.last_seen_at.isoformat(),
+        "occurrence_count": row.occurrence_count,
+        "recorded": recorded,
+        "occurrences": [
+            {
+                "occurred_at": o.occurred_at.isoformat(),
+                "request_id": o.request_id,
+                "route_or_task": o.route_or_task,
+            }
+            for o in occ
+        ],
+    }
+
+
 # ── find_nonconforming_names ──────────────────────────────────────────
 
 
@@ -278,3 +361,34 @@ async def find_nonconforming_names(
     if gate:
         return gate
     return await scan_name_conformance(db)
+
+
+# ── find_unreadable_secrets (#7259) ───────────────────────────────────
+
+
+class FindUnreadableSecretsArgs(BaseModel):
+    pass
+
+
+@register_tool(
+    name="find_unreadable_secrets",
+    permission="superadmin",
+    description=(
+        "List the stored passwords, tokens and keys that can no longer be read "
+        "with this install's key (superadmin only): the kind of thing, its name, "
+        "which value, and what to do about it. Never returns a value. ``state`` "
+        "'failed' means the check could not run, not that all is well."
+    ),
+    args_model=FindUnreadableSecretsArgs,
+    category="ops",
+    default_enabled=False,
+)
+async def find_unreadable_secrets(
+    db: AsyncSession,
+    user: User,
+    args: FindUnreadableSecretsArgs,
+) -> dict[str, Any]:
+    if not is_effective_superadmin(user):
+        return {"error": "Restricted to superadmin users."}
+    report = await secrets_health.current(db)
+    return report.model_dump(mode="json")

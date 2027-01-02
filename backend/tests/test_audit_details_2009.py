@@ -416,3 +416,28 @@ def test_secret_changes_name_list_is_shown_but_real_secrets_stay_redacted() -> N
     assert out["api_secret"] == REDACTED
     # A non-list value under that key is still treated as a secret.
     assert redact_audit_value({"secret_changes": "hunter2"})["secret_changes"] == REDACTED
+
+
+def test_session_row_id_is_shown_but_session_credentials_stay_redacted_5522() -> None:
+    from app.services.audit_redact import REDACTED, redact_audit_value
+
+    sid = str(uuid.uuid4())
+    out = redact_audit_value(
+        {
+            "revoked_session_id": sid,
+            "session_id": sid,
+            "session_token": sid,
+            "session_cookie": "abc",
+            "refresh_token": "r-0123456789",
+            "access_token": "a-0123456789",
+            # not a UUID: could be a cookie value, stays redacted
+            "other_session_id": "s3cr3t-cookie-value",
+        }
+    )
+    assert out["revoked_session_id"] == sid
+    assert out["session_id"] == sid
+    assert out["session_token"] == REDACTED
+    assert out["session_cookie"] == REDACTED
+    assert out["refresh_token"] == REDACTED
+    assert out["access_token"] == REDACTED
+    assert out["other_session_id"] == REDACTED

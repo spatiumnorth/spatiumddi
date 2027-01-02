@@ -36,14 +36,25 @@ from app.models.address_set import (
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.ipam import Subnet
+from app.services.ipam.address_set_visibility import can_read_set, narrow_to_readable_sets
 
 logger = structlog.get_logger(__name__)
 
 # ``admit_scoped`` (#4007): a grant scoped to one set must reach the handlers,
 # which hold the real per-row boundary (admin on the row's own id; reads are
 # narrowed to the parent subnet).
+#
+# ``also_on_get`` (#5641): ``write`` implies no ``read``, so a delegate holding
+# only ``write`` (or ``delete``) on its set was refused the list its own page
+# draws the row controls from. The GET handlers narrow what such a caller sees.
 router = APIRouter(
-    dependencies=[Depends(require_any_resource_permission("address_set", admit_scoped=True))]
+    dependencies=[
+        Depends(
+            require_any_resource_permission(
+                "address_set", admit_scoped=True, also_on_get=("write", "delete")
+            )
+        )
+    ]
 )
 
 
@@ -102,14 +113,6 @@ class AddressSetUpdate(BaseModel):
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────
-
-
-def _can_read_set(user: User, row: AddressSet) -> bool:
-    """Read-model (#103 security): a set is visible only to a caller who can
-    READ its parent subnet. The coarse router-level gate only proves the caller
-    holds *some* address_set permission; this scopes each row to the subnet it
-    carves from so a delegate can't enumerate the whole fleet."""
-    return user_has_permission(user, "read", "subnet", row.subnet_id)
 
 
 def _validate_range_shape(
@@ -237,12 +240,11 @@ async def list_address_sets(
         stmt = stmt.where(AddressSet.site_id == site_id)
     if search:
         stmt = stmt.where(AddressSet.name.ilike(f"%{search}%"))
-    stmt = stmt.order_by(AddressSet.name).limit(limit)
-    rows = (await db.execute(stmt)).scalars().all()
-    # Read-model (#103 security): a caller may see a set only if they can read
-    # its parent subnet. Superadmin / IPAM-reader pass for all; a zero-subnet
-    # caller gets nothing even though the coarse address_set gate let them in.
-    return [_to_response(r) for r in rows if _can_read_set(current_user, r)]
+    # Narrowed to the caller's rows before the order and the cut, so a set the
+    # caller may not see takes no place in the page or in a search.
+    stmt = narrow_to_readable_sets(stmt, current_user)
+    rows = (await db.execute(stmt.order_by(AddressSet.name).limit(limit))).scalars().all()
+    return [_to_response(r) for r in rows]
 
 
 @router.get("/{set_id}", response_model=AddressSetResponse)
@@ -256,7 +258,7 @@ async def get_address_set(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Address set not found.")
     # Read-model (#103 security): scope to the parent subnet. 404 (not 403) so
     # we don't confirm the set exists to a caller who can't read its subnet.
-    if not _can_read_set(current_user, row):
+    if not can_read_set(current_user, row):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Address set not found.")
     return _to_response(row)
 

@@ -2,7 +2,7 @@ import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { pluralize } from "@/lib/count-noun";
 import { Fragment, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { isRefused, listReadErrorMessage } from "@/lib/refusal";
 import {
   ClipboardList,
@@ -535,7 +535,11 @@ function AuditDetails({ id }: { id: string }) {
   if (error || !data)
     return (
       <p className="text-xs text-red-600 dark:text-red-400">
-        Could not load details for this entry.
+        {error ? (
+          <ListReadError error={error} what="this entry's details" />
+        ) : (
+          "Could not load details for this entry."
+        )}
       </p>
     );
   const blocks: [string, unknown][] = [];

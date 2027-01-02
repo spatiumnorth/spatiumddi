@@ -68,6 +68,43 @@ Returns the bare type string, or nothing when disabled.
 
 
 {{/*
+#6516: how many nodes are gone, that is not Ready for 5 minutes. A reboot is over
+before that. The DaemonSet controller counts the pod of such a node as the one a
+rolling update may do without, so the pods of the nodes that are left would never
+be replaced.
+
+#6607: with ``image``, a node that does not have it counts as well. Its new pod
+cannot start, and would be that one in the same way.
+
+``spatiumddi.copiesWithoutNode`` in the umbrella chart reads a node the same way.
+``nodes`` stands in for the lookup in .github/scripts/charts-render-check.sh.
+*/}}
+{{- define "spatiumddi-appliance.nodesGone" -}}
+{{- $nodes := default (get (default (dict) (lookup "v1" "Node" "" "")) "items") .nodes -}}
+{{- $image := default "" .image -}}
+{{- $gone := 0 -}}
+{{- range $node := default (list) $nodes -}}
+  {{- $without := false -}}
+  {{- range $cond := default (list) (dig "status" "conditions" (list) $node) -}}
+    {{- if and (eq (toString $cond.type) "Ready") (ne (toString $cond.status) "True") $cond.lastTransitionTime -}}
+      {{- $since := toDate "2006-01-02T15:04:05Z07:00" (toString $cond.lastTransitionTime) -}}
+      {{- if ge (sub (now | unixEpoch) ($since | unixEpoch)) 300 -}}{{- $without = true -}}{{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if $image -}}
+    {{- $names := list -}}
+    {{- range $entry := default (list) (dig "status" "images" (list) $node) -}}
+      {{- $names = concat $names (default (list) $entry.names) -}}
+    {{- end -}}
+    {{- if not (has $image $names) -}}{{- $without = true -}}{{- end -}}
+  {{- end -}}
+  {{- if $without -}}{{- $gone = add1 $gone -}}{{- end -}}
+{{- end -}}
+{{- $gone -}}
+{{- end -}}
+
+
+{{/*
 #1281 — an agent given the EXTERNAL control-plane URL (an off-cluster
 appliance) verifies it against the certificate its supervisor pinned, in
 place of the SPATIUM_INSECURE_SKIP_TLS_VERIFY=1 these pods used to set. That
@@ -125,13 +162,98 @@ longer than the ~2 minutes that left, so a restarted container was killed
 before named was up, every time, and never came back. Same check as
 liveness, so a daemon that never listens is still restarted, once the budget
 (periodSeconds x failureThreshold, 60 min by default) is spent.
+#5968 — the defaults are merged under ``dns.startupProbe`` (and the readiness
+probe's under ``dns.readinessProbe``), so a value that is set is rendered as
+written, as the umbrella chart does: ``default`` would replace a 0.
 */}}
 {{- define "spatiumddi-appliance.dnsStartupProbe" -}}
-{{- $p := (.Values.dns | default dict).startupProbe | default dict -}}
+{{- $p := mergeOverwrite (dict "initialDelaySeconds" 5 "periodSeconds" 10 "failureThreshold" 360 "timeoutSeconds" 5) (deepCopy ((.Values.dns | default dict).startupProbe | default dict)) -}}
 startupProbe:
-  tcpSocket:
-    port: 53
-  periodSeconds: {{ $p.periodSeconds | default 10 }}
-  failureThreshold: {{ $p.failureThreshold | default 360 }}
-  timeoutSeconds: {{ $p.timeoutSeconds | default 1 }}
+  exec:
+    command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready startup; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
+  initialDelaySeconds: {{ $p.initialDelaySeconds }}
+  periodSeconds: {{ $p.periodSeconds }}
+  failureThreshold: {{ $p.failureThreshold }}
+  timeoutSeconds: {{ $p.timeoutSeconds }}
+{{- end -}}
+
+{{/*
+#5596 — the DNS serving container's readiness probe: ``spatium-dns-ready``
+(shipped in every DNS agent image) needs the agent's ``.ready`` marker, which
+is cleared at agent start and stamped only after this boot's first successful
+apply (BIND9: once named also serves its RPZ policy zones), AND a correct
+reply from the daemon, read from dig's status line (dig exits 0 on SERVFAIL).
+*/}}
+{{- define "spatiumddi-appliance.dnsReadinessProbe" -}}
+{{- $p := mergeOverwrite (dict "initialDelaySeconds" 5 "periodSeconds" 10 "failureThreshold" 3 "timeoutSeconds" 5) (deepCopy ((.Values.dns | default dict).readinessProbe | default dict)) -}}
+readinessProbe:
+  exec:
+    command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready ready; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
+  initialDelaySeconds: {{ $p.initialDelaySeconds }}
+  periodSeconds: {{ $p.periodSeconds }}
+  failureThreshold: {{ $p.failureThreshold }}
+  timeoutSeconds: {{ $p.timeoutSeconds }}
+{{- end -}}
+
+{{/*
+#5596 — preStop sleep (``dns.preStopSleepSeconds``, default 25, 0 disables) so
+the pod keeps answering while endpoint removal propagates; SIGTERM then makes
+the agent stop the daemon cleanly inside the rest of the grace period.
+*/}}
+{{- define "spatiumddi-appliance.dnsLifecycle" -}}
+{{- $d := .Values.dns | default dict -}}
+{{- $n := 25 -}}
+{{- if hasKey $d "preStopSleepSeconds" -}}{{- $n = int $d.preStopSleepSeconds -}}{{- end -}}
+{{- if gt $n 0 -}}
+lifecycle:
+  preStop:
+    exec:
+      command: ["sleep", {{ $n | quote }}]
+{{- end -}}
+{{- end -}}
+
+{{- define "spatiumddi-appliance.dnsGraceSeconds" -}}
+{{- $d := .Values.dns | default dict -}}
+{{- if hasKey $d "terminationGracePeriodSeconds" -}}{{ int $d.terminationGracePeriodSeconds }}{{- else -}}60{{- end -}}
+{{- end -}}
+
+{{- define "spatiumddi-appliance.dnsMinReadySeconds" -}}
+{{- $d := .Values.dns | default dict -}}
+{{- if hasKey $d "minReadySeconds" -}}{{ int $d.minReadySeconds }}{{- else -}}15{{- end -}}
+{{- end -}}
+
+{{/* Agent pre-shared key, handed to the pod through a Secret rather than as
+     a literal env value, so reading a workload's spec (``kubectl get -o
+     yaml``, ``describe``, a captured manifest) does not carry the key.
+     One Secret per workload, named ``<workload>-agent-key``, rendered by the
+     same release that owns the workload. The key values still arrive in
+     ``<role>.agentKey`` exactly as before; only where the pod reads them
+     from changes, so an upgrade needs nothing from the operator.
+       dict "name" <workload> "key" <value> "env" <ENV_VAR_NAME> */}}
+{{- define "spatiumddi-appliance.agentKey.secret" -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ printf "%s-agent-key" .name }}
+  labels:
+    {{- include "spatiumddi-appliance.labels" .ctx | nindent 4 }}
+    app.kubernetes.io/component: {{ .name }}
+type: Opaque
+stringData:
+  {{ .env }}: {{ .key | quote }}
+{{- end -}}
+
+{{- define "spatiumddi-appliance.agentKey.env" -}}
+- name: {{ .env }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ printf "%s-agent-key" .name }}
+      key: {{ .env }}
+{{- end -}}
+
+{{/* Pod-template annotation: a rotated key changes the hash, so the
+     workload rolls and the new key is read (env from a Secret is only
+     resolved at container start). */}}
+{{- define "spatiumddi-appliance.agentKey.checksum" -}}
+checksum/agent-key: {{ .key | sha256sum | quote }}
 {{- end -}}

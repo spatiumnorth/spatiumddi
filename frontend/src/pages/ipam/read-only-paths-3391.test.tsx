@@ -184,6 +184,7 @@ async function openTree(
       onSelectSpace={() => {}}
       onSelectSubnet={onSelectSubnet}
       onSelectBlock={onSelectBlock}
+      onAllocateIp={() => {}}
     />,
   );
   await waitFor(() => expect(treeitem("10.142.1.0/24")).toBeTruthy());
@@ -244,13 +245,14 @@ describe("the tree's right-click menus (#3392)", () => {
     expect(headings()).not.toContain("New Subnet");
   });
 
-  it("disables a subnet's Edit and Delete, and leaves Allocate IP", async () => {
+  it("disables a subnet's Edit, Delete and Allocate IP", async () => {
     signInAs(VIEWER);
     await openTree();
     const m = await menuItems(treeitem("10.142.1.0/24"));
     expect(m["Edit…"]).toBe(true);
     expect(m["Delete…"]).toBe(true);
-    expect(m["Allocate IP"]).toBe(false);
+    // #6807 — it opens the allocation dialog now, so it takes that right.
+    expect(m["Allocate IP"]).toBe(true);
     fireEvent.click(item("Edit…"));
     await settle();
     expect(q('[role="dialog"]')).toBeNull();
@@ -670,13 +672,24 @@ describe("an address's Delete matches the server's gate (#3409)", () => {
     expect(await detailButtons(row)).toContain("Delete");
   });
 
-  it("disables it on a delete grant scoped to this one subnet", async () => {
-    // DELETE /addresses/{id} is not on the gate's subnet instance
-    // allow-list, so a delete grant naming the subnet is refused there.
+  it("offers it on a delete grant scoped to this one subnet (#5338)", async () => {
+    // The gate admits a delete grant naming a subnet on DELETE /addresses/{id};
+    // the handler checks it against the address's own subnet.
     signInAs([
       ["read", "*"],
       ["write", "subnet"],
       ["delete", "subnet", "sub-1"],
+    ]);
+    const row = await open();
+    await settle();
+    expect(inline(row).disabled).toBe(false);
+  });
+
+  it("disables it on a delete grant scoped to some other subnet", async () => {
+    signInAs([
+      ["read", "*"],
+      ["write", "subnet"],
+      ["delete", "subnet", "sub-other"],
     ]);
     const row = await open();
     await settle();

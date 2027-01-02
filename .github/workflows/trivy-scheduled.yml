@@ -70,9 +70,7 @@ jobs:
           # backend is pinned to ``runtime`` — the documented production stage
           # (backend/Dockerfile); its final ``dev`` stage only layers test
           # tooling on top, which we don't ship-scan. frontend's last stage is
-          # already the nginx ``runtime``, so no target is needed;
-          # ``VITE_APP_VERSION`` defaults to ``dev`` in the Dockerfile and is
-          # irrelevant to a CVE scan.
+          # already the nginx ``runtime``, so no target is needed.
           specs=(
             "kea|agent/dhcp/images/kea/Dockerfile|.|"
             "bind9|agent/dns/images/bind9/Dockerfile|.|"
@@ -487,9 +485,13 @@ jobs:
           # starts "0 behind upstream" when every single lookup failed — a
           # rate-limited token, a GitHub outage, no egress — so a consumer that
           # scraped only the first number would report the whole fleet current
-          # and CLOSE the drift issue on the one run that knew nothing. Any
-          # component we could not check makes the result indeterminate, which
-          # is a third state, not a clean bill of health.
+          # and CLOSE the drift issue on the one run that knew nothing. So a
+          # run with a failed lookup never reports "current".
+          #
+          # It does still report what IS behind (#1811): one lookup that failed
+          # every week used to suppress the whole report, and the issue went
+          # stale for two months while pins fell behind. The failed components
+          # are named in the table, in the issue and as warnings here.
           result="$(grep -m1 '^RESULT ' "$report" || true)"
           behind=""; failed=""
           for field in $result; do
@@ -502,13 +504,19 @@ jobs:
           if [ -z "$behind" ] || [ -z "$failed" ]; then
             echo "::warning::could not parse the RESULT line from the drift report"
             echo "status=error" >> "$GITHUB_OUTPUT"
-          elif [ "$failed" -gt 0 ]; then
-            echo "::warning::$failed component(s) could not be checked — result is indeterminate"
-            echo "status=error" >> "$GITHUB_OUTPUT"
-          elif [ "$behind" -gt 0 ]; then
-            echo "status=behind" >> "$GITHUB_OUTPUT"
           else
-            echo "status=current" >> "$GITHUB_OUTPUT"
+            echo "failed=$failed" >> "$GITHUB_OUTPUT"
+            if [ "$failed" -gt 0 ]; then
+              echo "::warning::$failed component(s) could not be checked"
+              { grep -F '⚠️ check failed' "$report" || true; } | sort -u | sed 's/^/::warning::/'
+            fi
+            if [ "$behind" -gt 0 ]; then
+              echo "status=behind" >> "$GITHUB_OUTPUT"
+            elif [ "$failed" -gt 0 ]; then
+              echo "status=error" >> "$GITHUB_OUTPUT"
+            else
+              echo "status=current" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
           {
@@ -522,6 +530,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           DRIFT_STATUS: ${{ steps.drift.outputs.status }}
+          DRIFT_FAILED: ${{ steps.drift.outputs.failed }}
         with:
           script: |
             const fs = require('fs');
@@ -529,9 +538,10 @@ jobs:
             const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
             const today = new Date().toISOString().slice(0, 10);
 
-            // Same fail-safe as the Trivy job: an indeterminate result leaves
-            // any existing issue exactly as it is. Closing on "we could not
-            // tell" would report stale pins as current.
+            // Same fail-safe as the Trivy job: a run that found nothing behind
+            // but could not check everything leaves any existing issue exactly
+            // as it is. Closing on "we could not tell" would report stale pins
+            // as current.
             const status = process.env.DRIFT_STATUS;
             if (status !== 'behind' && status !== 'current') {
               core.warning(
@@ -539,6 +549,12 @@ jobs:
                 `leaving any tracking issue untouched.`);
               return;
             }
+
+            const failed = Number(process.env.DRIFT_FAILED || 0);
+            const incomplete = failed > 0
+              ? `⚠️ ${failed} component(s) could not be checked in this run; their ` +
+                `rows below say why.\n\n`
+              : '';
 
             const label = 'dependencies';
             const title = 'Version pins behind upstream (versions.json)';
@@ -559,6 +575,7 @@ jobs:
                 `the \`hold\` field on that component, and they are NOT what this issue ` +
                 `is about.\n\n` +
                 `- Check run: ${runUrl}\n- Last updated: ${today}\n\n` +
+                incomplete +
                 `${table}\n\n---\n` +
                 `Reproduce locally with \`make versions-upstream\`. Bumping a component ` +
                 `is one edit to \`versions.json\` plus whatever \`make versions-check\` ` +
@@ -589,4 +606,137 @@ jobs:
               core.info(`Closed drift issue #${open.number} (now current)`);
             } else {
               core.info('Every non-held pin is current; no open drift issue to close.');
+            }
+
+  # ── nginx's own list of affected and fixed versions (#4816) ─────────────────
+  # The scan above cannot see nginx: the official nginx:*-alpine image installs
+  # nginx from nginx.org's own Alpine repository, which Alpine's database does
+  # not track, so a scan of the pinned image was clean while a newer nginx
+  # release fixed problems in the pinned one. nginx.org publishes the affected
+  # and fixed versions of everything it fixes; this compares them with the
+  # `nginx` pin in versions.json.
+  #
+  # Separate job for the same reason as pin-drift: no Docker, and a failure
+  # elsewhere must not take it down. Unlike pin-drift it FAILS the run when the
+  # page cannot be read or parsed (exit 3) and files nothing, so "could not
+  # tell" is never reported as clean.
+  nginx-fixed:
+    name: nginx — affected-range check
+    if: github.repository_owner == 'spatiumnorth'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Compare the nginx pin with nginx.org's list
+        id: nginx
+        run: |
+          set -uo pipefail
+          report="$RUNNER_TEMP/nginx-fixed.md"
+
+          # The ``if`` form, not ``cmd; rc=$?``: Actions runs this under
+          # ``bash -e`` (see the pin-drift job above).
+          if python3 scripts/check_nginx_fixed_versions.py \
+               > "$report" 2>"$RUNNER_TEMP/nginx-fixed.err"; then
+            rc=0
+          else
+            rc=$?
+          fi
+
+          if [ "$rc" -eq 0 ]; then
+            echo "status=clean" >> "$GITHUB_OUTPUT"
+          elif [ "$rc" -eq 1 ]; then
+            echo "status=affected" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=unknown" >> "$GITHUB_OUTPUT"
+            echo "::error::nginx affected-range check could not run (rc=$rc)"
+            sed 's/^/  /' "$RUNNER_TEMP/nginx-fixed.err" >&2
+            {
+              echo "## nginx affected-range check"
+              echo ""
+              echo "⚠️ The check could not read or parse nginx.org's page (rc=$rc). See the run log."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          {
+            echo "## nginx affected-range check"
+            echo ""
+            cat "$report"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open, update or close the nginx tracking issue
+        if: always()
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          NGINX_STATUS: ${{ steps.nginx.outputs.status }}
+        with:
+          script: |
+            const fs = require('fs');
+            const { owner, repo } = context.repo;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const today = new Date().toISOString().slice(0, 10);
+
+            // Same fail-safe as the jobs above: an unreadable page, or a step
+            // that never wrote its output, leaves any existing issue as it is.
+            const status = process.env.NGINX_STATUS;
+            if (status !== 'affected' && status !== 'clean') {
+              core.warning(
+                `nginx check produced no definitive result (status=${JSON.stringify(status)}); ` +
+                `leaving any tracking issue untouched.`);
+              return;
+            }
+
+            const label = 'dependencies';
+            const title = 'Pinned nginx is in an affected version range';
+            const marker = '<!-- nginx-fixed-versions -->';
+
+            const open = (await github.rest.issues.listForRepo({
+              owner, repo, state: 'open', labels: label, per_page: 100,
+            })).data.filter(i => !i.pull_request).find(i => (i.body || '').includes(marker));
+
+            if (status === 'affected') {
+              let table = '(report file missing — see the run log)';
+              const path = `${process.env.RUNNER_TEMP}/nginx-fixed.md`;
+              if (fs.existsSync(path)) table = fs.readFileSync(path, 'utf8');
+              let body =
+                `${marker}\n\n` +
+                `The \`nginx\` pin in [\`versions.json\`](../blob/main/versions.json) is ` +
+                `inside a range that nginx.org lists as affected, and no fixed ` +
+                `version in its list covers the pin. Trivy does not see this: the ` +
+                `image's nginx comes from nginx.org's own package repository.\n\n` +
+                `- Check run: ${runUrl}\n- Last updated: ${today}\n\n` +
+                `${table}\n\n---\n` +
+                `Reproduce locally with \`make nginx-fixed-check\`. Bump \`nginx\` in ` +
+                `\`versions.json\` and every file it lists, then \`make versions-check\`. ` +
+                `This issue auto-closes when the pin is no longer in an affected range.`;
+              if (body.length > 60000) body = body.slice(0, 60000) + '\n\n_…truncated._';
+
+              if (open) {
+                await github.rest.issues.update({ owner, repo, issue_number: open.number, body });
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: open.number,
+                  body: `🔁 Still affected as of ${today} — ${runUrl}`,
+                });
+                core.info(`Updated nginx issue #${open.number}`);
+              } else {
+                const created = await github.rest.issues.create({
+                  owner, repo, title, labels: [label], body,
+                });
+                core.info(`Opened nginx issue #${created.data.number}`);
+              }
+            } else if (open) {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: open.number,
+                body: `✅ The pin is outside every listed affected range as of ${today} — ${runUrl}. Closing.`,
+              });
+              await github.rest.issues.update({
+                owner, repo, issue_number: open.number, state: 'closed',
+              });
+              core.info(`Closed nginx issue #${open.number} (now clean)`);
+            } else {
+              core.info('Pin is clean; no open nginx issue to close.');
             }

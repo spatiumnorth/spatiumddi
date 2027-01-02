@@ -159,7 +159,7 @@ class NATMappingUpdate(BaseModel):
     every field on every change.
     """
 
-    name: str | None = None
+    name: str | None = Field(default=None, max_length=128)
     kind: str | None = None
     internal_ip: str | None = None
     internal_subnet_id: uuid.UUID | None = None

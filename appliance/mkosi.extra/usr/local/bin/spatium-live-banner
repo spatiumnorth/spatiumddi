@@ -4,7 +4,8 @@
 # SpatiumDDI — k3s + firstboot are gated ``!boot=live``, so nothing
 # serves the Web UI here. It's a recovery environment for repairing an
 # unbootable install or capturing diagnostics. Loops on read so it
-# persists; Ctrl-C drops to a root shell.
+# persists; ``shell`` opens a root shell, and leaving it brings this screen
+# back (the unit has Restart=always, #6472).
 set -eu
 
 clear
@@ -44,7 +45,7 @@ echo
 echo "================================================================="
 echo
 echo "   Re-install to disk:    sudo spatium-install"
-echo "   Get a shell:           press Enter, then Ctrl-D when done"
+echo "   Get a shell:           type 'shell', then Ctrl-D when done"
 echo
 while true; do
     printf "Press Enter to refresh, or type 'install' / 'shell' / 'reboot': "
