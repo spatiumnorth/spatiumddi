@@ -504,6 +504,7 @@ class SyncLoop:
                 # ``current.json`` over the only good config we have.
                 commit_config(self.cfg.state_dir, etag or "")
                 self._prune_dnssec_keys(bundle)
+            self._note_running()
             # #296 A2 — warm-restart readiness. The hostPath cache carries
             # the bundle we just successfully re-applied; the marker tells
             # the K8s readinessProbe this pod is ready to serve without
@@ -562,6 +563,7 @@ class SyncLoop:
                         structural=bundle.get("structural_etag") if bundle else None,
                     )
                 self._bootstrap_fallback(etag, e, before_sync=before_sync)
+            self._note_running()
             return False
 
     def _confirm_live_bundle(self) -> None:
@@ -648,6 +650,41 @@ class SyncLoop:
             reason = str(self.heartbeat.daemon_status.get("reason") or "")
             if reason.startswith("config_apply_"):
                 self.heartbeat.daemon_status = {"status": "ok"}
+
+    def _running_etag(self) -> str:
+        """The bundle the daemon runs, ``""`` when that is no one bundle."""
+        if self._live_etag:
+            return self._live_etag
+        # A revert put the previous bundle back (or never left it).
+        status = self.apply_status
+        if status.status == STATUS_REVERTED and status.etag != status.failed_etag:
+            return status.etag or ""
+        return ""
+
+    def _note_running(self) -> None:
+        """Tell the heartbeat what the agent runs (#7660). Called only once an
+        apply is over, so it never names a bundle still being loaded."""
+        report = getattr(self.heartbeat, "report_running", None)
+        if not callable(report):
+            return
+        report(
+            {
+                "running_etag": self._running_etag(),
+                # Held back (#1403): the rest of the bundle runs, the zone's
+                # copy in another view too. A zone only served unsigned (#6541)
+                # does serve its records.
+                "unserved_zones": [
+                    {"zone": zone, "view": view or None}
+                    for zone, view in sorted(
+                        {
+                            (h.zone, h.view or "")
+                            for h in self.driver.held_back
+                            if not h.unsigned
+                        }
+                    )
+                ],
+            }
+        )
 
     def request_rerender(self) -> None:
         """Apply the next bundle in full though nothing in it changed (#6011):
@@ -1378,6 +1415,8 @@ class SyncLoop:
                     self._cache_etag = None
                 self._confirm_live_bundle()
             self._retry_released_zones()
+            # A zone named held back or released since the apply.
+            self._note_running()
             return
         if resp.status_code in (401, 404):
             # 401 = token expired/invalid. 404 = the server row was deleted
@@ -1520,6 +1559,7 @@ class SyncLoop:
                         self._boot_hold_fallback(failed_etag=etag)
                 self._current_etag = etag
                 self._return_unapplied_ops(bundle, "the structural apply failed")
+                self._note_running()
                 return
             self._current_structural_etag = self._applied_fingerprint(bundle)
             self._cache_etag = None
@@ -1560,6 +1600,7 @@ class SyncLoop:
         # Either applied just above or structurally what was already live.
         self._live_etag = etag
         self._confirm_live_bundle()
+        self._note_running()
 
         # Drain pending record ops via RFC 2136 (no daemon reload)
         dnssec_states: list[dict[str, Any]] = []

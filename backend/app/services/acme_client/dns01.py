@@ -279,9 +279,16 @@ async def solve(db: AsyncSession, fqdn: str, txt_value: str) -> DNS01Handle:
             )
         not_applied = {str(i): s for i, s in states.items() if s != "applied"}
         if not_applied:
+            errors = await db.scalars(
+                select(DNSRecordOp.last_error).where(
+                    DNSRecordOp.id.in_(wait_ids), DNSRecordOp.state != "applied"
+                )
+            )
+            reasons = sorted({e for e in errors if e})
             raise DNS01SolveError(
                 f"TXT record for {challenge_fqdn!r} was not applied by all DNS "
                 f"agents within {timeout:.0f} s (op states: {not_applied})"
+                + (f": {'; '.join(reasons)[:500]}" if reasons else "")
             )
     except Exception:
         # Tear down the committed record so a failed solve doesn't orphan

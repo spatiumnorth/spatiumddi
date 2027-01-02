@@ -56,7 +56,8 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dns import is_agentless
-from app.models.dns import DNSIngestSnapshot, DNSServer, DNSServerZoneState, DNSZone
+from app.models.dns import DNSIngestSnapshot, DNSServer, DNSServerZoneState, DNSView, DNSZone
+from app.services.dns import agent_bundle_store as bundle_store
 from app.services.dns.agent_config import retire_queued_ops
 from app.services.lock_order import lock_zone_rows
 
@@ -121,7 +122,12 @@ async def _retire_queued(db: AsyncSession, server: DNSServer) -> int:
     that its clients write to, the agent keeps the names that were added since the backup
     until their removal, which the restore queued, reaches it."""
     restored = await awaits_restored_zones(db, server.id)
-    return await retire_queued_ops(db, server, but_removals=restored)
+    # #7660 — under views the ops wait for the agent to run the full write. A
+    # split-horizon bundle (geo steering makes one too) ships no record ops.
+    bundle = await bundle_store.newest(db, server)
+    views = await db.scalar(select(DNSView.id).where(DNSView.group_id == server.group_id).limit(1))
+    has_views = views is not None or (bundle is not None and not bundle.ships_ops)
+    return await retire_queued_ops(db, server, but_removals=restored, has_views=has_views)
 
 
 def _bump(server: DNSServer) -> None:

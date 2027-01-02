@@ -360,12 +360,36 @@ A bulk write that began before a render and committed after its records
 query would pass a time gate with records the body never read. Without the
 gate, the full re-render (or a restart replaying `current.json`) would
 drop a record the agent had already applied over RFC 2136. The same gate
-decides which queued ops a split-horizon render retires as applied, so an
-ACME DNS-01 wait never reads an op as applied that no body carries. An op
-the snapshot does not cover rides with the next render, whose dirty mark
-its own commit made.
+decides which queued ops a split-horizon render takes off the incremental
+path. An op the snapshot does not cover rides with the next render, whose
+dirty mark its own commit made.
 
-Only record ops (`create` / `update` / `delete`) are retired that way,
+#### When an op under views is `applied` ([#7660](https://github.com/spatiumnorth/spatiumddi/issues/7660))
+
+A render does not mean that a server serves the change. The render leaves
+the ops it covers in state `rendered`: they are never shipped as ops, and
+they still count as pending (server sync state, the **Sync** tab, Sync with
+Servers, DDNS ingest).
+
+- The agent sends the feature token `running-config`, and its heartbeat's
+  `config` block carries `running_etag` (the bundle named runs, `""` when
+  that is no one bundle) and `unserved_zones` (the zones held back by the
+  zone check, each with its view: a zone of the same name in another view is
+  not affected). It sends a heartbeat as soon as an apply is over.
+- The control plane takes the newest stored bundle with that etag and marks
+  `applied` the `rendered` ops its render covers. An agent that skipped
+  versions confirms all of them at once. The etag is stored in
+  `dns_server.running_config_etag`. The bundle last sent to a server and the
+  one it runs are kept past `dns_agent_bundle_keep_versions`.
+- A bundle the agent could not load, or a zone it held back, makes the ops
+  `failed` with `config not loaded: …` and the agent's reason, which raises
+  `dns_record_op_failed` and ends an ACME wait. Once the agent runs a bundle
+  that carries such an op, it is `applied`.
+- A server that is offline keeps its ops `rendered` until it reports.
+- An agent that does not send the token (an older image, also after a
+  rollback) keeps the earlier behaviour: its ops are `applied` when rendered.
+
+Only record ops (`create` / `update` / `delete`) are handled that way,
 because only they are carried in the zone payload. A DNSSEC op
 (`dnssec_rollover`, and `dnssec_sign` / `dnssec_unsign`, which PowerDNS and
 Technitium act on only from the op) has no carrier in a bundle, so under

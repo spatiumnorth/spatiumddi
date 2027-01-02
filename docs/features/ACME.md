@@ -281,6 +281,9 @@ server whose renders are slow: an agent receives the record with its
 next render, which takes about 30 s at a million records, so the wait
 is two of that server's slowest recent renders plus 10 s, capped at
 55 s so it ends before the web frontend's 60 s proxy timeout (#1184).
+In a group with views the server has to load the whole config that carries
+the record, so the wait is also for the load (two more renders' worth, still
+capped at 55 s).
 If the agent is unreachable or the wait runs out, the endpoint
 returns 504; LE / ACME clients retry automatically. The same call
 again waits for the same change, and answers 200 only once the value
@@ -480,7 +483,12 @@ cloud-hosted DNS-01 layer on top of it (Phases 3–4 below).
    scales with the group's render time (#1184): one render per server in
    the group, plus the one that may already be running, from the slowest
    render the servers have stored, plus 10 s. It is at least 30 s and at
-   most 5 minutes. A
+   most 5 minutes. In a group with views "applied" means that the agent
+   runs a config carrying the record
+   ([#7660](https://github.com/spatiumnorth/spatiumddi/issues/7660)), so an
+   order waits for every server of the group to load it (two more renders'
+   worth is added for that), and fails with the server's reason when one
+   rejects the config. A
    best-effort dnspython lookup runs afterward but never gates
    success. If no managed primary zone covers the FQDN, the order
    fails with a clear `last_error`.
