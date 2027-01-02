@@ -138,7 +138,8 @@ def test_the_same_on_a_signed_zone(
 # (listed before, what named holds now, the new list, what is served)
 BOTH_CHANGED = {
     "peer-adds": ((V1,), (V2,), (V1, V3), {V2, V3}),
-    "both-replace": ((V1,), (V2,), (V3,), {V2}),
+    # The list's change came after the client's was rendered: it is the later one.
+    "both-replace": ((V1,), (V2,), (V3,), {V3}),
     "peer-removes": ((V1, V2), (V1, V2, V3), (V2,), {V2, V3}),
     "added-to-a-deleted-name": ((V1,), (), (V1, V3), {V3}),
 }

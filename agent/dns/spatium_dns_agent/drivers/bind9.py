@@ -12,6 +12,7 @@ import base64
 import binascii
 import contextlib
 import errno
+import functools
 import hashlib
 import ipaddress
 import json
@@ -57,7 +58,6 @@ except ImportError:  # pragma: no cover - runtime-optional
 from ..blocklist_entries import entry_count, iter_entries
 from ..blocklist_names import exception_name, max_rendered_length, render_name
 from ..dns_form import dns_form_target
-from ..ingest import RRsetHistory as _RRsetHistory
 from ..ingest import read_seen_keys as _read_seen_keys
 from ..ingest import read_seen_values as _read_seen_values
 from ..oom_watch import cgroup_memory_limit_bytes as _cgroup_memory_limit_bytes
@@ -66,6 +66,7 @@ from ._forwarders import bind_zone_forwarders as _bind_zone_forwarders
 from ._forwarders import bind_zone_tls_statement as _bind_zone_tls_statement
 from ._forwarders import safe_tls_hostname as _safe_tls_hostname
 from ._forwarders import zone_tls_statement_name as _zone_tls_statement_name
+from ._learned import Rendered, serve_learned
 from ._process import (
     find_running_daemon,
     is_zombie,
@@ -3624,6 +3625,8 @@ class _Listed(NamedTuple):
     withdrawn: set[str]
     #: Listed by an earlier render and since dropped by the control plane.
     unlisted: set[str]
+    #: What was served instead of ``rrsets``, where that differs.
+    served: dict[str, list[tuple[str, str]]]
 
 
 def _listed_bytes(listed: _Listed) -> bytes:
@@ -3632,6 +3635,7 @@ def _listed_bytes(listed: _Listed) -> bytes:
             "listed": listed.rrsets,
             "withdrawn": sorted(listed.withdrawn),
             "unlisted": sorted(listed.unlisted),
+            "served": listed.served,
         }
     ).encode()
 
@@ -3639,7 +3643,7 @@ def _listed_bytes(listed: _Listed) -> bytes:
 def _keep_unlisted(new_root: Path, old_root: Path) -> None:
     """Carry into each staged ``.listed`` the names the control plane has
     stopped listing, so that one it lists again is told from one it has
-    listed all along (:meth:`Bind9Driver._withdrawn_mirrors`)."""
+    listed all along (:meth:`Bind9Driver._serve_mirrors`)."""
     for zname, view in _zone_views_under(new_root):
         rel = _zone_rel(zname, view)
         old = _read_listed(old_root / rel)
@@ -3660,12 +3664,17 @@ def _read_listed(zone_file: Path) -> _Listed:
     try:
         data = json.loads(_listed_sidecar(zone_file).read_text())
         return _Listed(
-            {k: [(str(t), str(r)) for t, r in v] for k, v in data["listed"].items()},
+            _rrsets_from(data["listed"]),
             {str(k) for k in data["withdrawn"]},
             {str(k) for k in data["unlisted"]},
+            _rrsets_from(data["served"]),
         )
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        return _Listed({}, set(), set())
+        return _Listed({}, set(), set(), {})
+
+
+def _rrsets_from(data: dict[str, Any]) -> dict[str, list[tuple[str, str]]]:
+    return {k: [(str(t), str(r)) for t, r in v] for k, v in data.items()}
 
 
 def _owned_from_render(zone_file: Path, origin: str) -> set[str] | None:
@@ -4060,108 +4069,35 @@ def _rdata_value(rtype: str, rdata: str, origin: str) -> bytes:
     return _canon_rdata(rtype, " ".join(rdata.split()), origin)
 
 
-def _judge_learned(
-    key: str,
-    origin: str,
-    held: list[tuple[str, str]],
-    listed: list[tuple[str, str]],
-    seen: _RRsetHistory | None,
-    previous: list[tuple[str, str]] | None,
-    in_view: bool,
-) -> bool | tuple[set[bytes], set[bytes]] | None:
-    """What a render does with a learned RRset named holds (#7658).
-
-    ``held`` is what named holds, ``listed`` what the bundle renders,
-    ``previous`` what the previous render listed (None when unknown) and
-    ``seen`` this agent's read-back history (newest first; None when nothing
-    can be told).
-
-    None: named and the bundle agree. True: named's copy is kept. False: the
-    bundle's replaces it. A pair: both changed, and named's copy is taken
-    without the first set of values and with the second added to it.
-
-    With ``previous``, a bundle that lists it again brings no news and named
-    wins, whatever a read-back saw: its report may never have arrived. A
-    changed list wins over a named that still holds ``previous``, except,
-    without views, where it lists what a read-back saw (named has it already,
-    and an operator's edit also arrives there as a record op). Where named
-    changed too, what the control plane removed or added that no read-back
-    saw is applied on top of named's copy, unless both replaced the same
-    value, where the client wins.
-
-    Without ``previous`` (the first render by this agent, or a name it had
-    not listed) named wins when it differs from the last read-back, when the
-    bundle lists a set named served earlier, when only the TTL differs and
-    when nothing can be told; a value named never served is the bundle's.
-    """
+def _exact(key: str, rrs: list[tuple[str, str]], origin: str) -> set[tuple[str, bytes]]:
     rtype = key.rpartition(" ")[2]
-    history = seen or []
-
-    def exact(rrs: list[tuple[str, str]]) -> set[tuple[str, bytes]]:
-        return {(ttl, _canon_rdata(rtype, r, origin)) for ttl, r in rrs}
-
-    def stored(rrs: list[tuple[str, str]]) -> set[tuple[str, bytes]]:
-        return {(ttl, _rdata_value(rtype, r, origin)) for ttl, r in rrs}
-
-    def values(rrs: list[tuple[str, str]]) -> set[bytes]:
-        return {_rdata_value(rtype, r, origin) for _ttl, r in rrs}
-
-    if exact(held) == exact(listed):
-        return None
-    if previous:
-        if exact(listed) == exact(previous):
-            return True
-        if stored(held) == stored(previous):
-            return not in_view and any(values(listed) == values(s) for s in history if s)
-        before, ours, theirs = values(previous), values(held), values(listed)
-        new = theirs - before - {v for s in history for v in values(s)}
-        gone = before - theirs
-        if (ours - before) and new and (before - ours) & gone:
-            return True
-        drop, add = gone & ours, new - ours
-        return (drop, add) if drop or add else True
-    if not history or values(held) == values(listed):
-        return True
-    if exact(held) != exact(history[0]):
-        return True
-    return any(values(listed) == values(older) for older in history[1:])
+    return {(ttl, _canon_rdata(rtype, r, origin)) for ttl, r in rrs}
 
 
-def _merge_learned(
-    rendered: str,
-    carried: list[str],
-    state: _NamedZoneState,
-    origin: str,
-    leave_out: set[str],
-    merged: Mapping[str, tuple[set[bytes] | None, set[bytes]]],
-) -> tuple[str, list[str]]:
-    """``rendered`` without the RRsets in ``leave_out``, and the merged ones
-    (:func:`_judge_learned`) cut to the values each side contributes. An
-    added value takes named's TTL, so the RRset keeps one."""
-    ttls = {key: line.split(None, 2)[1] for key, line in state.records}
+def _values(key: str, rrs: list[tuple[str, str]], origin: str) -> set[bytes]:
+    rtype = key.rpartition(" ")[2]
+    return {_rdata_value(rtype, r, origin) for _ttl, r in rrs}
 
-    def value(key: str, line: str) -> bytes:
-        return _rdata_value(key.rpartition(" ")[2], line.split(None, 4)[4], origin)
 
+def _line_value(key: str, line: str, origin: str) -> bytes:
+    return _rdata_value(key.rpartition(" ")[2], line.split(None, 4)[4], origin)
+
+
+def _serve_lines(
+    rendered: str, served: dict[str, list[tuple[str, str]]], origin: str
+) -> str:
+    """``rendered`` with the RRsets in ``served`` replaced by those records."""
     out: list[str] = []
+    done: set[str] = set()
     for line in rendered.splitlines():
         key = _render_line_key(line, origin)
-        if key in leave_out:
-            continue
-        if key in merged:
-            if value(key, line) not in merged[key][1]:
-                continue
-            if merged[key][0] is not None:
-                parts = line.split(None, 4)
-                line = " ".join([parts[0], ttls[key], *parts[2:]])
-        out.append(line)
-    kept = []
-    for line in carried:
-        key = _render_line_key(line, origin)
-        drop = merged[key][0] if key in merged else None
-        if not drop or value(key, line) not in drop:
-            kept.append(line)
-    return "".join(line + "\n" for line in out), kept
+        if key not in served:
+            out.append(line)
+        elif key not in done:
+            done.add(key)
+            owner, rtype = line.split(None, 1)[0], key.rpartition(" ")[2]
+            out.extend(f"{owner} {ttl} IN {rtype} {r}" for ttl, r in served[key])
+    return "".join(line + "\n" for line in out)
 
 
 def _zones_differing(
@@ -5641,7 +5577,7 @@ class Bind9Driver(DriverBase):
             _write_durable(
                 _listed_sidecar(path),
                 _listed_bytes(
-                    _Listed(_line_rrsets(lines, origin, mirrors), set(), set())
+                    _Listed(_line_rrsets(lines, origin, mirrors), set(), set(), {})
                 ),
             )
         return apex.notes + timer_notes
@@ -7227,36 +7163,33 @@ class Bind9Driver(DriverBase):
         # Which view's read-back saw named's copy: the one it is carried from.
         seen_view = (source or zv)[1]
         previous = _read_listed(live)
-        withdrawn, merged = self._withdrawn_mirrors(
-            staged,
+        rendered = staged.read_text()
+        mirrors = (self._learned_rrsets or {}).get(str(staged)) or set()
+        served = self._serve_mirrors(
+            rendered,
             zname,
             seen_view,
             state,
-            staged_keys,
+            mirrors & staged_keys,
+            previous.rrsets.keys() - staged_keys,
             owned,
             previous,
             origin,
             view is not None,
         )
-        staged_keys -= withdrawn
-        newer = self._newer_in_named(
-            staged,
-            zname,
-            seen_view,
-            state,
-            staged_keys - merged.keys(),
-            origin,
-            previous.rrsets,
-            view is not None,
-            merged,
-        )
-        # Carried from named, whole or (``merged``) with the bundle's news.
-        from_named = newer | {k for k, (drop, _add) in merged.items() if drop is not None}
-        staged_keys -= from_named
+        # A name the control plane dropped with a value written since is not
+        # its to delete: named's other records of it are carried.
+        dropped = served.keys() - staged_keys
+        written = {k for k in dropped if served[k]}
         if owned is not None:
-            # Shipped, so in ``.owned``; named's values are carried all the same.
-            owned = owned - from_named
+            owned = owned - written
         lines, conflicts = _carried_records(state, origin, staged_keys, owned)
+        lines = [
+            line
+            for line in lines
+            if (key := _render_line_key(line, origin)) not in written
+            or _line_value(key, line, origin) in _values(key, served[key], origin)
+        ]
         if conflicts:
             log.warning(
                 "bind9_dynamic_records_not_carried",
@@ -7266,44 +7199,34 @@ class Bind9Driver(DriverBase):
                 sample=conflicts[:5],
                 detail="a record the control plane manages owns this name",
             )
-        if not lines and not withdrawn and not newer and not merged:
+        changed = {k: served[k] for k in served.keys() - dropped}
+        if not lines and not changed:
             return None
-        rendered = staged.read_text()
-        if withdrawn or newer or merged:
-            rendered, lines = _merge_learned(
-                rendered, lines, state, origin, withdrawn | newer, merged
+        withdrawn = {k for k, rrs in changed.items() if not rrs}
+        if changed:
+            rendered = _serve_lines(rendered, changed, origin)
+            new_listed = _read_listed(staged)
+            _write_new_inode(
+                _listed_sidecar(staged),
+                _listed_bytes(
+                    new_listed._replace(withdrawn=withdrawn, served=changed)
+                ),
             )
-        if merged:
-            log.info(
-                "bind9_learned_values_merged",
-                zone=zname,
-                view=view,
-                rrsets=len(merged),
-                sample=sorted(merged)[:5],
-                detail="named and the bundle both changed a record learned by "
-                "RFC 2136; what the bundle newly adds or removes is applied to "
-                "named's copy",
-            )
-        if newer:
             log.info(
                 "bind9_learned_values_kept_from_named",
                 zone=zname,
                 view=view,
-                rrsets=len(newer),
-                sample=sorted(newer)[:5],
-                detail="named holds a newer value than the bundle for a record "
-                "learned by RFC 2136; named's copy is kept",
+                rrsets=len(changed),
+                sample=sorted(changed)[:5],
+                detail="named and the bundle differ on a record learned by RFC "
+                "2136; served is what named holds with what the bundle newly "
+                "adds, removes or re-times",
             )
         if withdrawn:
-            # The list will bring them back unchanged until the control plane
-            # learns of the deletion, and neither ``.owned`` nor the read-back
-            # remembers it by then (#7658).
-            _write_new_inode(
-                _listed_sidecar(staged),
-                _listed_bytes(_read_listed(staged)._replace(withdrawn=withdrawn)),
-            )
             # Named's copy wins for these: not the control plane's to keep, so
-            # a third party that adds one back is carried, not dropped.
+            # a third party that adds one back is carried, not dropped. The
+            # list will bring them back unchanged until the control plane
+            # learns of the deletion, and ``.listed`` remembers it (#7658).
             _append_owned(
                 _owned_sidecar(staged), "".join(f"-{k}\n" for k in sorted(withdrawn))
             )
@@ -7352,114 +7275,72 @@ class Bind9Driver(DriverBase):
         )
         return None
 
-    def _withdrawn_mirrors(
+    def _serve_mirrors(
         self,
-        staged: Path,
+        rendered: str,
         zname: str,
         view: str | None,
         state: _NamedZoneState,
-        staged_keys: set[str],
+        listed_keys: set[str],
+        dropped_keys: Collection[str],
         owned: set[str] | None,
         previous: _Listed,
         origin: str,
         in_view: bool,
-    ) -> tuple[set[str], dict[str, tuple[set[bytes] | None, set[bytes]]]]:
-        """The ingest-mirror RRsets of the render to leave out: named held
-        them and no longer does (#2850).
+    ) -> dict[str, list[tuple[str, str]]]:
+        """What to serve for the ingest-mirror RRsets where that is not what
+        the bundle renders (#2850, #7658); ``{}`` records: nothing.
 
         A mirror row (``learned``) is the control plane's copy of a record a
-        third party wrote; it is swept only once a report without it reaches
-        the control plane. A third party that deletes the record before that
-        leaves the row in the bundle, and rendered over named's copy the
-        record is served again, read back by the next sweep, and the row is
-        never swept. So for a mirror named's copy wins, when named is known to
-        have held it: a sweep of that view read it at any time (``.keys``, or
-        the history in ``.values``, which remembers a name the last sweep did
-        not find), the agent shipped it here (``.owned``), or the previous
-        render already left it out (``.listed``). A mirror named never held is
-        one a peer server learned, on its way here, and is rendered as before.
-        Managed records are never withdrawn: for them the render wins.
+        third party wrote, as old as the last report that arrived. So named's
+        copy is merged with what the bundle changed since the previous render
+        (:func:`~spatium_dns_agent.drivers._learned.serve_learned`).
+        ``dropped_keys`` were listed by the previous render and are no longer.
+
+        Named is known to have held a name when a sweep of that view read it
+        (``.keys``, or the history in ``.values``, which remembers a name the
+        last sweep did not find), the agent shipped it here (``.owned``), or
+        the previous render already left it out (``.listed``). One it never
+        held is a peer server's record, on its way here. Managed records are
+        none of this: for them the render wins.
 
         In a view, a name the control plane had dropped and lists again is
         rendered: an operator made it again, and no record op will. Without
         views the op does.
-
-        Also returns the deleted RRsets to which the bundle has since added a
-        value that is neither in the previous list nor read by a sweep:
-        ``{key: (None, values to render)}``.
         """
-        mirrors = (self._learned_rrsets or {}).get(str(staged))
-        if not mirrors:
-            return set(), {}
-        held = {key for key, _line in state.records}
+        keys = listed_keys | set(dropped_keys)
+        if not keys:
+            return {}
+        held = _line_rrsets((line for _k, line in state.records), origin, keys)
+        listed = _line_rrsets(rendered.splitlines(), origin, keys)
+        history = _read_seen_values(self.state_dir, zname, view)
         evidence: set[str] = set(owned or ()) | previous.withdrawn
-        history = _read_seen_values(self.state_dir, zname, view) or {}
         if view is None:
             evidence |= _read_seen_keys(self.state_dir, zname) or set()
-        evidence |= {k for k, (seen, _gone) in history.items() if any(seen)}
+        evidence |= {k for k, (seen, _gone) in (history or {}).items() if any(seen)}
         if in_view:
             evidence -= previous.unlisted - previous.rrsets.keys()
-        deleted = {
-            key
-            for key in mirrors
-            if key in staged_keys and key not in held and key in evidence
-        }
-        listed = _line_rrsets(staged.read_text().splitlines(), origin, deleted)
-        added: dict[str, tuple[set[bytes] | None, set[bytes]]] = {}
-        for key in deleted:
-            rtype = key.rpartition(" ")[2]
-            old = [previous.rrsets.get(key, []), *history.get(key, ([], 0))[0]]
-            known = {_rdata_value(rtype, r, origin) for s in old for _t, r in s}
-            new = {_rdata_value(rtype, r, origin) for _t, r in listed.get(key, [])}
-            if known and new - known:
-                added[key] = (None, new - known)
-        return deleted - added.keys(), added
-
-    def _newer_in_named(
-        self,
-        staged: Path,
-        zname: str,
-        view: str | None,
-        state: _NamedZoneState,
-        staged_keys: set[str],
-        origin: str,
-        previous: dict[str, list[tuple[str, str]]],
-        in_view: bool,
-        merged: dict[str, tuple[set[bytes] | None, set[bytes]]],
-    ) -> set[str]:
-        """The ingest-mirror RRsets of the render to take whole from named:
-        values and TTL (#7658). Adds to ``merged`` those to take from named
-        with the bundle's news applied. See :func:`_judge_learned`.
-
-        The mirror row is what an ingest sweep last read, so a client that
-        changed the value since had it replaced by the older one. Logs the
-        RRsets where the render does replace what named holds.
-        """
-        mirrors = ((self._learned_rrsets or {}).get(str(staged)) or set()) & staged_keys
-        if not mirrors:
-            return set()
-        held = _line_rrsets((line for _k, line in state.records), origin, mirrors)
-        listed = _line_rrsets(staged.read_text().splitlines(), origin, mirrors)
-        seen = _read_seen_values(self.state_dir, zname, view)
-        newer: set[str] = set()
+        served: dict[str, list[tuple[str, str]]] = {}
         replaced: list[str] = []
-        for key in sorted(mirrors & held.keys() & listed.keys()):
-            history = None if seen is None else seen.get(key, ([[]], 0))[0]
-            verdict = _judge_learned(
-                key,
-                origin,
-                held[key],
-                listed[key],
-                history,
-                previous.get(key),
-                in_view,
+        for key in sorted(keys):
+            rtype = key.rpartition(" ")[2]
+            before = previous.rrsets.get(key)
+            mine, theirs = held.get(key, []), listed.get(key, [])
+            out = serve_learned(
+                mine,
+                theirs,
+                None
+                if before is None
+                else Rendered(before, previous.served.get(key, before)),
+                None if history is None else history.get(key, ([[]], 0))[0],
+                held_before=bool(mine) or key in evidence,
+                in_view=in_view,
+                value=functools.partial(_rdata_value, rtype, origin=origin),
             )
-            if verdict is True:
-                newer.add(key)
-            elif verdict is False:
+            if _exact(key, out, origin) != _exact(key, theirs, origin):
+                served[key] = out
+            elif mine and _exact(key, mine, origin) != _exact(key, out, origin):
                 replaced.append(key)
-            elif verdict is not None:
-                merged[key] = verdict
         if replaced:
             log.info(
                 "bind9_learned_values_replaced",
@@ -7470,7 +7351,7 @@ class Bind9Driver(DriverBase):
                 detail="the control plane lists a newer value than named holds "
                 "for a record learned by RFC 2136; the render replaces it",
             )
-        return newer
+        return served
 
     def _settle_unfrozen_serials(
         self,
@@ -7653,6 +7534,7 @@ class Bind9Driver(DriverBase):
         Never raises: the op is applied whatever happens to this note."""
         try:
             self._note_owned(op)
+            self._note_listed(op)
         except Exception as exc:  # noqa: BLE001 — bookkeeping, not the op
             log.warning("bind9_owned_sidecar_write_failed", error=str(exc))
 
@@ -7679,6 +7561,53 @@ class Bind9Driver(DriverBase):
         origin = zname.lower() + "."
         key = f"{_canon_owner(str(rec.get('name') or '@'), origin)} {str(rec['type']).upper()}"
         _append_owned(sidecar, f"{mark}{key}\n")
+
+    def _note_listed(self, op: dict[str, Any]) -> None:
+        """An applied record op is what named was last given for a learned
+        name, so it is what the next render compares its list with (#7658)."""
+        rec = op.get("record")
+        zname = str(op.get("zone_name") or "").rstrip(".")
+        if op.get("op") not in RRSET_OP_KINDS or not isinstance(rec, dict) or not zname:
+            return
+        sidecar = self._live_owned_sidecar(zname)  # no views: views take no ops
+        if sidecar is None:
+            return
+        zone_file = sidecar.with_name(sidecar.name.removesuffix(".owned"))
+        listed = _read_listed(zone_file)
+        origin = zname.lower() + "."
+        rtype = str(rec.get("type") or "").upper()
+        key = f"{_canon_owner(str(rec.get('name') or '@'), origin)} {rtype}"
+        before = listed.rrsets.get(key)
+        if before is None:
+            return
+        own = _wire_value(rtype, rec.get("value") or "", rec)
+        own_value = _rdata_value(rtype, own, origin)
+        ttl = rec.get("ttl")
+        rrset = rec.get("rrset") if isinstance(rec.get("rrset"), dict) else None
+        if rrset is not None and rrset.get("members") is not None:
+            # The whole RRset, with the TTL of the record that was edited.
+            old = {_rdata_value(rtype, r, origin): t for t, r in before}
+            fallback = rrset.get("ttl") if rrset.get("ttl") is not None else ttl
+            after = []
+            for member in rrset["members"]:
+                wire = _wire_value(rtype, member.get("value") or "", member)
+                value = _rdata_value(rtype, wire, origin)
+                known = None if value == own_value else old.get(value)
+                new_ttl = fallback if known is None else known
+                after.append((str(3600 if new_ttl is None else new_ttl), wire))
+        else:
+            after = [
+                (t, r) for t, r in before if _rdata_value(rtype, r, origin) != own_value
+            ]
+            if rec.get("rrset_action") == "add":
+                after.append((str(3600 if ttl is None else ttl), own))
+            elif rec.get("rrset_action") != "delete_value":
+                return
+        served = {k: v for k, v in listed.served.items() if k != key}
+        listed.rrsets[key] = after  # kept when empty: a peer may add again
+        _write_new_inode(
+            _listed_sidecar(zone_file), _listed_bytes(listed._replace(served=served))
+        )
 
     def _live_owned_sidecar(self, zname: str) -> Path | None:
         """The live ``.owned`` of zone ``zname`` (no views), matched without

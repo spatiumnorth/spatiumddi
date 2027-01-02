@@ -336,7 +336,8 @@ def write_seen_values(
         gone = 0 if now else gone + 1
         if gone > _SEEN_GONE_MAX:
             continue
-        older = [s for s in history if s and s != now]
+        # An empty reading stays: it says the name was read without a value.
+        older = [s for s in history if s != now]
         rrsets[key] = {"seen": [now, *older][:_SEEN_HISTORY], "gone": gone}
     path = seen_values_path(state_dir, zone, view)
     path.parent.mkdir(parents=True, exist_ok=True)
