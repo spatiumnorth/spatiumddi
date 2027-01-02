@@ -144,3 +144,14 @@ def test_a_bundle_that_lags_the_client_keeps_named(
     _swept(driver, V2)
     _swept(driver, V2)
     assert _apply(driver, monkeypatch, _state(V2), [(V1, 300)]) == {("300", V2)}
+
+
+def test_the_rendered_config_push_leaves_the_bookkeeping_out(tmp_path: Path) -> None:
+    from spatium_dns_agent.admin_pusher import _walk_rendered
+
+    zones = tmp_path / "rendered" / "zones"
+    zones.mkdir(parents=True)
+    for name in ("z.db", "z.db.owned", "z.db.listed"):
+        (zones / name).write_text("x\n")
+    pushed = [Path(rel).name for rel, _text in _walk_rendered(tmp_path / "rendered")]
+    assert pushed == ["z.db"]
