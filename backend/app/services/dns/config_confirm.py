@@ -30,10 +30,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import Select, and_, func, or_, select, update
+from sqlalchemy import Select, and_, func, not_, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.dns import DNSAgentBundle, DNSRecordOp, DNSServer
+from app.models.dns import DNSAgentBundle, DNSRecordOp, DNSServer, DNSView, DNSZone
 from app.services.agents.config_apply import FAILED_STATUSES, is_partial_apply
 from app.services.dns.agent_config import RETIRE_CHUNK, _covered_by
 from app.services.dns.record_ops import RENDERED_OP_STATE, mark_ops_applied
@@ -80,12 +80,13 @@ async def settle_running_config(
             select(
                 DNSServer.running_config_etag,
                 DNSServer.config_apply_error,
+                DNSServer.group_id,
             ).where(DNSServer.id == server_id)
         )
     ).one_or_none()
     if server is None:
         return 0
-    running, apply_error = server
+    running, apply_error = server.running_config_etag, server.config_apply_error
     rendered = and_(DNSRecordOp.server_id == server_id, DNSRecordOp.state == RENDERED_OP_STATE)
     not_loaded = and_(
         DNSRecordOp.server_id == server_id,
@@ -104,26 +105,19 @@ async def settle_running_config(
     report = report or {}
     status = report.get("status")
     error = apply_error if status != "ok" else None
-    unserved = sorted(
-        {
-            str(z).rstrip(".").lower()
-            for z in report.get("unserved_zones") or []
-            if isinstance(z, str)
-        }
-    )
-    zone_key = func.lower(func.rtrim(DNSRecordOp.zone_name, "."))
     changed = 0
 
     covered = await _bundle_covers(db, server_id, running)
     if covered is not None:
         conds = [or_(rendered, not_loaded), covered]
-        if unserved:
+        held = await _held_back(db, server.group_id, report.get("unserved_zones"))
+        if held is not None:
             changed += await _fail(
                 db,
-                select(DNSRecordOp.id).where(rendered, covered, zone_key.in_(unserved)),
+                select(DNSRecordOp.id).where(rendered, covered, held),
                 f"the zone is held back on this server: {error or 'see the server status'}",
             )
-            conds.append(zone_key.not_in(unserved))
+            conds.append(not_(held))
         changed += await _apply(db, select(DNSRecordOp.id).where(*conds))
 
     # The bundle the agent could not load. What the running one covers was
@@ -144,6 +138,50 @@ async def settle_running_config(
                 f"{error or 'see the server status'}",
             )
     return changed
+
+
+async def _held_back(db: AsyncSession, group_id: uuid.UUID | None, reported: Any) -> Any | None:
+    """The ops of the zones the agent holds back, ``None`` when it holds none.
+
+    The same name can be a zone of its own in each of several views, and the
+    agent holds back one copy. That copy is the zone's pinned to that view if
+    there is one, else the unpinned zone's. A view SpatiumDDI has no row for (a
+    geo view, the catch-all, #530) carries every zone of the name.
+    """
+    copies = {
+        (str(z["zone"]).rstrip(".").lower(), str(z.get("view") or ""))
+        for z in (reported if isinstance(reported, list) else [])
+        if isinstance(z, dict) and z.get("zone")
+    }
+    if not copies:
+        return None
+    names = {name for name, _view in copies}
+    views = {
+        view.id: view.name
+        for view in await db.execute(
+            select(DNSView.id, DNSView.name).where(DNSView.group_id == group_id)
+        )
+    }
+    pins: dict[str, dict[str, list[uuid.UUID]]] = {name: {} for name in names}
+    zone_key = func.lower(func.rtrim(DNSZone.name, "."))
+    for zone in await db.execute(
+        select(DNSZone.id, zone_key.label("name"), DNSZone.view_id).where(
+            DNSZone.group_id == group_id, zone_key.in_(names)
+        )
+    ):
+        pin = views.get(zone.view_id, "") if zone.view_id else ""
+        pins[zone.name].setdefault(pin, []).append(zone.id)
+    held: set[uuid.UUID] = set()
+    for name, view in copies:
+        if view and view in views.values():
+            held.update(pins[name].get(view) or pins[name].get("", []))
+        else:
+            held.update(i for ids in pins[name].values() for i in ids)
+    op_zone = func.lower(func.rtrim(DNSRecordOp.zone_name, "."))
+    return or_(
+        func.coalesce(DNSRecordOp.zone_id.in_(held), False),
+        and_(DNSRecordOp.zone_id.is_(None), op_zone.in_(names)),
+    )
 
 
 async def _bundle_covers(db: AsyncSession, server_id: uuid.UUID, etag: str) -> Any | None:

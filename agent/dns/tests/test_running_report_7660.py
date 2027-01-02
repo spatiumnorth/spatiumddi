@@ -150,10 +150,14 @@ def test_a_first_load_that_fails_runs_nothing(
 def test_a_held_back_zone_is_named(agent_cfg: AgentConfig, cp: _ControlPlane) -> None:
     loop, beat, driver = _agent(agent_cfg)
     driver.hold = (
+        HeldZone("bad.test", "inner", "no NS", True),
         HeldZone("bad.test", "default", "no NS", True),
         HeldZone("signed.test", None, "ttl", True, unsigned=True),
     )
     loop._poll_once()
     beat.send_once()
     assert cp.beats[-1]["running_etag"] == "v1"
-    assert cp.beats[-1]["unserved_zones"] == ["bad.test"]
+    assert cp.beats[-1]["unserved_zones"] == [
+        {"zone": "bad.test", "view": "default"},
+        {"zone": "bad.test", "view": "inner"},
+    ]

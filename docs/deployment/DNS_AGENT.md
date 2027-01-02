@@ -420,8 +420,9 @@ Servers, DDNS ingest).
 
 - The agent sends the feature token `running-config`, and its heartbeat's
   `config` block carries `running_etag` (the bundle named runs, `""` when
-  that is no one bundle) and `unserved_zones` (zones held back by the zone
-  check). It sends a heartbeat as soon as an apply is over.
+  that is no one bundle) and `unserved_zones` (the zones held back by the
+  zone check, each with its view: a zone of the same name in another view is
+  not affected). It sends a heartbeat as soon as an apply is over.
 - The control plane takes the newest stored bundle with that etag and marks
   `applied` the `rendered` ops its render covers. An agent that skipped
   versions confirms all of them at once. The etag is stored in
