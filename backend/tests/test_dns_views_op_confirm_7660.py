@@ -13,6 +13,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -50,7 +51,7 @@ class Agent:
         running: str = "",
         *,
         features: dict[str, str] = REPORTS,
-        unserved: list[str] | None = None,
+        unserved: list[dict[str, Any]] | None = None,
         **config: Any,
     ) -> None:
         block: dict[str, Any] = {"status": "ok", "etag": running or None, **config}
@@ -254,13 +255,61 @@ async def test_a_held_back_zone_does_not_confirm(
         status="reverted",
         failed_etag=etag,
         error=f"partial apply: held back: {held}",
-        unserved=[held],
+        unserved=[{"zone": held, "view": "default"}],
     )
     assert await _states(db_session, ids) == ["failed"]
     [reason] = await _errors(db_session, ids)
     assert "held back" in reason
     await agent.heartbeat(etag)
     assert await _states(db_session, ids) == ["applied"]
+
+
+@pytest.mark.parametrize(
+    ("held_view", "failed"),
+    [
+        ("inner", ["inner"]),
+        ("default", ["outer"]),
+        # A view of geo steering carries every zone of the name.
+        ("spatium-geo-1", ["inner", "outer"]),
+    ],
+)
+@pytest.mark.parametrize("outer_pinned", [True, False])
+async def test_a_zone_of_the_same_name_in_another_view_is_confirmed(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    held_view: str,
+    failed: list[str],
+    outer_pinned: bool,
+) -> None:
+    group, outer, [agent] = await _group(client, db_session)
+    default = await db_session.scalar(select(DNSView).where(DNSView.group_id == group.id))
+    view = DNSView(group_id=group.id, name="inner", match_clients=["192.0.2.0/24"])
+    db_session.add(view)
+    await db_session.flush()
+    inner = DNSZone(
+        group_id=group.id, name=outer.name, zone_type="primary", kind="forward", view_id=view.id
+    )
+    if outer_pinned:
+        assert default is not None
+        outer.view_id = default.id
+    db_session.add(inner)
+    await db_session.commit()
+    await agent.heartbeat()
+    ops = {"inner": await _change(db_session, inner), "outer": await _change(db_session, outer)}
+    etag = await agent.render()
+    await agent.heartbeat(
+        etag,
+        status="reverted",
+        failed_etag=etag,
+        error="partial apply: held back",
+        unserved=[{"zone": outer.name.rstrip("."), "view": held_view}],
+    )
+    for which, ids in ops.items():
+        want = "failed" if which in failed else "applied"
+        assert await _states(db_session, ids) == [want], which
+    await agent.heartbeat(etag)
+    for ids in ops.values():
+        assert await _states(db_session, ids) == ["applied"]
 
 
 async def test_an_agent_that_does_not_report_keeps_the_old_behaviour(

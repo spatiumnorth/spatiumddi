@@ -670,11 +670,19 @@ class SyncLoop:
         report(
             {
                 "running_etag": self._running_etag(),
-                # Held back (#1403): the rest of the bundle runs. A zone only
-                # served unsigned (#6541) does serve its records.
-                "unserved_zones": sorted(
-                    {h.zone for h in self.driver.held_back if not h.unsigned}
-                ),
+                # Held back (#1403): the rest of the bundle runs, the zone's
+                # copy in another view too. A zone only served unsigned (#6541)
+                # does serve its records.
+                "unserved_zones": [
+                    {"zone": zone, "view": view or None}
+                    for zone, view in sorted(
+                        {
+                            (h.zone, h.view or "")
+                            for h in self.driver.held_back
+                            if not h.unsigned
+                        }
+                    )
+                ],
             }
         )
 
