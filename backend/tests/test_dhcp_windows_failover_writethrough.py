@@ -114,6 +114,25 @@ class FakeWindows:
     async def remove_reservation(self, server: Any, *, scope_id: str, mac_address: str) -> None:
         self.calls.append(("remove_reservation", server.name))
 
+    # What the write-through reads before a write it may have to undo (#6182).
+    async def read_scope_state(self, server: Any, scope_id: str) -> Any:
+        return dict(self._scopes(server).get(scope_id) or {})
+
+    async def restore_scope_state(self, server: Any, *, scope_id: str, state: Any, **kw) -> None:
+        self.calls.append(("restore_scope", server.name))
+
+    async def read_reservations(self, server: Any, *, scope_id: str, mac_addresses: Any) -> Any:
+        return None
+
+    async def restore_reservations(self, server: Any, **kw) -> None:
+        self.calls.append(("restore_reservations", server.name))
+
+    async def read_exclusions(self, server: Any, *, scope_id: str, ranges: Any) -> Any:
+        return None
+
+    async def restore_exclusions(self, server: Any, **kw) -> None:
+        self.calls.append(("restore_exclusions", server.name))
+
     async def apply_exclusion(self, server: Any, *, scope_id: str, **kw) -> bool:
         held = scope_id in self._scopes(server)
         self.calls.append(("apply_exclusion", server.name, held))
@@ -442,6 +461,7 @@ async def test_reservation_for_a_scope_no_member_holds_is_refused(db_session, fa
 @pytest.mark.asyncio
 async def test_exclusion_lands_on_holders_only(db_session, fake) -> None:
     _g, _s, scope = await _group(db_session)
+    db_session.add(DHCPPool(scope_id=scope.id, start_ip="10.30.0.10", end_ip="10.30.0.200"))
     drv = fake({"dhcp1": {}, "dhcp2": {"scopes": {SID: {"active": True}}}})
     pool = DHCPPool(
         scope_id=scope.id, start_ip="10.30.0.50", end_ip="10.30.0.60", pool_type="excluded"
@@ -649,6 +669,7 @@ async def test_a_range_that_would_overlap_split_halves_is_refused(db_session, fa
 async def test_removing_a_split_scopes_exclusion_is_refused(db_session, fake) -> None:
     """Pushed to both holders, it would widen dhcp1 into dhcp2's half."""
     _g, _s, scope = await _group(db_session)
+    db_session.add(DHCPPool(scope_id=scope.id, start_ip="10.30.0.10", end_ip="10.30.0.200"))
     pool = DHCPPool(
         scope_id=scope.id, start_ip="10.30.0.101", end_ip="10.30.0.200", pool_type="excluded"
     )
@@ -664,6 +685,7 @@ async def test_removing_a_split_scopes_exclusion_is_refused(db_session, fake) ->
 @pytest.mark.asyncio
 async def test_adding_an_exclusion_to_a_split_scope_needs_no_probe(db_session, fake) -> None:
     _g, _s, scope = await _group(db_session)
+    db_session.add(DHCPPool(scope_id=scope.id, start_ip="10.30.0.10", end_ip="10.30.0.200"))
     pool = DHCPPool(
         scope_id=scope.id, start_ip="10.30.0.50", end_ip="10.30.0.60", pool_type="excluded"
     )
@@ -758,3 +780,23 @@ async def test_api_edit_puts_a_scope_held_nowhere_back_where_it_is_told(
     )
     assert resp.status_code == 200, resp.text
     assert [c for c in drv.calls if c[0] == "apply_scope"] == [("apply_scope", "dhcp2", True, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_type", ["Dynamic", "", "xdj13-not-a-type"])
+async def test_a_legacy_unknown_pool_type_is_refused_not_pushed_as_an_exclusion(
+    db_session, fake, legacy_type: str
+) -> None:
+    """#5526: a row stored by the old edit with a type Windows has no meaning for
+    is refused before any member is written, instead of becoming an exclusion."""
+    _g, _s, scope = await _group(db_session)
+    drv = fake({"dhcp1": {"scopes": {SID: {"active": True}}}, "dhcp2": {}})
+    pool = DHCPPool(
+        scope_id=scope.id, start_ip="10.30.0.50", end_ip="10.30.0.60", pool_type=legacy_type
+    )
+    db_session.add(pool)
+    await db_session.flush()
+    with pytest.raises(wt.WindowsPushError, match="pool_type"):
+        await wt.push_pool_change(db_session, pool, action="update")
+    assert drv.written("apply_exclusion") == []
+    assert drv.written("apply_scope") == []

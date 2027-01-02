@@ -182,7 +182,7 @@ async def test_smb_failed_write_removes_the_staged_tmp(monkeypatch: pytest.Monke
     fake = types.ModuleType("smbclient")
     fake.register_session = lambda *_a, **_k: None  # type: ignore[attr-defined]
     fake.open_file = lambda *_a, **_k: _FakeFile()  # type: ignore[attr-defined]
-    fake.remove = removed.append  # type: ignore[attr-defined]
+    fake.remove = lambda path, **_k: removed.append(path)  # type: ignore[attr-defined]
     fake.rename = lambda *_a, **_k: None  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "smbclient", fake)
 

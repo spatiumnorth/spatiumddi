@@ -21,6 +21,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -31,6 +32,7 @@ from app.core.security import hash_password
 from app.models.auth import Group, Role, User
 from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.models.metrics import DNSZoneMetricSample
 from app.services.ai.tools import REGISTRY
 from app.services.ai.tools.base import ToolPermissionDenied
 
@@ -43,28 +45,40 @@ AUDITED_TOKEN_BINDING_TOOLS = frozenset(
         "list_dns_zones",
         "query_dns_records",
         "list_dns_records",
+        "find_dangling_dns_records",
         "find_zone_dnssec_info",
         "find_dns_zone_drift",
+        "find_dns_zone_statistics",
+        "find_dns_secondary_health",
+        "find_zone_transfers",
+        "find_dns_delegation_health",
         "find_zone_update_acls",
+        "find_scheduled_dns_changes",
         "preview_zone_template",
         # IPAM — list filtered by the bound subnets, or by-id gated on them.
         "list_ip_spaces",
         "list_ip_blocks",
         "list_subnets",
         "find_subnets_decommissioning",
+        "find_subnet_forecasts",
         "get_subnet_summary",
         "find_subnet_reconciliation",
         "get_subnet_utilization_trend",
         "find_stale_ips",
         "find_ip",
         "find_ip_addresses",
+        "find_ip_timeline",
         "find_by_tag",
         # Shared search engine, which narrows results to the bound instances.
         "global_search",
+        # Filters its subnets and zones to the token's grants (#2251).
+        "preview_populate_ipam_from_dns",
         # No resource data.
         "ask_yes_no",
         "help_write_permission",
         "maintenance_status",
+        # Sections need a type-wide grant; an instance-bound token gets none (#2143).
+        "get_platform_summary",
     }
 )
 
@@ -172,6 +186,12 @@ async def _estate(db: AsyncSession) -> _Estate:
         )
         zones.append(zone)
     e.zone_a, e.zone_b = zones
+    # Counters for the zone outside the binding, for find_dns_zone_statistics.
+    db.add(
+        DNSZoneMetricSample(
+            server_id=e.server_b.id, zone_id=e.zone_b.id, bucket_at=datetime.now(UTC), queries=5
+        )
+    )
 
     space = IPSpace(name=f"sp-{tag}")
     db.add(space)

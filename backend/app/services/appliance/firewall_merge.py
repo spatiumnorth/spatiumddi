@@ -41,8 +41,10 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from app.services.appliance.firewall import (
+    _bmp_rule,
     _dhcp_ha_rule,
     _emit_family_rule,
+    _emit_pod_rule,
     _profile_name,
     _split_families,
 )
@@ -313,13 +315,66 @@ def policy_set_from_orm(policies: list[FirewallPolicy], aliases: list[FirewallAl
 # is cached — an unseeded DB renders from the in-code builtins UNcached so a
 # fresh seed (or a 3c edit after reset_policy_cache) is picked up at once.
 _CACHE_TTL = 5.0
-_shared_cache: dict[str, Any] = {"at": -1e9, "ps": None}
+_shared_cache: dict[str, Any] = {"at": -1e9, "ps": None, "gen": None}
+
+# Cross-replica invalidation (#5483): ``reset_policy_cache`` only clears the
+# replica that served the write, so a write also bumps this Redis counter and a
+# cache hit is honoured only while the counter still matches the one the
+# snapshot was built under. Best-effort — with Redis down the TTL alone governs.
+_GEN_KEY = "spatium:firewall:policy_gen"
+_GEN_TIMEOUT = 0.5
+
+
+async def _policy_generation() -> str | None:
+    """The current counter, ``""`` if never bumped, ``None`` if Redis can't say.
+
+    Read on every heartbeat render, so it rides the process's pooled client
+    (#3693: a fresh client per call pays a TCP connect + handshake each time)
+    under the same kwargs as the health probes, which keeps the single shared
+    slot from thrashing. ``wait_for`` is the hard bound: a dead Sentinel set
+    would otherwise cost one connect timeout per sentinel.
+    """
+    try:
+        import asyncio
+
+        from app.config import settings
+        from app.core.redis_client import shared_async_redis
+
+        client = shared_async_redis(settings.redis_url, socket_connect_timeout=2, socket_timeout=2)
+        val = await asyncio.wait_for(client.get(_GEN_KEY), timeout=_GEN_TIMEOUT)
+        return "" if val is None else str(val)
+    except Exception:  # noqa: BLE001 — advisory; fall back to the TTL
+        return None
+
+
+async def bump_policy_generation() -> None:
+    """Tell every API replica its cached snapshot is stale (best-effort)."""
+    client = None
+    try:
+        from app.config import settings
+        from app.core.redis_client import make_async_redis
+
+        client = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=_GEN_TIMEOUT,
+            socket_timeout=_GEN_TIMEOUT,
+        )
+        await client.incr(_GEN_KEY)
+    except Exception:  # noqa: BLE001 — advisory; the 5 s TTL still bounds it
+        pass
+    finally:
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def reset_policy_cache() -> None:
     """Drop the shared snapshot — called by the 3c CRUD path after any edit."""
     _shared_cache["at"] = -1e9
     _shared_cache["ps"] = None
+    _shared_cache["gen"] = None
 
 
 async def load_policy_set(db: Any) -> PolicySet:
@@ -328,7 +383,11 @@ async def load_policy_set(db: Any) -> PolicySet:
     now = time.monotonic()
     cached = _shared_cache["ps"]
     if cached is not None and (now - _shared_cache["at"]) < _CACHE_TTL:
-        return cached
+        gen = await _policy_generation()
+        if gen is None or gen == _shared_cache["gen"]:
+            return cached
+        reset_policy_cache()
+    gen = await _policy_generation()
 
     from sqlalchemy import select
     from sqlalchemy.orm import selectinload
@@ -352,6 +411,7 @@ async def load_policy_set(db: Any) -> PolicySet:
     ps = policy_set_from_orm(list(rows), list(aliases))
     _shared_cache["ps"] = ps
     _shared_cache["at"] = now
+    _shared_cache["gen"] = gen
     return ps
 
 
@@ -406,6 +466,10 @@ class MergeContext:
     # inherit it.
     kubelet_v4: tuple[str, ...]
     kubelet_v6: tuple[str, ...]
+    # The part of the 6443 sources that may arrive on any interface: peers and
+    # the operator's allowlist.
+    kubeapi_any_v4: tuple[str, ...]
+    kubeapi_any_v6: tuple[str, ...]
     mgmt_v4: tuple[str, ...]
     mgmt_v6: tuple[str, ...]
     vip_v4: tuple[str, ...]
@@ -446,6 +510,7 @@ class MergeContext:
         )
         # #993 — pod ∪ svc only; see the note on MergeContext.kubelet_v4.
         kubelet_v4, kubelet_v6 = _split_families(list(pod_cidrs or []) + list(service_cidrs or []))
+        any_v4, any_v6 = _split_families(list(cluster_peer_cidrs or []) + list(kubeapi_cidrs))
         mgmt_v4, mgmt_v6 = _split_families(list(mgmt_cidrs or []))
         vv4, vv6 = _split_families(list(vip_cidrs or []))
         return cls(
@@ -464,6 +529,8 @@ class MergeContext:
             kubeapi_v6=tuple(api_v6),
             kubelet_v4=tuple(kubelet_v4),
             kubelet_v6=tuple(kubelet_v6),
+            kubeapi_any_v4=tuple(any_v4),
+            kubeapi_any_v6=tuple(any_v6),
             mgmt_v4=tuple(mgmt_v4),
             mgmt_v6=tuple(mgmt_v6),
             vip_v4=tuple(vv4),
@@ -631,12 +698,26 @@ def compile_firewall_from_policies(
     # is per-node (the seeded role rules carry NULL comments by design).
     role_tcp: set[int] = set()
     role_udp: set[int] = set()
+    # #5479 — role rules that are NOT an unscoped tcp/udp accept with ports
+    # (a source-scoped accept, any drop, an icmp rule, a portless rule) used
+    # to be skipped here, so an edit to them was saved and never rendered.
+    # They are emitted below, drops first, in the overlay's nft shapes.
+    role_scoped: list[_Rule] = []
     for role in ctx.roles:
         pol = ps.roles.get(role)
         if pol is None or not pol.enabled:
             continue
         for r in pol.rules:
-            if not r.enabled or r.action != "accept" or r.source_kind != "any":
+            if not r.enabled:
+                continue
+            if (
+                r.action != "accept"
+                or r.source_kind != "any"
+                or r.protocol not in ("tcp", "udp")
+                or not r.ports
+            ):
+                if _guard_ok(r.render_guard, ctx):
+                    role_scoped.append(r)
                 continue
             if r.protocol == "udp":
                 role_udp.update(r.ports)
@@ -665,9 +746,23 @@ def compile_firewall_from_policies(
                 continue
             if 1 <= port <= 65535:
                 role_udp.add(port)
-    if role_udp or role_tcp:
+    if role_udp or role_tcp or role_scoped:
         lines.append("")
         lines.append("# ── Per-role service ports ─────────────────────────────")
+    # nft is first-match-wins: a role drop must precede the role accepts.
+    role_scoped.sort(key=lambda r: 0 if r.action == "drop" else 1)
+    for r in role_scoped:
+        portset = (
+            _portset(tuple(sorted(int(p) for p in r.ports)))
+            if r.ports and r.protocol in ("tcp", "udp")
+            else ""
+        )
+        suffix = f"{_l4_match(r.protocol, portset)} {r.action}"
+        if r.source_kind == "any":
+            lines.append(f'{suffix} comment "role:{ctx.profile}"')
+            continue
+        v4, v6 = ctx.resolve_source(r)
+        _emit_family_rule(lines, v4, v6, suffix, f"role:{ctx.profile}")
     for port in sorted(role_udp):
         lines.append(f'udp dport {port} accept comment "role:{ctx.profile}"')
     for port in sorted(role_tcp):
@@ -676,10 +771,18 @@ def compile_firewall_from_policies(
     ha = _dhcp_ha_rule(ra, list(ctx.roles))
     if ha is not None:
         ha_port, ha_v4, ha_v6 = ha
-        if not (role_udp or role_tcp):
+        if not (role_udp or role_tcp or role_scoped):
             lines.append("")
             lines.append("# ── Per-role service ports ─────────────────────────────")
         _emit_family_rule(lines, ha_v4, ha_v6, f"tcp dport {ha_port} accept", "role:dhcp-ha")
+    # #4625 — BMP listener, scoped to the configured routers.
+    bmp = _bmp_rule(ra, list(ctx.roles))
+    if bmp is not None:
+        bmp_port, bmp_v4, bmp_v6 = bmp
+        if not (role_udp or role_tcp or role_scoped or ha):
+            lines.append("")
+            lines.append("# ── Per-role service ports ─────────────────────────────")
+        _emit_family_rule(lines, bmp_v4, bmp_v6, f"tcp dport {bmp_port} accept", "role:lg-bmp")
 
     # ── Control-plane derived (STRUCTURAL emit, byte-identical). ──
     if ctx.is_cp:
@@ -692,7 +795,29 @@ def compile_firewall_from_policies(
                     continue
                 v4, v6 = ctx.resolve_source(r)
                 suffix = f"{r.protocol} dport {_portset(r.ports)} {r.action}"
-                _emit_family_rule(lines, v4, v6, suffix, r.comment or r.source_kind)
+                comment = r.comment or r.source_kind
+                if r.action != "accept" or r.source_kind not in ("kubeapi", "kubelet"):
+                    _emit_family_rule(lines, v4, v6, suffix, comment)
+                    continue
+                # Pod and Service sources are tied to the pod bridge
+                # (``_emit_pod_rule``); peers and the allowlist are not.
+                if r.source_kind == "kubeapi":
+                    _emit_family_rule(
+                        lines,
+                        [c for c in v4 if c in ctx.kubeapi_any_v4],
+                        [c for c in v6 if c in ctx.kubeapi_any_v6],
+                        suffix,
+                        comment,
+                    )
+                    comment = f"{comment}-pods"
+                _emit_pod_rule(
+                    lines,
+                    [c for c in v4 if c in ctx.kubelet_v4],
+                    [c for c in v6 if c in ctx.kubelet_v6],
+                    suffix,
+                    comment,
+                    has_peers=bool(ctx.peer_v4 or ctx.peer_v6),
+                )
 
     # ── Operator overlay (fleet + appliance) — generic pipeline. ──
     # Empty in the default fleet (preserves byte-identity); when an operator
@@ -712,6 +837,17 @@ def compile_firewall_from_policies(
     return "\n".join(lines) + "\n"
 
 
+def _l4_match(proto: str, portset: str) -> str:
+    """The nft protocol/port match for one overlay rule.
+
+    A bare ``tcp accept`` or ``icmp accept`` is a syntax error in nft, so a
+    rule with no ports (and every icmp rule) matches on ``meta l4proto``.
+    """
+    if portset and proto in ("tcp", "udp"):
+        return f"{proto} dport {portset}"
+    return f"meta l4proto {'ipv6-icmp' if proto == 'icmpv6' else proto}"
+
+
 def _compile_overlay(
     fleet_policy: _Policy | None,
     appliance_policy: _Policy | None,
@@ -721,7 +857,10 @@ def _compile_overlay(
 
     nft is first-match-wins, so DROP rules emit before ACCEPT rules. Rules
     sharing (action, protocol, ports, comment) union their resolved CIDR
-    sources into one nft set per family. ``any``-source rules emit bare.
+    sources into one nft set per family. ``any``-source rules emit bare (or with a
+    ``meta nfproto`` match when the rule names one family); a
+    scoped rule whose source resolves to no addresses emits nothing for the
+    family it cannot resolve (see ``unresolved_overlay_sources``).
     """
     collected: list[_Rule] = []
     for pol in (fleet_policy, appliance_policy):
@@ -735,13 +874,22 @@ def _compile_overlay(
     groups: dict[tuple, dict[str, Any]] = {}
     order: list[tuple] = []
     for r in collected:
-        portset = _portset(tuple(sorted(int(p) for p in r.ports))) if r.ports else ""
+        # icmp / icmpv6 have no ports; a stored row that carries some (the API
+        # refuses them now) renders without, rather than as ``icmp dport 8``.
+        portset = (
+            _portset(tuple(sorted(int(p) for p in r.ports)))
+            if r.ports and r.protocol in ("tcp", "udp")
+            else ""
+        )
         key = (r.action, r.protocol, portset, r.comment or "")
         if key not in groups:
-            groups[key] = {"v4": set(), "v6": set(), "any": False}
+            groups[key] = {"v4": set(), "v6": set(), "any": set()}
             order.append(key)
         if r.source_kind == "any":
-            groups[key]["any"] = True
+            # The families an any-source rule covers: a v4-only rule must not
+            # also match IPv6 (and the other way round).
+            fam = (r.family or "both").lower()
+            groups[key]["any"].update(("v4", "v6") if fam == "both" else (fam,))
         else:
             v4, v6 = ctx.resolve_source(r)
             groups[key]["v4"].update(v4)
@@ -752,28 +900,121 @@ def _compile_overlay(
     for key in order:
         action, proto, portset, comment = key
         g = groups[key]
-        dport = f" dport {portset}" if portset else ""
-        if g["any"] or (not g["v4"] and not g["v6"]):
+        match = _l4_match(proto, portset)
+        any_fams: set[str] = g["any"]
+        if any_fams >= {"v4", "v6"}:
             c = f' comment "{comment}"' if comment else ""
-            lines.append(f"{proto}{dport} {action}{c}")
+            lines.append(f"{match} {action}{c}")
+        elif any_fams:
+            for fam, nfproto in (("v4", "ipv4"), ("v6", "ipv6")):
+                if fam in any_fams:
+                    c = f' comment "{comment or proto}-{fam}"'
+                    lines.append(f"meta nfproto {nfproto} {match} {action}{c}")
+            # The family the any-source rule does not cover still gets the
+            # group's scoped sources, if any.
+            _emit_family_rule(
+                lines,
+                [] if "v4" in any_fams else sorted(g["v4"]),
+                [] if "v6" in any_fams else sorted(g["v6"]),
+                f"{match} {action}",
+                comment or proto,
+            )
         else:
+            # A scoped group whose sources resolved to nothing renders no
+            # line at all (``_emit_family_rule`` skips an empty family) —
+            # never the bare rule, which would match every source.
             _emit_family_rule(
                 lines,
                 sorted(g["v4"]),
                 sorted(g["v6"]),
-                f"{proto}{dport} {action}",
+                f"{match} {action}",
                 comment or proto,
             )
     return lines
 
 
+def unresolved_overlay_sources(
+    fleet_policy: _Policy | None,
+    appliance_policy: _Policy | None,
+    ctx: MergeContext,
+) -> list[dict[str, Any]]:
+    """Warnings for enabled, scoped overlay rules whose source does not resolve
+    to all it names on this node. With no address at all the rule renders
+    nothing (see ``_compile_overlay``); with some CIDRs or alias members
+    unusable it matches only the rest. The operator is told which rule and why.
+
+    Same ``{kind, detail, seqs}`` shape the Preview endpoint already returns.
+    """
+    out: list[dict[str, Any]] = []
+    for layer, pol in (("fleet", fleet_policy), ("appliance", appliance_policy)):
+        if pol is None or not pol.enabled:
+            continue
+        for r in pol.rules:
+            if not r.enabled or r.source_kind == "any":
+                continue
+            listed: list[str] = []
+            what = f"source {r.source_kind!r}"
+            if r.source_kind == "cidr":
+                listed, what = list(r.source_cidrs), "its CIDR list"
+            elif r.source_kind == "alias":
+                what = f"alias {r.source_alias!r}"
+                al = ctx.aliases.get(r.source_alias or "")
+                if al is not None:
+                    listed = list(al.v4_members) + list(al.v6_members)
+            unusable = [e for e in listed if not any(_split_families([e]))]
+            named = ", ".join(repr(e[:64]) for e in unusable[:5])
+            if len(unusable) > 5:
+                named += f" and {len(unusable) - 5} more"
+            v4, v6 = ctx.resolve_source(r)
+            if v4 or v6:
+                if not unusable:
+                    continue
+                said = (
+                    f"{what} has entries that cannot be used as a source ({named}). "
+                    "The rule matches only the others."
+                )
+            else:
+                if listed and len(unusable) == len(listed):
+                    why = f"none of its entries can be used as a source ({named})"
+                elif r.source_kind == "alias":
+                    why = "it does not exist or has no usable member in the rule's address family"
+                elif r.source_kind == "cidr":
+                    why = f"none of the CIDRs is in the rule's address family ({r.family})"
+                elif r.source_kind == "mgmt":
+                    why = (
+                        "the appliance has not reported an address on its management "
+                        "interface in the rule's address family"
+                    )
+                elif r.source_kind == "vip":
+                    why = "no control plane VIP of the rule's address family is set"
+                else:
+                    why = "it has no addresses on this appliance"
+                said = (
+                    f"{what} resolves to no addresses — {why}. "
+                    "The rule is not rendered on this appliance."
+                )
+            out.append(
+                {
+                    "kind": "unresolved_source",
+                    "detail": (
+                        f"{layer} seq {r.seq} ({r.action} {r.protocol} "
+                        f"{sorted(r.ports) or 'any port'}): {said}"
+                    ),
+                    "seqs": [r.seq],
+                }
+            )
+    return out
+
+
 __all__ = [
     "MergeContext",
+    "unresolved_overlay_sources",
     "PolicySet",
     "builtin_policy_set",
     "compile_firewall_from_policies",
     "load_appliance_policy",
     "load_policy_set",
     "policy_set_from_orm",
+    "bump_policy_generation",
     "reset_policy_cache",
 ]

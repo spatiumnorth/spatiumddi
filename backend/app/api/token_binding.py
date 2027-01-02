@@ -32,6 +32,7 @@ from typing import Any
 from starlette.requests import Request
 
 _MARK = "_spatium_honours_token_binding"
+_ROW_CHECK_MARK = "_spatium_checks_bound_rows"
 
 
 def honours_token_binding[F: Callable[..., Any]](endpoint: F) -> F:
@@ -40,6 +41,22 @@ def honours_token_binding[F: Callable[..., Any]](endpoint: F) -> F:
     returns nothing about the estate. Apply it below the route decorator."""
     setattr(endpoint, _MARK, True)
     return endpoint
+
+
+def checks_bound_rows[F: Callable[..., Any]](endpoint: F) -> F:
+    """Declare that ``endpoint``, a write whose path names no subnet, address or
+    zone, holds a bound token to the rows its body names: it checks each one
+    against the grant and the action, or refuses the token itself. Without this
+    ``app.api.token_path_scope`` refuses a bound token on such a write, since
+    nothing else ties it to a row. Apply it below the route decorator."""
+    setattr(endpoint, _ROW_CHECK_MARK, True)
+    return endpoint
+
+
+def route_checks_bound_rows(request: Request) -> bool:
+    """Whether the matched route is marked :func:`checks_bound_rows`."""
+    endpoint = getattr(request.scope.get("route"), "endpoint", None)
+    return bool(getattr(endpoint, _ROW_CHECK_MARK, False))
 
 
 def mark_router_token_scoped(router: Any) -> None:

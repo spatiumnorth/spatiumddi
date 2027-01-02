@@ -19,10 +19,12 @@ import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 const versionGet = vi.fn();
+const me = vi.fn(async () => ({ is_tenant_user: false }));
 const apiGet = vi.fn();
 vi.mock("@/lib/api", () => ({
   api: { get: (...args: unknown[]) => apiGet(...args) },
   versionApi: { get: () => versionGet() },
+  authApi: { me: () => me() },
 }));
 
 import {
@@ -61,7 +63,6 @@ function renderAbout() {
 }
 
 beforeEach(() => {
-  vi.stubGlobal("__APP_VERSION__", "dev");
   versionGet.mockResolvedValue({
     version: "2026.10.27-1",
     appliance_mode: true,
@@ -70,7 +71,6 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   versionGet.mockReset();
   apiGet.mockReset();
@@ -92,6 +92,13 @@ describe("AboutPage (#2895)", () => {
         "2026.10.27-1",
       ),
     );
+  });
+
+  it("shows no version until the API has answered (#6561)", () => {
+    versionGet.mockReturnValue(new Promise(() => {}));
+    serve({ [NOTICE_PATH]: NOTICE });
+    renderAbout();
+    expect(screen.getByTestId("about-version").textContent).toBe("");
   });
 
   it("fetches through the authenticated client, at the absolute path", async () => {
@@ -174,5 +181,31 @@ describe("AboutPage (#2895)", () => {
         /OS appliance image includes GPL/,
       ),
     );
+  });
+});
+
+describe("About for a tenant user (#6316, #6317)", () => {
+  it("shows the version and asks for none of the files they are refused", async () => {
+    versionGet.mockResolvedValue({ version: "1.2.3", appliance_mode: false });
+    const qc = new QueryClient();
+    qc.setQueryData(["auth-me"], { is_tenant_user: true });
+    me.mockResolvedValue({ is_tenant_user: true });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <AboutPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(screen.getByTestId("about-version").textContent).toContain(
+        "1.2.3",
+      ),
+    );
+    expect(apiGet).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: /Show / })).toBeNull();
+    expect(
+      screen.getByText(/the library lists are not available to tenant users/),
+    ).toBeTruthy();
   });
 });

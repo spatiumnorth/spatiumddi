@@ -236,12 +236,16 @@ type Case = {
 const byTitle = (t: string) => async () => {
   fireEvent.click(await screen.findByTitle(t));
 };
+// Controls given a longer hover text (#4211) keep their name as aria-label.
+const byLabel = (t: string) => async () => {
+  fireEvent.click(await screen.findByLabelText(t));
+};
 
 const CASES: Case[] = [
   {
     name: "API tokens: Revoke",
     page: <ApiTokensPage />,
-    open: byTitle("Revoke"),
+    open: byLabel("Revoke"),
     confirm: "Revoke",
     reason: "Token is pinned by a deploy",
   },
@@ -257,7 +261,7 @@ const CASES: Case[] = [
   {
     name: "Firewall feeds: Rotate token",
     page: <FirewallFeedsPage />,
-    open: byTitle("Rotate token"),
+    open: byLabel("Rotate token"),
     confirm: "Rotate token",
     reason: "Feed is locked by an upstream poll",
   },

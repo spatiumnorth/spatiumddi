@@ -11,6 +11,7 @@
  * client-classes.
  */
 
+import { ListEmpty } from "@/components/ui/list-read-error";
 import {
   Children,
   cloneElement,
@@ -36,6 +37,7 @@ import { Modal } from "@/components/ui/modal";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
 import { mergeList } from "./dhcpOptionKeys";
+import { isIpv4 } from "@/lib/ipv4";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
 
@@ -55,7 +57,11 @@ export function PXEProfilesPage() {
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState<PXEProfile | null>(null);
 
-  const { data: profiles = [], isLoading } = useQuery({
+  const {
+    data: profiles = [],
+    isLoading,
+    error: profilesError,
+  } = useQuery({
     queryKey: ["dhcp-pxe-profiles", groupId],
     queryFn: () => dhcpApi.listPxeProfiles(groupId),
     enabled: !!groupId,
@@ -124,7 +130,9 @@ export function PXEProfilesPage() {
         ) : profiles.length === 0 ? (
           <div className="rounded-lg border bg-card p-8 text-center">
             <p className="text-sm text-muted-foreground">
-              No PXE profiles yet for this group.
+              <ListEmpty error={profilesError} what="the PXE profiles">
+                No PXE profiles yet for this group.
+              </ListEmpty>
             </p>
           </div>
         ) : (
@@ -264,6 +272,12 @@ function ProfileCard({
         <p>
           <span className="text-muted-foreground">next-server:</span>{" "}
           <code className="font-mono">{profile.next_server}</code>
+          {!isIpv4(profile.next_server) && (
+            <span className="text-amber-700 dark:text-amber-400">
+              {" "}
+              (not sent: not an IPv4 address)
+            </span>
+          )}
         </p>
         {profile.matches.length === 0 ? (
           <p className="text-muted-foreground">
@@ -508,6 +522,9 @@ function ProfileEditorForm({
               required
               placeholder="10.0.0.5"
             />
+            <span className="block text-muted-foreground">
+              An IPv4 address; Kea takes no host name here.
+            </span>
           </Field>
         </div>
         <Field label="Description (optional)">
@@ -625,14 +642,14 @@ function ArchMatchRow({
           </select>
         </Field>
         <Field
-          label="Vendor class (option 60 substring)"
-          accessibleName={`${n}: Vendor class (option 60 substring)`}
+          label="Vendor class (option 60 prefix)"
+          accessibleName={`${n}: Vendor class (option 60 prefix)`}
         >
           <input
             value={row.vendor_class_match ?? ""}
             onChange={(e) => onChange({ vendor_class_match: e.target.value })}
             className={inputCls}
-            placeholder="PXEClient / iPXE / HTTPClient / (blank for any)"
+            placeholder="PXEClient / HTTPClient / (blank for any)"
           />
         </Field>
         <button

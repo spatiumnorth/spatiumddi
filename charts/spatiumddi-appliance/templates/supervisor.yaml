@@ -14,6 +14,14 @@ metadata:
     {{- include "spatiumddi-appliance.labels" . | nindent 4 }}
     app.kubernetes.io/component: supervisor
 spec:
+  # One node at a time. A node that is gone is not that one (#6516), nor is one
+  # that does not have the image (#6607), or the nodes that are left would keep
+  # the old release's supervisor. The new one is what helps a node without the image.
+  {{- $image := include "spatiumddi-appliance.imageRef" (dict "global" .Values.global "repository" .Values.supervisor.image.repository) }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: {{ add1 (int (include "spatiumddi-appliance.nodesGone" (dict "image" $image))) }}
   selector:
     matchLabels:
       app.kubernetes.io/name: spatium-supervisor
@@ -61,9 +69,12 @@ spec:
       # spatium namespace, no external kubeconfig needed.
       serviceAccountName: spatium-supervisor
       hostPID: true
+      # #6607 — on a node that has not been upgraded yet, the supervisor of the
+      # release before runs from this template: what it reads must not go away here
+      # in the same release that stops reading it.
       containers:
         - name: spatium-supervisor
-          image: {{ include "spatiumddi-appliance.imageRef" (dict "global" .Values.global "repository" .Values.supervisor.image.repository) }}
+          image: {{ $image }}
           imagePullPolicy: {{ .Values.global.imagePullPolicy }}
           # #965 — a CPU request lifts the supervisor out of BestEffort QoS. It
           # is the thing that REPAIRS the node (watchdog auto-heal, firewall
@@ -88,6 +99,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            # #1261 — this node's address: k8s_api sends its calls to this
+            # node's own apiserver (HOST_IP:6443), not through the
+            # ``kubernetes`` Service, which also balances onto control-plane
+            # members that are leaving and tearing k3s down.
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
             # No SPATIUM_INSECURE_SKIP_TLS_VERIFY (#1219). This used to set
             # it unconditionally, calling the result trust-on-first-use; it
             # was no verification at all, and the heartbeat response carries
@@ -104,8 +123,12 @@ spec:
               readOnly: true
             - name: release-state
               mountPath: /var/lib/spatiumddi-host/release-state
+            # #5972 — HostToContainer: on a mirrored node missing its first disk
+            # the ESP is mounted here after boot (#5713, or by hand), and under
+            # private propagation this pod would keep the empty directory.
             - name: boot-efi
               mountPath: /boot/efi-host
+              mountPropagation: HostToContainer
               readOnly: true
             - name: run-udev
               mountPath: /run/udev
@@ -127,6 +150,12 @@ spec:
             # runner does, via the release-state trigger plane).
             - name: nftables-conf
               mountPath: /etc/nftables-host.conf
+              readOnly: true
+            # #5534 — the host's /etc/nftables.d, read-only, so the supervisor
+            # can see that spatium-role.nft was deleted by hand and re-fire
+            # the firewall trigger. Never written from here.
+            - name: nftables-dropins
+              mountPath: /etc/nftables-host.d
               readOnly: true
             # Issue #386 Part C — host slot-upgrade.log, read-only, so the
             # heartbeat can ship a tail to the Fleet drilldown for full
@@ -199,6 +228,10 @@ spec:
             # created there; the marker reader tolerates an empty/absent
             # file by reporting None.
             type: FileOrCreate
+        - name: nftables-dropins
+          hostPath:
+            path: {{ .Values.supervisor.hostMounts.nftablesDropIns }}
+            type: DirectoryOrCreate
         # Issue #402 — host root filesystem, read-only, for the disk panel's
         # root-slot usage. statvfs("/host-root") reports the active root
         # partition; /var + ESP come from the binds above.

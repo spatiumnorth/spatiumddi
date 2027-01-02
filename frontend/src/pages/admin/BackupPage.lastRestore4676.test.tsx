@@ -54,4 +54,30 @@ describe("last restore outcome", () => {
     expect(screen.getByText(/Last restore/)).toBeTruthy();
     expect(screen.getByText("re-publish DS records")).toBeTruthy();
   });
+
+  it("shows a failed restore as failed, with its reason (#7476)", async () => {
+    lastRestore.mockResolvedValue({
+      success: false,
+      pre_restore_safety_path: "/var/lib/spatiumddi/backups/pre-restore-y.zip",
+      duration_ms: 0,
+      manifest: {},
+      secrets_payload_keys: [],
+      note: "part of the archive may have been applied",
+      performed_at: "2027-01-01T07:00:00Z",
+      performed_by: "admin",
+    });
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <BackupPage />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText(/Last restore failed/)).toBeTruthy();
+    expect(
+      screen.getByText("/var/lib/spatiumddi/backups/pre-restore-y.zip"),
+    ).toBeTruthy();
+    expect(
+      screen.getByText("part of the archive may have been applied"),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Duration/)).toBeNull();
+  });
 });

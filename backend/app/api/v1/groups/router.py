@@ -23,9 +23,12 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
 from app.api.stepup import require_stepup_if_granting_superadmin
+from app.core.line_text import is_storable
 from app.core.permissions import caller_can_grant, refuse_and_audit, require_permission
 from app.models.audit import AuditLog
 from app.models.auth import Group, Role, User
+from app.models.auth_provider import AuthGroupMapping, AuthProvider
+from app.models.tenant import Tenant
 from app.services.superadmin_grant import SuperadminModel, leaves_no_active_superadmin
 from app.services.time_bound_grants import load_active_grants_for_groups
 
@@ -39,6 +42,7 @@ router = APIRouter()
 class GroupResponse(BaseModel):
     id: uuid.UUID
     name: str
+    tenant_id: uuid.UUID | None = None
     description: str
     auth_source: str
     external_dn: str | None = None
@@ -48,6 +52,9 @@ class GroupResponse(BaseModel):
 
 class GroupCreate(BaseModel):
     name: str
+    # Binds the group to a tenant (#4263): its members become tenant users.
+    # Superadmin only, because unbinding widens access to the whole install.
+    tenant_id: uuid.UUID | None = None
     description: str = ""
     auth_source: str = "local"
     external_dn: str | None = None
@@ -76,6 +83,7 @@ class GroupCreate(BaseModel):
 
 class GroupUpdate(BaseModel):
     name: str | None = None
+    tenant_id: uuid.UUID | None = None
     description: str | None = None
     external_dn: str | None = None
     role_ids: list[uuid.UUID] | None = None
@@ -95,6 +103,19 @@ class GroupUpdate(BaseModel):
         return v
 
 
+class SignInMapping(BaseModel):
+    provider_name: str
+    provider_type: str
+    external_group: str
+
+
+class GroupDeleteImpact(BaseModel):
+    """What goes with a group besides its memberships and roles (#6831)."""
+
+    sign_in_mappings: list[SignInMapping]
+    active_time_bound_grants: int
+
+
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 
@@ -102,12 +123,52 @@ def _to_response(g: Group) -> GroupResponse:
     return GroupResponse(
         id=g.id,
         name=g.name,
+        tenant_id=g.tenant_id,
         description=g.description,
         auth_source=g.auth_source,
         external_dn=g.external_dn,
         role_ids=[r.id for r in g.roles],
         user_ids=[u.id for u in g.users],
     )
+
+
+def _has_wildcard_role(roles: Sequence[Role]) -> bool:
+    return any(
+        p.get("action") == "*" and p.get("resource_type") == "*"
+        for r in roles
+        for p in (r.permissions or [])
+    )
+
+
+async def _check_tenant_binding(
+    db: DB, current_user: User, tenant_id: uuid.UUID | None, roles: Sequence[Role]
+) -> None:
+    """A group's tenant is set by a superadmin only, names a real tenant, and
+    never sits with a ``*`` / ``*`` role: that role makes its holder an
+    effective superadmin, which is not confined to any tenant (#4263)."""
+    from app.api.deps import ensure_superadmin
+
+    ensure_superadmin(current_user)
+    if tenant_id is None:
+        return
+    if await db.get(Tenant, tenant_id) is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Tenant not found"
+        )
+    if _has_wildcard_role(roles):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="A group bound to a tenant cannot carry a superadmin (* / *) role",
+        )
+
+
+def _check_tenant_member_removal(current_user: User) -> None:
+    """Taking a member out of a tenant-bound group, or deleting the group, ends
+    that member's confinement to the tenant, as unbinding the group does, so it
+    is a superadmin's to do too."""
+    from app.api.deps import ensure_superadmin
+
+    ensure_superadmin(current_user)
 
 
 async def _load_group(db: DB, group_id: uuid.UUID) -> Group:
@@ -138,10 +199,13 @@ def _audit(
         resource_type="group",
         resource_id=str(group.id),
         resource_display=summary,
-        # #1412 — a change that made users superadmins records how many, and
+        # #1412 — a change that needed the step-up records how many users it
+        # made superadmins (none yet for a group only a directory fills), and
         # the step-up that allowed it.
         new_value=(
-            {"granted_superadmin": granted, "stepup_method": stepup_method} if granted else None
+            {"granted_superadmin": granted, "stepup_method": stepup_method}
+            if stepup_method
+            else None
         ),
     )
 
@@ -163,9 +227,6 @@ _CEILING_DETAIL = (
     "You can only change a group's roles or members, or delete it, when you "
     "already hold every permission its roles carry; only a superadmin can do "
     "so for a group carrying wildcard ('*') permissions."
-)
-_LAST_SUPERADMIN_DETAIL = (
-    "This change would leave no active superadmin. Make another account a " "superadmin first."
 )
 
 
@@ -230,8 +291,9 @@ async def _enforce_superadmin_remains(
     resource_id: str,
     resource_display: str,
 ) -> None:
-    """Refuse (409) a change that would leave no active superadmin."""
-    if not await leaves_no_active_superadmin(db, change):
+    """Refuse (409) a change that would leave no superadmin who can sign in."""
+    refusal = await leaves_no_active_superadmin(db, change)
+    if refusal is None:
         return
     await refuse_and_audit(
         db,
@@ -243,7 +305,7 @@ async def _enforce_superadmin_remains(
         resource_display=resource_display,
         reason="would leave no active superadmin",
         status_code=status.HTTP_409_CONFLICT,
-        detail=_LAST_SUPERADMIN_DETAIL,
+        detail=refusal,
     )
 
 
@@ -292,13 +354,20 @@ async def list_groups(db: DB, _: CurrentUser) -> list[GroupResponse]:
 async def create_group(
     body: GroupCreate, request: Request, current_user: CurrentUser, db: DB
 ) -> GroupResponse:
-    existing = await db.scalar(select(Group).where(Group.name == body.name))
-    if existing is not None:
+    # A name the database cannot hold has no duplicate to find; the refusal below
+    # still writes its row (#7469).
+    if is_storable(body.name) and await db.scalar(
+        select(Group).where(
+            Group.name == body.name, Group.tenant_id.is_not_distinct_from(body.tenant_id)
+        )
+    ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="Group name already in use"
         )
 
     roles = await _resolve_roles(db, body.role_ids)
+    if body.tenant_id is not None:
+        await _check_tenant_binding(db, current_user, body.tenant_id, roles)
     # Every role here is newly attached, and every member newly added, so the
     # one ceiling covers both: members of a new group hold only its roles.
     await _enforce_ceiling(
@@ -334,6 +403,7 @@ async def create_group(
     g = Group(
         id=new_group_id,
         name=body.name,
+        tenant_id=body.tenant_id,
         description=body.description,
         auth_source=body.auth_source,
         external_dn=body.external_dn,
@@ -373,9 +443,36 @@ async def update_group(
     db: DB,
 ) -> GroupResponse:
     g = await _load_group(db, group_id)
+    if (
+        g.tenant_id is not None
+        and body.user_ids is not None
+        and {u.id for u in g.users} - set(body.user_ids)
+    ):
+        _check_tenant_member_removal(current_user)
 
-    if body.name is not None and body.name != g.name:
-        dup = await db.scalar(select(Group).where(Group.name == body.name, Group.id != g.id))
+    tenant_changes = "tenant_id" in body.model_fields_set and body.tenant_id != g.tenant_id
+    final_tenant = body.tenant_id if "tenant_id" in body.model_fields_set else g.tenant_id
+    if tenant_changes or (final_tenant is not None and body.role_ids is not None):
+        final_roles = (
+            await _resolve_roles(db, body.role_ids) if body.role_ids is not None else list(g.roles)
+        )
+        if tenant_changes:
+            await _check_tenant_binding(db, current_user, final_tenant, final_roles)
+        elif _has_wildcard_role(final_roles):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="A group bound to a tenant cannot carry a superadmin (* / *) role",
+            )
+    if ((body.name is not None and body.name != g.name) or tenant_changes) and (
+        body.name is None or is_storable(body.name)
+    ):
+        dup = await db.scalar(
+            select(Group).where(
+                Group.name == (body.name if body.name is not None else g.name),
+                Group.id != g.id,
+                Group.tenant_id.is_not_distinct_from(final_tenant),
+            )
+        )
         if dup is not None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT, detail="Group name already in use"
@@ -459,6 +556,7 @@ async def update_group(
         (body.name is None or body.name == g.name)
         and (body.description is None or body.description == g.description)
         and (body.external_dn is None or body.external_dn == g.external_dn)
+        and not tenant_changes
         and (new_roles is None or {r.id for r in new_roles} == current_role_ids)
         and (new_users is None or {u.id for u in new_users} == current_member_ids)
     )
@@ -469,6 +567,8 @@ async def update_group(
         g.description = body.description
     if body.external_dn is not None:
         g.external_dn = body.external_dn
+    if tenant_changes:
+        g.tenant_id = body.tenant_id
     if new_roles is not None:
         g.roles = new_roles
     if new_users is not None:
@@ -483,6 +583,49 @@ async def update_group(
     return _to_response(g)
 
 
+@router.get(
+    "/{group_id}/delete-impact",
+    response_model=GroupDeleteImpact,
+    dependencies=[Depends(require_permission("admin", "group"))],
+)
+async def get_group_delete_impact(
+    group_id: uuid.UUID, request: Request, current_user: CurrentUser, db: DB
+) -> GroupDeleteImpact:
+    """The rows a delete of this group takes with it (``ON DELETE CASCADE``),
+    for the confirmation. A deleted mapping refuses, at their next sign-in,
+    the people no other mapping matches. Only for who may delete the group:
+    the checks are those of :func:`delete_group`."""
+    g = await _load_group(db, group_id)
+    if g.tenant_id is not None:
+        _check_tenant_member_removal(current_user)
+    grants = await load_active_grants_for_groups(db, [g.id])
+    await _enforce_ceiling(
+        db,
+        current_user,
+        request,
+        roles=list(g.roles),
+        extra=grants,
+        reason="delete preview of a group above the caller's privilege ceiling",
+        action="read",
+        resource_id=str(g.id),
+        resource_display=f"delete preview of group {g.name}",
+    )
+    rows = (
+        await db.execute(
+            select(AuthProvider.name, AuthProvider.type, AuthGroupMapping.external_group)
+            .join(AuthGroupMapping, AuthGroupMapping.provider_id == AuthProvider.id)
+            .where(AuthGroupMapping.internal_group_id == g.id)
+            .order_by(AuthProvider.name, AuthGroupMapping.external_group)
+        )
+    ).all()
+    return GroupDeleteImpact(
+        sign_in_mappings=[
+            SignInMapping(provider_name=n, provider_type=t, external_group=x) for n, t, x in rows
+        ],
+        active_time_bound_grants=len(grants),
+    )
+
+
 @router.delete(
     "/{group_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -492,6 +635,8 @@ async def delete_group(
     group_id: uuid.UUID, request: Request, current_user: CurrentUser, db: DB
 ) -> None:
     g = await _load_group(db, group_id)
+    if g.tenant_id is not None:
+        _check_tenant_member_removal(current_user)
     name = g.name
     display = f"delete group {name}"
     # Deleting the group removes every member from every role it carries.
@@ -511,6 +656,10 @@ async def delete_group(
         model.group_members.pop(g.id, None)
         model.group_roles.pop(g.id, None)
         model.granted_groups.discard(g.id)
+        # The group's provider mappings go with it (ON DELETE CASCADE).
+        for mapping_id, (_, mapped) in list(model.mappings.items()):
+            if mapped == g.id:
+                del model.mappings[mapping_id]
 
     await _enforce_superadmin_remains(
         db,

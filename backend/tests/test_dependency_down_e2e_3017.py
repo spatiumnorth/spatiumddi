@@ -20,7 +20,9 @@ from typing import Any
 
 import asyncpg
 import pytest
+from celery.app.task import Task
 from httpx import ASGITransport, AsyncClient
+from kombu.exceptions import OperationalError as BrokerOperationalError
 from sqlalchemy import event
 from sqlalchemy.exc import InterfaceError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -28,10 +30,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 import app.db as dbmod
 from app.api.v1.dhcp.agents import _auth_agent
 from app.core import maintenance_mode
-from app.core.security import create_access_token
+from app.core.security import create_access_token, hash_password
 from app.main import app
+from app.models.auth import User
 from app.models.dhcp import DHCPServer
 from app.models.ipam import IPBlock, IPSpace, Subnet
+from app.models.settings import PlatformSettings
+from app.models.system_upgrade import SystemUpgradeRun
 from app.services.dhcp.agent_token import mint_agent_token as mint_dhcp_agent_token
 from tests.conftest import _test_engine
 
@@ -460,3 +465,58 @@ async def test_database_host_name_resolution(
         "/api/v1/appliance/cluster/health", headers={"Authorization": f"Bearer {token}"}
     )
     assert r.status_code == status, r.text
+
+
+# ── a route whose Celery task cannot be sent (#7150) ─────────────────────
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after", "status"),
+    [
+        ("/api/v1/upgrades/{run}/start", "planned", "planned", 503),
+        # The orphan sweep goes on with a ``running`` run that has no drive
+        # (#1713), and a second Resume would be refused.
+        ("/api/v1/upgrades/{run}/resume", "halted", "running", 200),
+        ("/api/v1/settings/oui/refresh", "planned", "planned", 503),
+    ],
+    ids=["upgrade-start", "upgrade-resume", "oui-refresh"],
+)
+async def test_a_task_that_cannot_be_sent_is_no_bare_500(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    before: str,
+    after: str,
+    status: int,
+) -> None:
+    """With Redis away these answered a bare 500. "Try again" is said only where
+    it helps: the state is the one in which a second click is accepted."""
+
+    def refused(*_a: Any, **_k: Any) -> None:
+        raise BrokerOperationalError("Error 111 connecting to redis:6379. Connection refused.")
+
+    monkeypatch.setattr(Task, "delay", refused)
+    user = User(
+        username=f"admin-{uuid.uuid4().hex[:6]}",
+        email=f"{uuid.uuid4().hex[:6]}@example.com",
+        display_name="Admin",
+        hashed_password=hash_password("x"),
+        is_superadmin=True,
+    )
+    run = SystemUpgradeRun(
+        kind="cluster_rolling", state=before, target_version="1.1.2", plan={"node_order": ["a"]}
+    )
+    db_session.add_all([user, run, PlatformSettings(id=1, oui_lookup_enabled=True)])
+    await db_session.commit()
+
+    r = await client.post(
+        path.format(run=run.id),
+        headers={"Authorization": f"Bearer {create_access_token(str(user.id))}"},
+    )
+
+    if status == 503:
+        _assert_503(r)
+    assert r.status_code == status, r.text
+    await db_session.refresh(run)
+    assert run.state == after

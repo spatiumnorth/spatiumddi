@@ -13,7 +13,7 @@ is exactly what is known about it. Nothing is backfilled: the next lease
 event for a relayed lease fills it in.
 
 Revision ID: b9b98b65f49c
-Revises: d8b3f6a1c274
+Revises: a4c7e1b92d63
 Create Date: 2026-11-21 12:00:00.000000
 """
 
@@ -21,7 +21,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "b9b98b65f49c"
-down_revision = "d8b3f6a1c274"
+down_revision = "a4c7e1b92d63"
 branch_labels = None
 depends_on = None
 

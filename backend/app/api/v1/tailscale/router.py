@@ -24,11 +24,16 @@ from app.core.demo_mode import forbid_in_demo_mode
 from app.core.exc_text import describe_exc
 from app.core.header_credentials import header_secret
 from app.core.permissions import require_resource_permission
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace
 from app.models.tailscale import TailscaleTenant
 from app.services.dns.bundle_dirty import mark_integration_dns_released
+from app.services.dns.mirror_record_ops import (
+    queue_target_record_deletes,
+    release_unbound_mirror_zones,
+)
 from app.services.integration_credentials import credential_status
 from app.services.integration_ownership import release_integration_rows
 from app.services.tailscale.client import AUTH_REJECTED_PREFIX, is_auth_rejected
@@ -48,6 +53,24 @@ router = APIRouter(
 # ── Pydantic schemas ─────────────────────────────────────────────────
 
 
+def _clean_tailnet(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("tailnet is required (use '-' for the PAT's default tailnet)")
+    return v
+
+
+def _clean_cidr(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("CIDR is required")
+    try:
+        ipaddress.ip_network(v, strict=False)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"invalid CIDR: {exc}") from exc
+    return v
+
+
 class TenantBase(BaseModel):
     name: str
     description: str = ""
@@ -63,22 +86,12 @@ class TenantBase(BaseModel):
     @field_validator("tailnet")
     @classmethod
     def _strip_tailnet(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("tailnet is required (use '-' for the PAT's default tailnet)")
-        return v
+        return _clean_tailnet(v)
 
     @field_validator("cgnat_cidr", "ipv6_cidr")
     @classmethod
     def _valid_cidr(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("CIDR is required")
-        try:
-            ipaddress.ip_network(v, strict=False)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"invalid CIDR: {exc}") from exc
-        return v
+        return _clean_cidr(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -122,6 +135,27 @@ class TenantUpdate(BaseModel):
     ipv6_cidr: str | None = None
     skip_expired: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(TailscaleTenant)
+
+    @field_validator("tailnet")
+    @classmethod
+    def _strip_tailnet_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_tailnet(v)
+
+    @field_validator("cgnat_cidr", "ipv6_cidr")
+    @classmethod
+    def _valid_cidr_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_cidr(v)
+
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _floor_interval(cls, v: int | None) -> int | None:
+        # Same floor as Create (#5384): an edit must not store an interval
+        # the create would refuse.
+        if v is not None and v < 30:
+            raise ValueError("sync_interval_seconds must be ≥ 30")
+        return v
 
     _check_api_key = field_validator("api_key")(header_secret)
 
@@ -401,6 +435,10 @@ async def update_tenant(
     elif "api_key_expires_at" in changes:
         apply_operator_expiry(t, changes["api_key_expires_at"])
 
+    # #7395 — a zone outside the group bound now is the operator's from here on.
+    await release_unbound_mirror_zones(
+        db, own_fk="tailscale_tenant_id", target_id=t.id, bound_group_id=t.dns_group_id, user=user
+    )
     _audit(
         db,
         user=user,
@@ -429,14 +467,17 @@ async def delete_tenant(tenant_id: uuid.UUID, db: DB, user: SuperAdmin) -> None:
     t = await db.get(TailscaleTenant, tenant_id)
     if t is None:
         raise HTTPException(status_code=404, detail="Tailscale tenant not found")
-    _audit(db, user=user, action="delete", tenant_id=t.id, tenant_name=t.name)
     # #2287 — hand back operator-made rows in mirrored subnets / blocks before
     # the FK cascade can destroy them.
     await release_integration_rows(
         db, own_fk="tailscale_tenant_id", target_id=t.id, user=user, target_name=t.name
     )
+    # #7141 — queue the record deletes while the rows are still there.
+    await queue_target_record_deletes(db, own_fk="tailscale_tenant_id", target_id=t.id)
     # #2288 — the DNS rows cascade in the database; mark their groups' bundles dirty.
     await mark_integration_dns_released(db, own_fk="tailscale_tenant_id", target_id=t.id)
+    # Last: the audit chain lock comes after the zone rows (#3503).
+    _audit(db, user=user, action="delete", tenant_id=t.id, tenant_name=t.name)
     await db.delete(t)
     await db.commit()
 

@@ -8,6 +8,7 @@ pending_record_ops through the active driver. On 304 it just loops back.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
 import time
@@ -51,7 +52,7 @@ from .config_apply import (
     Quarantine,
     truncate_error,
 )
-from .drivers.base import SERIAL_UNREAD, DriverBase, HeldZone
+from .drivers.base import SERIAL_UNREAD, DriverBase, HeldZone, holds_render
 from .fetch import OPS_ONLY_HEADER, get_config
 from .instance import (
     AGENT_INSTANCE,
@@ -70,24 +71,61 @@ log = structlog.get_logger(__name__)
 # (imported from ``instance``, shared with registration since #2219).
 
 
-def _touch_ready_marker(state_dir: Path) -> None:
-    """Stamp ``<state_dir>/.ready`` after the first successful sync (#296 A2).
+#: #5596 — how long the first stamp of a boot waits for the daemon to serve
+#: (BIND loading a large RPZ set). Past it the marker stays unstamped and the
+#: next successful sync tries again; the pod simply stays not-Ready meanwhile.
+READY_WAIT_SECONDS = float(os.environ.get("DNS_READY_WAIT_SECONDS", "300"))
 
-    The K8s DaemonSet readinessProbe execs a marker-file check + a light
-    daemon ping; the marker representing "I have synced at least once" plus
-    the hostPath bundle cache lets a pod that restarts into warm state be
-    Ready immediately. Idempotent — ``touch`` on an existing file is fine
-    and a no-op once stamped. Caller MUST only invoke after a successful
-    fetch + persist + driver-apply; a failed sync must not flip readiness
-    true. Best-effort: a marker write that races a filesystem error never
-    blocks the daemon — we just log and move on, and the next successful
-    apply retries.
-    """
+
+def clear_ready_marker(state_dir: Path) -> None:
+    """Remove ``<state_dir>/.ready`` at agent start (#5596).
+
+    The marker is this boot's claim, not the previous run's: on a hostPath
+    state dir a restarted pod used to inherit it and be Ready on any reply at
+    all, before this boot had applied anything. Mirrors the DHCP agent's."""
+    marker = state_dir / ".ready"
     try:
-        marker = state_dir / ".ready"
+        marker.unlink()
+    except FileNotFoundError:
+        pass  # never stamped, or already gone: nothing to take back
+    except OSError:
+        log.exception("ready_marker_clear_failed", path=str(marker))
+
+
+def _touch_ready_marker(
+    state_dir: Path,
+    driver: DriverBase | None = None,
+    wait_s: float | None = None,
+) -> bool:
+    """Stamp ``<state_dir>/.ready`` after this boot's first successful apply.
+
+    Returns True once the marker exists. The K8s readiness / startup probes
+    exec ``spatium-dns-ready``, which needs the marker AND a correct answer
+    from the daemon. Caller MUST only invoke after a successful
+    fetch + persist + driver-apply; a failed sync must not flip readiness
+    true. With a ``driver`` the stamp also waits (bounded, ``wait_s`` or
+    ``READY_WAIT_SECONDS``) for ``driver.wait_until_serving`` — for BIND that
+    is named having loaded its zones, RPZ policy zones included (#5596). When
+    that times out the marker is withheld and False is returned; the caller
+    keeps retrying (``SyncLoop.retry_ready_marker``), because a control plane
+    that is down sends no further apply to retry on. Once stamped this is a
+    no-op. A marker write that races a filesystem error is logged and reads
+    as not stamped.
+    """
+    marker = state_dir / ".ready"
+    if marker.exists():
+        return True
+    if driver is not None and not driver.wait_until_serving(
+        READY_WAIT_SECONDS if wait_s is None else wait_s
+    ):
+        log.warning("ready_marker_withheld_daemon_not_serving")
+        return False
+    try:
         marker.touch(exist_ok=True)
     except OSError:
-        log.exception("ready_marker_touch_failed", path=str(state_dir / ".ready"))
+        log.exception("ready_marker_touch_failed", path=str(marker))
+        return False
+    return True
 
 
 # #1854 — how often the DNSSEC state of signed zones is re-read between
@@ -102,6 +140,10 @@ DNSSEC_REFRESH_SECONDS = 300.0
 # secondary's transfer is the same (#4065): named takes a newer serial, or a
 # first one, with no apply here.
 SERVED_REPORT_SECONDS = 60.0
+# #4732 — how often a secondary's refresh / expiry state is re-read and posted.
+# A full snapshot each time: the expiry moves on every refresh, and the control
+# plane reads a report older than a few of these as a silent agent.
+SECONDARY_REPORT_SECONDS = 120.0
 # #5025 — while record ops are still being drained the sweep waits (it ran on
 # the sync loop between pages and cost about 22 s of every page at 20,000
 # zones), but never longer than this: a zone named moved some other way is
@@ -206,14 +248,21 @@ def _partial_apply_error(held: Sequence[HeldZone], refused: Sequence[str]) -> st
     # no change to its data will load it, so it is worded apart from the zones
     # named-checkzone refused (#1403).
     for group, lead in (
-        ([h for h in held if not h.name_hold], "named-checkzone refused {count}, held back until the data loads"),
+        ([h for h in held if not h.name_hold and not h.unsigned], "named-checkzone refused {count}, held back until the data loads"),
         ([h for h in held if h.name_hold], "the agent holds back {count} whose name is too long for its files"),
+        ([h for h in held if h.unsigned], "BIND9 cannot sign {count} with a TTL over one day, served unsigned until every TTL is 86400 or less"),
     ):
         if not group:
             continue
         zones = "; ".join(
             f"{h.zone}{f' (view {h.view})' if h.view else ''}: {h.reason} ("
-            + ("still served from its last good copy" if h.served else "not served")
+            + (
+                "served unsigned"
+                if h.unsigned
+                else "still served from its last good copy"
+                if h.served
+                else "not served"
+            )
             + ")"
             for h in group
         )
@@ -250,10 +299,14 @@ class SyncLoop:
     # Class default so a loop built without __init__ (tests) reads "not known".
     _live_etag: str | None = None
     _retire_held = False
+    # #7311 — see ``_bootstrap_apply``.
+    _cache_etag: str | None = None
     # #5025 — see ``_report_served_serials``.
     _draining = False
     _served_deferred_since: float | None = None
     _ops_touched_zones: set[str] | None = None
+    #: #6011 — the BIND9 signature watch; None for every other driver.
+    dnssec_guard: Any = None
 
     def __init__(
         self,
@@ -266,6 +319,9 @@ class SyncLoop:
         self.cfg = cfg
         self.token_ref = token_ref
         self.driver = driver
+        self._ready_pending = False
+        self._fetch_lock = threading.Lock()
+        self._fetching = False
         self.heartbeat = heartbeat
         self._stop = threading.Event()
         self._current_etag: str | None = None
@@ -281,6 +337,14 @@ class SyncLoop:
         # on its etag while the last-known-good serves. See
         # ``_confirm_live_bundle``.
         self._live_etag: str | None = None
+        # #7311 — etag of the cached bundle the daemon was rendered from at
+        # startup, until the control plane says it is current or another one is
+        # rendered. The cache can be any age: an appliance engine switched back
+        # in Fleet (the other engine's agent acked the ops meanwhile, for the
+        # same server row), a rolled-back or restored state directory. A newer
+        # bundle's records then reach the daemon by no op, and in a group
+        # without views they move no structural etag, so it is rendered whole.
+        self._cache_etag: str | None = None
         # structural_etag of the bundle _apply_with_revert is applying, so a
         # failure is quarantined by structure (#2647).
         self._applying_structural: str | None = None
@@ -300,6 +364,7 @@ class SyncLoop:
         # #2835 — the next periodic served-serial read; the first one waits a
         # full interval, since startup and every apply report on their own.
         self._served_report_at = time.monotonic() + SERVED_REPORT_SECONDS
+        self._secondary_report_at = time.monotonic() + SECONDARY_REPORT_SECONDS
         # #882 — last-known-good revert. ``quarantine`` remembers an etag
         # whose apply failed so we stop re-applying it every poll;
         # ``apply_status`` is what the heartbeat reports upward.
@@ -311,6 +376,12 @@ class SyncLoop:
         # poll must not read the degraded verdict as stale and clear it.
         self._zones_refused = False
         self.heartbeat.config_apply = self.apply_status
+        # #6011 — the warning this loop raised for what the BIND9 signature
+        # watch (set by the supervisor) could not repair.
+        self._unsigned_status: ApplyStatus | None = None
+        self._rerender_wanted = threading.Event()
+        self._resign_wanted: set[tuple[str, str | None]] = set()
+        self._resign_lock = threading.Lock()
         # #1854 — the bundle last applied structurally, so the DNSSEC state
         # (DS + per-key) can be re-read between reloads. BIND moves a key's
         # DS from not-submittable to submittable hours after signing, and
@@ -419,6 +490,7 @@ class SyncLoop:
             self._guarded_apply(bundle, etag)
             self._live_etag = etag
             self._current_structural_etag = self._applied_fingerprint(bundle)
+            self._cache_etag = etag or ""
             if not booting_from_previous:
                 # Zones refused or held back are reported, not reverted —
                 # see ``_report_partial_apply`` — and the bundle is still
@@ -436,7 +508,7 @@ class SyncLoop:
             # the bundle we just successfully re-applied; the marker tells
             # the K8s readinessProbe this pod is ready to serve without
             # waiting for the next control-plane long-poll round-trip.
-            _touch_ready_marker(self.cfg.state_dir)
+            self._stamp_ready()
             self._dnssec_bundle = bundle
             self._arm_boot_report(bundle)
             log.info("dns_agent_bootstrap_from_cache", etag=etag)
@@ -539,6 +611,71 @@ class SyncLoop:
             reason = str(self.heartbeat.daemon_status.get("reason") or "")
             if reason.startswith("config_apply_"):
                 self.heartbeat.daemon_status = {"status": "ok"}
+
+    def _report_unsigned_zones(self) -> None:
+        """Say on the server row that a signed zone is served unsigned (#6011).
+
+        Same channel as a held retire pass (``reverted`` + the partial prefix),
+        only for zones a re-sign did not repair, and never over a verdict about
+        a config apply."""
+        zones = tuple(getattr(self.dnssec_guard, "unsigned", ()) or ())
+        ours = self._unsigned_status is not None and self.apply_status is self._unsigned_status
+        if zones and (ours or self.apply_status.healthy):
+            error = truncate_error(
+                f"{PARTIAL_APPLY_PREFIX}{len(zones)} signed zone(s) served without DNSSEC "
+                "signatures, and re-signing did not repair them (restart this DNS server): "
+                + ", ".join(zones)
+            )
+            if ours and self.apply_status.error == error:
+                return
+            self.apply_status = self._unsigned_status = ApplyStatus(
+                status=STATUS_REVERTED,
+                etag=self._live_etag,
+                failed_etag=self._live_etag,
+                phase=PHASE_RELOAD,
+                error=error,
+            )
+            self.heartbeat.config_apply = self.apply_status
+            self.heartbeat.daemon_status = {
+                **self.heartbeat.daemon_status,
+                "status": "degraded",
+                "reason": f"config_apply_{STATUS_REVERTED}: {error}",
+            }
+        elif not zones and ours:
+            self.apply_status = ApplyStatus(status=STATUS_OK, etag=self._live_etag)
+            self._unsigned_status = None
+            self.heartbeat.config_apply = self.apply_status
+            reason = str(self.heartbeat.daemon_status.get("reason") or "")
+            if reason.startswith("config_apply_"):
+                self.heartbeat.daemon_status = {"status": "ok"}
+
+    def request_rerender(self) -> None:
+        """Apply the next bundle in full though nothing in it changed (#6011):
+        the render also depends on the keys on disk."""
+        self._rerender_wanted.set()
+
+    def request_resign(self, zones: list[tuple[str, str | None]]) -> None:
+        """Have the next turn of this loop sign ``zones`` again from their raw
+        copies (#6011). Done here, so it cannot run into an apply."""
+        with self._resign_lock:
+            self._resign_wanted.update(zones)
+
+    def _take_resign(self) -> None:
+        with self._resign_lock:
+            zones, self._resign_wanted = self._resign_wanted, set()
+        if not zones:
+            return
+        try:
+            self.driver.resign_from_raw(sorted(zones, key=str))  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 — the watch asks again
+            log.exception("dnssec_resign_failed")
+        finally:
+            if self.dnssec_guard is not None:
+                self.dnssec_guard.resigned(sorted(zones, key=str))
+
+    def applied_zones(self) -> tuple[dict[str, Any] | None, list[str]]:
+        """The zones last applied and the view names, for the signature watch."""
+        return self._dnssec_bundle, [str(v["name"]) for v in self._applied_views]
 
     def _guarded_apply(self, bundle: dict[str, Any], etag: str | None) -> None:
         """``driver.apply_config`` under the #2019 death-during-apply marker.
@@ -656,7 +793,9 @@ class SyncLoop:
 
     def _set_aside_live_tree(self) -> None:
         live = self.cfg.state_dir / "rendered"
-        if not live.exists():
+        # The empty one a start makes must not replace a tree already held: a
+        # start killed during a hold left the zones' only copies there (#6147).
+        if not holds_render(live):
             return
         held = self.cfg.state_dir / "rendered.held"
         try:
@@ -902,6 +1041,7 @@ class SyncLoop:
             return
         self._current_etag = prev_etag
         self._current_structural_etag = self._applied_fingerprint(prev_bundle)
+        self._cache_etag = prev_etag or ""
         self._arm_boot_report(prev_bundle)
         self.apply_status = ApplyStatus(
             status=STATUS_REVERTED,
@@ -910,7 +1050,7 @@ class SyncLoop:
             error=truncate_error(str(exc)),
         )
         self.heartbeat.config_apply = self.apply_status
-        _touch_ready_marker(self.cfg.state_dir)
+        self._stamp_ready()
         log.warning(
             "bootstrap_from_last_known_good",
             failed_etag=failed_etag,
@@ -1001,6 +1141,37 @@ class SyncLoop:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def _begin_fetch(self) -> bool:
+        """Mark the control-plane long-poll as started. False once a stop was
+        requested: no new fetch begins, so nothing new starts after the stop."""
+        with self._fetch_lock:
+            if self._stop.is_set():
+                return False
+            self._fetching = True
+            return True
+
+    def _end_fetch(self) -> None:
+        with self._fetch_lock:
+            self._fetching = False
+
+    def wait_quiescent(self, thread: threading.Thread, timeout_s: float) -> bool:
+        """Wait for the sync thread to be idle: parked in the long-poll (it holds
+        nothing), or gone. True when it is; False if ``timeout_s`` ran out while
+        it was still working (an apply that overran). Used by the supervisor's
+        exit so a SIGTERM never cuts a render, the directory swap or a cache
+        write in half (#5596)."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            with self._fetch_lock:
+                if self._fetching:
+                    return True
+            if not thread.is_alive():
+                return True
+            if time.monotonic() >= deadline:
+                log.warning("sync_still_applying_at_exit", waited_s=timeout_s)
+                return False
+            time.sleep(0.05)
 
     def _arm_boot_report(self, bundle: dict[str, Any]) -> None:
         """Queue the served-serial report for a bundle applied at startup.
@@ -1112,6 +1283,12 @@ class SyncLoop:
         death. A 401/404 re-registration does not exit (#2052)."""
         self._guard.disarm()
 
+    def _take_rerender(self) -> None:
+        if self._rerender_wanted.is_set():
+            self._rerender_wanted.clear()
+            self._current_etag = None
+            self._current_structural_etag = None
+
     def _poll_once(self) -> None:
         gen = reauth_generation()
         if gen != self._reauth_gen:
@@ -1152,31 +1329,55 @@ class SyncLoop:
         if hold_etag:
             headers[OPS_ONLY_HEADER] = "1"
             fetch_kw["hold_etag"] = hold_etag
+        if not self._begin_fetch():
+            return  # a stop was requested: start nothing new
         try:
-            if self._boot_hold is not None and not self._current_etag:
-                # #2019 — nothing is serving while the cache is held, and with
-                # no If-None-Match the control plane answers at once rather
-                # than holding the long-poll, so a short timeout decides
-                # "unreachable" quickly and the fallback below can serve.
-                with self._client(timeout=BOOT_FETCH_TIMEOUT) as c:
-                    resp = get_config(c, headers, self.cfg.state_dir, **fetch_kw)
-            else:
-                with self._client() as c:
-                    resp = get_config(c, headers, self.cfg.state_dir, **fetch_kw)
-        # #2029 — OSError: the body is spooled to the state dir, and a full
-        # disk there fails this fetch exactly as an unreachable control plane
-        # does (the partial spool is already removed, the cache untouched)
-        # rather than ending the sync thread.
-        except (httpx.HTTPError, OSError) as e:
-            log.warning("sync_http_error", error=str(e))
-            self._boot_hold_fallback()
-            time.sleep(5.0)
+            try:
+                if self._boot_hold is not None and not self._current_etag:
+                    # #2019 — nothing is serving while the cache is held, and with
+                    # no If-None-Match the control plane answers at once rather
+                    # than holding the long-poll, so a short timeout decides
+                    # "unreachable" quickly and the fallback below can serve.
+                    with self._client(timeout=BOOT_FETCH_TIMEOUT) as c:
+                        resp = get_config(c, headers, self.cfg.state_dir, **fetch_kw)
+                else:
+                    with self._client() as c:
+                        resp = get_config(c, headers, self.cfg.state_dir, **fetch_kw)
+            # #2029 — OSError: the body is spooled to the state dir, and a full
+            # disk there fails this fetch exactly as an unreachable control plane
+            # does (the partial spool is already removed, the cache untouched)
+            # rather than ending the sync thread.
+            except (httpx.HTTPError, OSError) as e:
+                log.warning("sync_http_error", error=str(e))
+                # No longer in the long-poll: the fallback below applies a
+                # cached bundle, which the exit must wait for.
+                self._end_fetch()
+                self._boot_hold_fallback()
+                # Backing off holds nothing, like the long-poll: the exit need
+                # not wait for it.
+                with self._fetch_lock:
+                    self._fetching = True
+                time.sleep(5.0)
+                return
+        finally:
+            self._end_fetch()
+        if self._stop.is_set():
+            # Stopped while the long-poll was out: apply nothing new on the way
+            # out (the exit does not wait for it); drop a spooled body.
+            spool = getattr(resp, "_spool", None)
+            if spool is not None:
+                spool.unlink(missing_ok=True)
             return
 
         if resp.status_code == 304:
             self._draining = False
             if self._live_etag is not None and self._live_etag == self._current_etag:
+                # #7311 — only a 304 for the cache's own etag says it is current:
+                # ops alone move the live etag past a render that failed.
+                if self._current_etag == self._cache_etag:
+                    self._cache_etag = None
                 self._confirm_live_bundle()
+            self._retry_released_zones()
             return
         if resp.status_code in (401, 404):
             # 401 = token expired/invalid. 404 = the server row was deleted
@@ -1282,7 +1483,17 @@ class SyncLoop:
         # Record CRUD bumps the full etag but not structural_etag, so the
         # daemon stays running and ops are applied incrementally below.
         new_structural = bundle.get("structural_etag")
-        if not head_only and new_structural != self._current_structural_etag:
+        # #7311 — a bundle that differs from the cache the daemon was started
+        # from is rendered whatever its structure says, until one render
+        # lands or the control plane confirms the cache, so a plain restart
+        # with nothing changed renders nothing twice. A quarantined structure
+        # keeps to its backoff.
+        if etag == self._cache_etag:
+            self._cache_etag = None
+        cache_stale = self._cache_etag is not None and not self._quarantine.blocks(
+            etag, new_structural
+        )
+        if not head_only and (new_structural != self._current_structural_etag or cache_stale):
             # #882 — a bundle that already failed is not retried on every
             # poll. Advancing ``_current_etag`` parks the long-poll on a 304
             # until either the operator saves something different or the
@@ -1311,6 +1522,7 @@ class SyncLoop:
                 self._return_unapplied_ops(bundle, "the structural apply failed")
                 return
             self._current_structural_etag = self._applied_fingerprint(bundle)
+            self._cache_etag = None
             log.info("structural_reload_applied", structural_etag=new_structural)
 
             # Post the serials we just rendered so the control plane can
@@ -1318,10 +1530,14 @@ class SyncLoop:
             # roll back the apply (we already serve the new config). A zone
             # held back (#1403) is not serving the serial it was rendered
             # with, so it is left out and keeps the serial it last reported.
-            self._report_zone_state(bundle, skip=self._unconverged_zone_keys())
             # This bundle replaces the one applied at startup, and its report
             # covers the same question.
             self._boot_report_bundle = None
+            if not self._report_zone_state(bundle, skip=self._unconverged_zone_keys()):
+                # #7319 — sent again at the next polls. After a restore the control
+                # plane waits for this one, and PowerDNS has no other for a zone that
+                # does not change.
+                self._arm_boot_report(bundle)
 
             # DNSSEC (issue #49): BIND9 signs inline from the rendered
             # config, so after a structural reload we read each signed
@@ -1366,7 +1582,7 @@ class SyncLoop:
                 note = getattr(self.driver, "note_record_op_applied", None)
                 if callable(note):
                     note(op)
-                self.heartbeat.pending_acks.append(_ack(op, "ok"))
+                self.heartbeat.queue_ack(_ack(op, "ok"))
                 log.info(
                     "record_op_applied",
                     op_id=op["op_id"],
@@ -1394,7 +1610,7 @@ class SyncLoop:
                     dnssec_states.append(result["dnssec_state"])
             except Exception as e:
                 log.exception("op_apply_failed", op_id=op.get("op_id"))
-                self.heartbeat.pending_acks.append(_ack(op, "error", str(e)))
+                self.heartbeat.queue_ack(_ack(op, "error", str(e)))
                 self.heartbeat.failed_ops_count += 1
                 failed_zones.add(_zone_key(op.get("zone_name")))
         self._draining = bool(pending_ops) or int(bundle.get("pending_ops_remaining") or 0) > 0
@@ -1432,6 +1648,7 @@ class SyncLoop:
             and not self.apply_status.healthy
             and not self.driver.held_back
             and not self._zones_refused
+            and self.apply_status is not self._unsigned_status
         ):
             self.apply_status = ApplyStatus(status=STATUS_OK, etag=etag)
             recovered = True
@@ -1480,7 +1697,23 @@ class SyncLoop:
         # both — or neither if the bundle had no work, which is still a
         # confirmed-in-sync state). A failed apply returns early above
         # so we never reach this point on error.
-        _touch_ready_marker(self.cfg.state_dir)
+        self._stamp_ready()
+
+    def _stamp_ready(self) -> None:
+        """Called after a successful apply: stamp, or remember to keep trying."""
+        self._ready_pending = not _touch_ready_marker(self.cfg.state_dir, self.driver)
+
+    def retry_ready_marker(self, wait_s: float = 1.0) -> None:
+        """Re-run the serving check while an applied boot is still unstamped (#5596).
+
+        Called from the supervisor's tick. The stamp used to be retried only by
+        the next successful apply, which never comes while the control plane is
+        down: a pod serving from its cache stayed NotReady for ever. Cheap when
+        there is nothing pending."""
+        if not self._ready_pending:
+            return
+        if _touch_ready_marker(self.cfg.state_dir, self.driver, wait_s):
+            self._ready_pending = False
 
     def _holds_live_body(self) -> bool:
         """True when ``current.json`` is the bundle this agent is serving, whole
@@ -1627,6 +1860,26 @@ class SyncLoop:
             # stayed up (``oom_watch.STABLE_SECONDS``).
             self.heartbeat.daemon_status = {"status": "ok"}
 
+    def _retry_released_zones(self) -> None:
+        """Re-apply once a zone the driver refused is gone from the daemon (#5460).
+
+        Technitium refuses a zone an operator made by hand and says to delete
+        it; that delete moves nothing in the bundle, so no 200 would follow.
+        Forgetting both etags makes the next poll fetch and apply it again.
+        """
+        hook = getattr(getattr(self, "driver", None), "released_foreign_zones", None)
+        if not callable(hook):
+            return
+        try:
+            released = hook()
+        except Exception as exc:  # a failed probe must not end the poll loop
+            log.warning("sync_released_zone_probe_failed", error=str(exc))
+            return
+        if released:
+            log.info("sync_refused_zone_released", zones=list(released)[:10])
+            self._current_etag = None
+            self._current_structural_etag = None
+
     def _applied_fingerprint(self, bundle: dict[str, Any]) -> str | None:
         """The structural etag to record for a bundle the driver just applied.
 
@@ -1694,6 +1947,9 @@ class SyncLoop:
             etag=etag,
             held_back=[f"{h.zone} ({h.view})" if h.view else h.zone for h in held][:5],
             refused=refused[:5],
+            # The lists above are cut at five; the row's note names them all.
+            held_back_count=len(held),
+            refused_count=len(refused),
         )
         return True
 
@@ -1710,7 +1966,7 @@ class SyncLoop:
         """
         ops = [op for op in bundle.get("pending_record_ops") or [] if op.get("op_id")]
         for op in ops:
-            self.heartbeat.pending_acks.append(_ack(op, "error", f"not applied: {reason}"))
+            self.heartbeat.queue_ack(_ack(op, "error", f"not applied: {reason}"))
         if ops:
             log.warning("record_ops_returned_unapplied", count=len(ops), reason=reason)
 
@@ -1957,6 +2213,38 @@ class SyncLoop:
             log.info("zone_state_served_serial_changed", zones=len(entries))
             self._post_zone_state(entries)
 
+    def _report_secondary_state(self) -> None:
+        """Post every secondary / stub zone's refresh and expiry state (#4732)
+        from the driver's own read of its daemon. Best-effort: a failed read
+        or post is retried at the next interval."""
+        self._secondary_report_at = time.monotonic() + SECONDARY_REPORT_SECONDS
+        hook = getattr(self.driver, "periodic_secondary_state", None)
+        if not callable(hook):
+            return
+        try:
+            entries = hook()
+        except Exception as e:  # noqa: BLE001 — reporting is best-effort
+            log.warning("secondary_state_read_failed", error=str(e))
+            return
+        if not entries:
+            return
+        headers = {"Authorization": f"Bearer {self.token_ref[0]}"}
+        try:
+            with self._client() as c:
+                resp = c.post(
+                    "/api/v1/dns/agents/secondary-state",
+                    headers=headers,
+                    json={"zones": entries},
+                )
+            if resp.status_code != 200:
+                log.warning(
+                    "secondary_state_report_non200",
+                    status=resp.status_code,
+                    body=resp.text[:200],
+                )
+        except httpx.HTTPError as e:
+            log.warning("secondary_state_report_failed", error=str(e))
+
     def _post_zone_state(self, entries: list[dict[str, Any]]) -> bool:
         headers = {"Authorization": f"Bearer {self.token_ref[0]}"}
         try:
@@ -2070,10 +2358,19 @@ class SyncLoop:
 
     def run(self) -> None:
         while not self._stop.is_set():
+            self._take_rerender()
+            self._take_resign()
+            try:
+                self.driver.send_due_notifies()
+            except Exception:  # noqa: BLE001 — the daemon sends them later by itself
+                log.exception("send_due_notifies_failed")
             self._poll_once()
+            self._report_unsigned_zones()
             if time.monotonic() >= self._dnssec_refresh_at:
                 self._refresh_dnssec_state()
             if time.monotonic() >= self._key_prune_at:
                 self._prune_dnssec_keys()
             if time.monotonic() >= self._served_report_at:
                 self._report_served_serials()
+            if time.monotonic() >= self._secondary_report_at:
+                self._report_secondary_state()

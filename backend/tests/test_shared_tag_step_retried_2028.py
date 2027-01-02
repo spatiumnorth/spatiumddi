@@ -16,7 +16,8 @@ pauses the drive and is tried again (every step is idempotent), with Halt,
 Abort and the Lease checked between tries as at every loop top (#1713); no
 node starts and no flip happens until the step lands. Only a step that keeps
 failing for ``_SHARED_TAG_RETRY_FOR_S`` fails the run, with the error it
-failed with, as before.
+failed with, as before. A 403 is tried again twice only (#7149): an API server
+that has just started gives one for a moment, and one that stays is a real fault.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ NOT_READY = (
     b'"reason":"ServiceUnavailable","code":503}\n'
 )
 POST_503 = f"POST status 503: {NOT_READY[:200]!r}"
+POST_403 = "POST status 403: b'helmchartconfigs.helm.cattle.io is forbidden'"
 
 
 class FlakyCluster:
@@ -454,13 +456,14 @@ async def test_a_flip_that_keeps_failing_fails_the_run_as_before(
         ("kubeapi GET status 504", True),
         ("spatium-bootstrap: kubeapi unreachable: kubeapi GET /apis/x: timed out", True),
         ("Deployment list status 503", True),
-        ("PATCH status 403: b'forbidden'", False),
+        ("PATCH status 403: b'forbidden'", True),
         ("spatium-control: HelmChartConfig GET status 401", False),
         ("POST status 422: b'{\"code\":422}'", False),
         ("PATCH status 400: b'bad request'", False),
         ("ServiceAccount not mounted", False),
         ("ServiceAccount not mounted; kubeapi unreachable", False),
-        ("Deployment list status 403", False),
+        ("Deployment list status 403", True),
+        ("Deployment list status 401", False),
         (None, False),
         ("", False),
     ],
@@ -474,13 +477,13 @@ def test_only_a_failure_a_later_try_can_get_past_is_transient(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "refusal",
-    ["POST status 403: b'forbidden'", "POST status 422: b'{\"code\":422}'"],
+    ["POST status 401: b'Unauthorized'", "POST status 422: b'{\"code\":422}'"],
 )
 async def test_a_hold_refused_for_good_fails_the_run_at_once(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, refusal: str
 ) -> None:
-    """RBAC or an invalid object is not the apiserver restarting: no later try
-    changes the answer, so it is not hidden behind five minutes of retries."""
+    """A bad token or an invalid object is not the apiserver restarting: no later
+    try changes the answer, so it is not hidden behind five minutes of retries."""
     from app.services.upgrades import orchestrator as orch
 
     run = await _run(db_session, done=[])
@@ -512,7 +515,7 @@ async def test_a_flip_whose_workload_list_is_refused_for_good_fails_at_once(
 
     run = await _run(db_session, done=NODES, shared=_hold_record())
     cluster = _held()
-    cluster.fail_lists = [403] * 5
+    cluster.fail_lists = [401] * 5
     cluster.install(monkeypatch)
     _quiet(monkeypatch, orch)
 
@@ -604,3 +607,119 @@ async def test_an_abort_while_the_drive_waits_to_retry_ends_it_before_another_tr
     assert "shared_tag_hold_failed" not in names
     # The pins may be half on: the record of them is kept for the beat.
     assert row.progress["shared_tags"]["mode"] == "hold"
+
+
+# ── A 403 of an API server that has just started (#7149) ────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_hold_gets_past_a_403_before_every_node(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every node's hold has the two tries for itself: the re-assert comes right
+    after the node before it is back, with its API server just started."""
+    from app.services.upgrades import orchestrator as orch
+
+    run = await _run(db_session, done=[])
+    cluster = FlakyCluster({"spatium-control": CONTROL_OVERRIDES})
+    cluster.fail_writes = [POST_403, POST_403]
+    cluster.install(monkeypatch)
+    _quiet(monkeypatch, orch)
+    held: list[Any] = []
+
+    async def _single(*_a: Any, node_name: str, **_k: Any) -> Any:
+        held.append(cluster.values("spatium-control").get("image"))
+        cluster.hccs["spatium-control"] = CONTROL_OVERRIDES
+        cluster.fail_writes = [POST_403, POST_403]
+        return _node_result(node_name, ok=node_name != "node-c")
+
+    monkeypatch.setattr(orch.per_node, "single_node_upgrade", _single)
+
+    await orch._drive_loop(db_session, run, asyncio.Event(), ME)
+
+    assert held == [{"tag": FROM}] * 3
+    await db_session.refresh(run)
+    assert _events(run, "shared_tag_hold_failed") == []
+    assert [e["node"] for e in _events(run, "node_started")] == NODES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answers", "tries"),
+    [([POST_403] * 9, 3), ([POST_403, POST_503, POST_403, POST_503, POST_403, POST_503], 5)],
+    ids=["nothing but a 403", "a 503 in between"],
+)
+async def test_a_hold_whose_403_stays_fails_the_run_at_the_third(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, answers: list[str], tries: int
+) -> None:
+    from app.services.upgrades import orchestrator as orch
+
+    run = await _run(db_session, done=[])
+    cluster = FlakyCluster({"spatium-control": CONTROL_OVERRIDES})
+    cluster.fail_writes = list(answers)
+    cluster.install(monkeypatch)
+    _quiet(monkeypatch, orch)
+
+    async def _must_not_run(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("no node may start without the hold")
+
+    monkeypatch.setattr(orch.per_node, "single_node_upgrade", _must_not_run)
+
+    await orch._drive_loop(db_session, run, asyncio.Event(), ME)
+
+    await db_session.refresh(run)
+    assert run.state == "failed"
+    assert cluster.refused == ["spatium-bootstrap"] * tries
+    # The words are those of a 403 that was final at once.
+    assert run.last_error == (
+        f"could not hold the shared charts' image tag: spatium-bootstrap: {POST_403}"
+    )
+    assert len(_events(run, "shared_tag_step_retrying")) == 1
+    assert len(_events(run, "shared_tag_hold_failed")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_flip_gets_past_a_403_of_its_read_and_of_its_write(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.upgrades import orchestrator as orch
+
+    run = await _run(db_session, done=NODES, shared=_hold_record())
+    cluster = _held()
+    cluster.fail_lists = [403]
+    cluster.fail_writes = [POST_403.replace("POST", "PATCH")]
+    cluster.install(monkeypatch)
+    _quiet(monkeypatch, orch)
+    monkeypatch.setattr(orch, "_enqueue_continuation", lambda rid, *, avoid_version: None)
+
+    await orch._drive_loop(db_session, run, asyncio.Event(), ME)
+
+    await db_session.refresh(run)
+    assert run.state == "running"
+    assert run.progress["shared_tags"]["flip"]["state"] == "flipped"
+    assert cluster.values("spatium-bootstrap") == {}
+
+
+@pytest.mark.asyncio
+async def test_a_flip_whose_403_stays_fails_the_run_at_the_third(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.upgrades import orchestrator as orch
+
+    run = await _run(db_session, done=NODES, shared=_hold_record())
+    cluster = _held()
+    cluster.fail_lists = [403] * 9
+    cluster.install(monkeypatch)
+    _quiet(monkeypatch, orch)
+
+    await orch._drive_loop(db_session, run, asyncio.Event(), ME)
+
+    await db_session.refresh(run)
+    assert run.state == "failed"
+    assert len(cluster.fail_lists) == 6  # asked three times
+    assert run.last_error == (
+        f"shared tag flip to {TO} failed: kubeapi unreachable: Deployment list status 403"
+    )
+    assert len(_events(run, "chart_bump_failed")) == 1
+    # Nothing moved: both pins are still on.
+    assert cluster.values("spatium-bootstrap") == {"global": {"imageTag": FROM}}

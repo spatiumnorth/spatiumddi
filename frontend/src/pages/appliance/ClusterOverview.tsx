@@ -69,6 +69,7 @@ import {
   pct,
   usageColor,
   useClusterHealthStream,
+  HISTORY_WINDOW_MS,
   type HistPoint,
 } from "./clusterShared";
 import {
@@ -77,6 +78,7 @@ import {
 } from "@/hooks/useApplianceAdmin";
 import { VarDiskWarning } from "./VarDiskWarning";
 import { FormError } from "@/components/ui/form-error";
+import { LocalRebootUpgradeNotice } from "./RebootUpgradeNotice";
 
 /**
  * Cluster → Overview (#402 / #416) — one cohesive, near-real-time dashboard
@@ -897,6 +899,7 @@ function TopPods({
             <button
               key={m}
               type="button"
+              aria-pressed={mode === m}
               onClick={() => setMode(m)}
               className={`px-2 py-1 ${
                 mode === m
@@ -954,6 +957,7 @@ export function HeroChart({
   cpuPct: number | null;
   memPct: number | null;
 }) {
+  const newest = history.length ? history[history.length - 1].t : 0;
   return (
     <div className="rounded-xl border bg-card p-4 shadow-sm">
       <div className="flex items-center justify-between">
@@ -994,7 +998,7 @@ export function HeroChart({
         <ResponsiveContainer width="100%" height="100%">
           <AreaChart
             data={history}
-            margin={{ top: 6, right: 6, bottom: 0, left: -18 }}
+            margin={{ top: 6, right: 6, bottom: 0, left: 0 }}
           >
             <defs>
               <linearGradient id="cpuGrad" x1="0" y1="0" x2="0" y2="1">
@@ -1012,7 +1016,16 @@ export function HeroChart({
               strokeOpacity={0.18}
               vertical={false}
             />
-            <XAxis dataKey="i" hide />
+            {/* The newest sample is at the right edge and the axis is as
+                wide as the heading says, so a few seconds take a few
+                seconds' worth of it (#6845). */}
+            <XAxis
+              dataKey="t"
+              type="number"
+              domain={[newest - HISTORY_WINDOW_MS, newest]}
+              allowDataOverflow
+              hide
+            />
             <YAxis
               domain={[0, 100]}
               width={42}
@@ -1064,6 +1077,12 @@ export function HeroChart({
 }
 
 // ── workload health ───────────────────────────────────────────────────────────
+
+const FINDING_CHIPS: Record<string, string> = {
+  not_ready: "not ready",
+  no_node: "waits for a node",
+  second_copy: "kept aside",
+};
 
 export function WorkloadHealth({
   workloads,
@@ -1127,9 +1146,8 @@ export function WorkloadHealth({
                   >
                     {w.findings!.length === 1
                       ? `${w.findings![0].instance} ${
-                          w.findings![0].kind === "not_ready"
-                            ? "not ready"
-                            : "not replicating"
+                          FINDING_CHIPS[w.findings![0].kind] ??
+                          "not replicating"
                         }`
                       : `${countNoun(w.findings!.length, "instance")} unhealthy`}
                   </span>
@@ -1159,6 +1177,20 @@ export function WorkloadHealth({
           ))}
         </div>
       )}
+      {/* #6609 — a copy that waits for somebody: in full, not only on hover. */}
+      {workloads
+        .flatMap((w) => w.findings ?? [])
+        .filter((f) => f.advice)
+        .map((f) => (
+          <p
+            key={f.instance}
+            data-testid="finding-advice"
+            className="mt-2 px-1 text-xs text-amber-600 dark:text-amber-400"
+          >
+            <span className="font-medium">{f.instance}</span>
+            {f.node ? ` (${f.node})` : ""} {f.detail}. {f.advice}
+          </p>
+        ))}
     </div>
   );
 }
@@ -1714,6 +1746,7 @@ export function ClusterOverview({
             The host will power-cycle in ~10 seconds. Existing DHCP leases keep
             their state (DB-backed); DNS zones reload from the served config;
             the web UI will be unreachable for ~1 minute.
+            <LocalRebootUpgradeNotice />
           </span>
         }
         error={rebootError}

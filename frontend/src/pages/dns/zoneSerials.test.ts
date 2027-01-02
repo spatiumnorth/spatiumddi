@@ -32,6 +32,22 @@ describe("readZoneSerials", () => {
     expect(r.text).not.toMatch(/assumed|Wave/);
   });
 
+  it("names a server whose only out-of-step zones are ahead of ours (#5297)", () => {
+    const r = readZoneSerials({
+      zoneCount: 6,
+      servers: [srv("a"), srv("b"), srv("c")],
+      summaries: {
+        a: { ...sum(1), ahead: 1 },
+        b: { ...sum(2), ahead: 1 },
+        c: sum(),
+      },
+    });
+    expect(r).toEqual({
+      text: "6 zones · 1 server behind · 1 server ahead",
+      tone: "warn",
+    });
+  });
+
   it("counts servers that are behind or refused zones", () => {
     const r = readZoneSerials({
       zoneCount: 6,

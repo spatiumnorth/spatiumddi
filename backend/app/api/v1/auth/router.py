@@ -5,8 +5,9 @@ import asyncio
 import secrets as py_secrets
 import uuid
 from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Literal, NoReturn
 from urllib.parse import urlencode
 
 import structlog
@@ -17,18 +18,27 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
-from app.api.stepup import refuse_if_stepup_blocked
+from app.api.stepup import (
+    StepupAttempt,
+    audit_blocked_stepup,
+    denied_stepup_row,
+    refuse_if_stepup_blocked,
+    require_local_password,
+    stepup_attempt,
+)
 from app.api.token_binding import honours_token_binding
 from app.config import settings
 from app.core import jwt_compat
 from app.core.auth.ldap import LDAPServiceError, authenticate_ldap
-from app.core.auth.oidc import OIDCConfig, OIDCServiceError
+from app.core.auth.oidc import OIDCClockSkewError, OIDCConfig, OIDCServiceError
 from app.core.auth.oidc import build_authorize_url as oidc_authorize_url
 from app.core.auth.oidc import exchange_code as oidc_exchange_code
 from app.core.auth.radius import RADIUSServiceError, authenticate_radius
 from app.core.auth.saml import (
+    SAMLAutomaticSignInError,
     SAMLConfig,
     SAMLServiceError,
+    is_no_authn_context,
     sp_metadata_xml,
 )
 from app.core.auth.saml import (
@@ -52,13 +62,12 @@ from app.core.auth_throttle import (
     mfa_challenge_consume,
     mfa_challenge_spent,
     record_mfa_challenge_failure,
-    record_stepup_password_failure,
     refund_login_attempt,
-    refund_stepup_attempt,
 )
 from app.core.demo_mode import forbid_in_demo_mode
 from app.core.denial_audit import note_denial_audited
 from app.core.jwt_compat import JWTError
+from app.core.line_text import is_storable
 from app.core.mfa_enrol_proof import (
     ProofUnavailable,
     claim_flow,
@@ -80,11 +89,15 @@ from app.core.security import (
 )
 from app.core.session_idle import get_session_timeout_minutes, is_idle_expired, last_activity
 from app.core.session_rotation import (
+    ChainOutcome,
+    lock_user_rotations,
     request_session_jti,
     resolve_live_session_id,
     revoke_live_sessions,
+    revoke_session_chain,
     rotation_successor,
 )
+from app.core.web_url import is_absolute_web_url
 from app.models.audit import AuditLog
 from app.models.auth import User, UserSession
 from app.models.auth_provider import PASSWORD_PROVIDER_TYPES, AuthProvider
@@ -94,14 +107,17 @@ from app.services.account_lockout import (
     MFA_FAIL_WINDOW_MINUTES,
     LockoutPolicy,
     is_locked,
+    lock_for_count,
     mfa_attempts_exhausted,
     mfa_retry_after_seconds,
     register_failure,
     register_mfa_failure,
     register_success,
 )
+from app.services.api_token_revocation import count_live_api_tokens, revoke_user_api_tokens
 from app.services.mfa import (
     PENDING_ENROLMENT_TTL,
+    UNREADABLE_SECOND_FACTOR,
     clear_pending_enrolment,
     consume_recovery_code,
     decrypt_secret,
@@ -110,6 +126,7 @@ from app.services.mfa import (
     enrolment_pending,
     generate_recovery_codes,
     generate_secret,
+    is_readable,
     otpauth_uri,
     remaining_recovery_codes,
     verify_totp,
@@ -127,12 +144,15 @@ from app.services.password_policy import (
 from app.services.password_policy import (
     validate as validate_password_policy,
 )
+from app.services.provider_sign_in import SIGN_IN_ORDER
 from app.services.reauth import (
     MFA_ENROL_SIGN_IN_WINDOW,
     ReauthOutcome,
+    local_password_matches,
     sign_in_is_recent,
     uses_local_password,
 )
+from app.services.tenancy import is_tenant_user
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -203,6 +223,9 @@ class UserResponse(BaseModel):
     is_superadmin: bool
     force_password_change: bool
     auth_source: str
+    # True for a tenant user (#4263): the console narrows its navigation to the
+    # IPAM surface. Informational only; the API enforces the boundary itself.
+    is_tenant_user: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -227,6 +250,10 @@ class ChangePasswordRequest(BaseModel):
 
     current_password: str
     new_password: str
+    # #1359 — opt in to revoking the caller's API tokens with the change. Off
+    # by default: tokens are not sessions, and revoking them silently would
+    # break the automation that runs on them.
+    revoke_api_tokens: bool = False
 
     @field_validator("new_password")
     @classmethod
@@ -247,6 +274,13 @@ class ChangePasswordRequest(BaseModel):
         if not v:
             raise ValueError("Password cannot be empty")
         return v
+
+
+class ChangePasswordResponse(BaseModel):
+    """The password change's effect on the caller's API tokens (#1359)."""
+
+    api_tokens_revoked: int = 0
+    api_token_count: int = 0
 
 
 class PasswordPolicyResponse(BaseModel):
@@ -304,6 +338,24 @@ def _clear_refresh_cookie(response: Response) -> None:
     response.delete_cookie(_REFRESH_COOKIE, path=_REFRESH_COOKIE_PATH)
 
 
+def _past_absolute_lifetime(session: UserSession, now: datetime) -> bool:
+    """True once ``settings.session_absolute_max_days`` have passed since the
+    sign-in (#1252). ``created_at`` is the sign-in time, carried across
+    rotations, so refreshing never extends this. ``0`` disables it."""
+    max_days = settings.session_absolute_max_days
+    return max_days > 0 and now >= session.created_at + timedelta(days=max_days)
+
+
+def _next_expiry(created_at: datetime, now: datetime) -> datetime:
+    """``expires_at`` for a session rotated at ``now``: the sliding window,
+    clamped to the absolute lifetime (#1252)."""
+    expires = now + timedelta(days=settings.refresh_token_expire_days)
+    max_days = settings.session_absolute_max_days
+    if max_days > 0:
+        expires = min(expires, created_at + timedelta(days=max_days))
+    return expires
+
+
 async def _refresh_session_is_live(db: AsyncSession, session: UserSession, now: datetime) -> bool:
     """Not revoked, not past ``expires_at``, and not idle past the configured
     Session Timeout. ``session`` is already resolved through the rotation
@@ -312,6 +364,7 @@ async def _refresh_session_is_live(db: AsyncSession, session: UserSession, now: 
     return (
         not session.revoked
         and session.expires_at > now
+        and not _past_absolute_lifetime(session, now)
         and not is_idle_expired(session, await get_session_timeout_minutes(db), now)
     )
 
@@ -362,7 +415,7 @@ async def _issue_tokens(db: DB, request: Request, user: User, auth_source: str) 
         auth_source=auth_source,
         created_at=now,
         last_seen_at=now,
-        expires_at=now + timedelta(days=settings.refresh_token_expire_days),
+        expires_at=_next_expiry(now, now),
     )
     db.add(session_row)
     await db.flush()  # populate session_row.id before we sign the JWT
@@ -405,6 +458,7 @@ async def _audit_login_failure(
     reason: str,
     auth_source: str = "local",
     user: User | None = None,
+    detail: dict[str, object] | None = None,
 ) -> None:
     """Persist a login-failure audit row and, when the failure was
     against a known local user, bump the lockout counter (issue #71).
@@ -442,7 +496,7 @@ async def _audit_login_failure(
             resource_id=str(user.id) if user else "",
             resource_display=username or "<unknown>",
             result="failure",
-            new_value={"reason": reason},
+            new_value={"reason": reason, **(detail or {})},
         )
     )
     if just_locked and user is not None:
@@ -482,6 +536,14 @@ async def _audit_login_failure(
     )
 
 
+async def _refuse_locked_login(db: DB, request: Request, username: str, user: User) -> NoReturn:
+    await _audit_login_failure(db, request, username, reason="account_locked", user=user)
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Account is temporarily locked due to repeated failed logins.",
+    )
+
+
 # Password-grant dispatch table. Each entry is the sync authenticate function
 # (invoked on a worker thread) plus the provider-type-specific ServiceError
 # it may raise. All three functions share the shape
@@ -510,7 +572,7 @@ async def _try_external_password_login(
             AuthProvider.type.in_(PASSWORD_PROVIDER_TYPES),
             AuthProvider.is_enabled.is_(True),
         )
-        .order_by(AuthProvider.priority, AuthProvider.name)
+        .order_by(*SIGN_IN_ORDER)
     )
     providers = list(res.unique().scalars().all())
     if not providers:
@@ -596,6 +658,7 @@ async def _try_external_password_login(
                 reason=exc.reason,
                 auth_source=provider.name,
                 user=exc.user,
+                detail=exc.audit,
             )
             if exc.reason == "account_disabled":
                 # Same answer the local path gives a disabled account. The
@@ -643,6 +706,13 @@ async def login(body: LoginRequest, request: Request, response: Response, db: DB
             headers={"Retry-After": str(claim.retry_after)},
         )
 
+    # A name the database cannot hold belongs to nobody, and looking it up would
+    # fail the request without an audit row (#7469). Refused like any other.
+    if not is_storable(body.username):
+        burn_password_check(body.password)
+        await _audit_login_failure(db, request, body.username, reason="no_match")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+
     result = await db.execute(select(User).where(User.username == body.username))
     user = result.scalar_one_or_none()
 
@@ -654,18 +724,21 @@ async def login(body: LoginRequest, request: Request, response: Response, db: DB
         # row records ``account_locked`` so an admin walking the log
         # can tell brute-force attempts apart from real failed logins.
         if is_locked(user):
-            await _audit_login_failure(
-                db, request, body.username, reason="account_locked", user=user
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Account is temporarily locked due to repeated failed logins.",
-            )
+            await _refuse_locked_login(db, request, body.username, user)
         if not user.hashed_password:
             burn_password_check(body.password)
             password_ok = False
         else:
             password_ok = verify_password(body.password, user.hashed_password)
+        # With lockout on, the answer is acted on one attempt at a time: the
+        # row is locked and re-read after the password check (never across
+        # it), and an account locked meanwhile is refused whatever the answer
+        # was, so no more answers than the threshold are told apart.
+        lockout = LockoutPolicy.from_row(await db.get(PlatformSettings, 1))
+        if lockout.enabled:
+            await lock_for_count(db, user)
+            if is_locked(user):
+                await _refuse_locked_login(db, request, body.username, user)
         if not password_ok:
             await _audit_login_failure(db, request, body.username, reason="bad_password", user=user)
             raise HTTPException(
@@ -733,6 +806,13 @@ async def login(body: LoginRequest, request: Request, response: Response, db: DB
         auth_source=user.auth_source if user else "local",
     )
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+
+
+def _refuse_unreadable_factor(user: User, blob: bytes | None) -> None:
+    """409 when the stored second factor cannot be decrypted any more (#7260)."""
+    if blob is not None and not is_readable(blob):
+        logger.warning("mfa_secret_unreadable", user_id=str(user.id))
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=UNREADABLE_SECOND_FACTOR)
 
 
 @router.post("/login/mfa", response_model=LoginResponse)
@@ -845,17 +925,16 @@ async def login_mfa(
         )
 
     # ── Validate the second factor ─────────────────────────────────────────
+    # A factor stored under a lost key can match nothing: say so, and count no
+    # failure, since no answer was judged (#7260).
+    _refuse_unreadable_factor(
+        user,
+        user.totp_secret_encrypted if body.code is not None else user.recovery_codes_encrypted,
+    )
     matched = False
     used_recovery = False
     if body.code is not None:
-        try:
-            secret = decrypt_secret(user.totp_secret_encrypted)
-        except ValueError:
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="MFA secret could not be decrypted — admin must reset",
-            )
-        matched = verify_totp(secret, body.code)
+        matched = verify_totp(decrypt_secret(user.totp_secret_encrypted), body.code)
     elif body.recovery_code is not None:
         if user.recovery_codes_encrypted is None:
             matched = False
@@ -940,6 +1019,50 @@ async def login_mfa(
     )
 
 
+async def _revoke_reused_family(db: AsyncSession, request: Request, presented: UserSession) -> None:
+    """Refresh-token reuse detected (#1252): revoke the live end of the
+    rotation chain ``presented`` belongs to and audit it. When that end cannot
+    be found, every live session of the account is revoked: one of them may be
+    the copy's. Commits, because the caller answers 401 and the revocation
+    must not roll back with it."""
+    chain = await revoke_session_chain(db, presented.id)
+    revoked = chain.session
+    detail: dict[str, object] = {}
+    if chain.outcome is ChainOutcome.BROKEN:
+        detail["chain_broken"] = True
+        detail["sessions_revoked"] = await revoke_live_sessions(
+            db, UserSession.user_id == presented.user_id
+        )
+    family_revoked = chain.outcome is not ChainOutcome.ENDED
+    user = await db.get(User, presented.user_id)
+    db.add(
+        AuditLog(
+            user_id=presented.user_id,
+            user_display_name=user.display_name if user else "",
+            auth_source=presented.auth_source,
+            source_ip=_client_ip(request),
+            user_agent=clean_user_agent(request.headers.get("user-agent")),
+            action="session.refresh_reuse_detected",
+            resource_type="user_session",
+            resource_id=str(presented.id),
+            resource_display=user.username if user else None,
+            result="denied",
+            new_value={
+                "family_revoked": family_revoked,
+                "revoked_session_id": str(revoked.id) if revoked is not None else None,
+                **detail,
+            },
+        )
+    )
+    await db.commit()
+    logger.warning(
+        "refresh_token_reuse_detected",
+        user_id=str(presented.user_id),
+        family_revoked=family_revoked,
+        **detail,
+    )
+
+
 @router.post("/refresh", response_model=RefreshResponse)
 async def refresh_token_endpoint(request: Request, response: Response, db: DB) -> RefreshResponse:
     """Exchange the HttpOnly refresh cookie for a new access token (with
@@ -956,6 +1079,19 @@ async def refresh_token_endpoint(request: Request, response: Response, db: DB) -
         return RefreshResponse()
     token_hash = hash_refresh_token(raw_refresh)
 
+    # The grace window is judged by when the request arrived, not by when it
+    # got past the lock below.
+    arrived = datetime.now(UTC)
+    # Before any row lock, so that a revocation of this user's session waits
+    # for the refreshes already running and is not outrun by the next one.
+    owner_id = (
+        await db.execute(
+            select(UserSession.user_id).where(UserSession.refresh_token_hash == token_hash)
+        )
+    ).scalar_one_or_none()
+    if owner_id is not None:
+        await lock_user_rotations(db, owner_id)
+
     # Locked, and NOT filtered on ``revoked`` (#2941): two tabs refreshing
     # with the one cookie serialize here, and the second, once the first has
     # committed, must see the row as rotated (a ``revoked`` filter would make
@@ -968,8 +1104,22 @@ async def refresh_token_endpoint(request: Request, response: Response, db: DB) -
     # A cookie rotated within the grace window stands for its successor; any
     # other revoked cookie resolves to None. ``session`` is the live session
     # this refresh renews.
-    session = await rotation_successor(db, presented, now) if presented is not None else None
+    session = None
+    if presented is not None:
+        # A rotation committed while this request waited counts as age zero.
+        graced_at = max(arrived, presented.rotated_at or arrived)
+        session = await rotation_successor(db, presented, graced_at)
     in_grace = session is not None and session is not presented
+    if session is None and presented is not None and presented.rotated_at is not None:
+        # A cookie that was rotated away, presented again after the grace
+        # window: the client that rotated it holds the successor, so this is
+        # a second holder of the cookie, i.e. a copy (RFC 9700 §4.14). Revoke
+        # the live end of the family so neither holder keeps a session, and
+        # leave an audit row; then refuse.
+        await _revoke_reused_family(db, request, presented)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired refresh token"
+        )
     # Expiry and the idle timeout, by the same rule the docs spec route
     # applies (``live_refresh_session``).
     if session is None or not await _refresh_session_is_live(db, session, now):
@@ -1020,7 +1170,7 @@ async def refresh_token_endpoint(request: Request, response: Response, db: DB) -
         # refresh says nothing about whether anyone is at the keyboard.
         # Restamping here would reset the idle timeout every 15 minutes.
         last_seen_at=last_activity(session),
-        expires_at=now + timedelta(days=settings.refresh_token_expire_days),
+        expires_at=_next_expiry(session.created_at, now),
     )
     db.add(new_session)
     await db.flush()
@@ -1068,20 +1218,31 @@ def _current_session_jti(request: Request) -> str | None:
     return request_session_jti(request)
 
 
-@router.post("/change-password", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/change-password", response_model=ChangePasswordResponse)
 async def change_password(
     body: ChangePasswordRequest,
     current_user: CurrentUser,
     request: Request,
     db: DB,
-) -> None:
+) -> ChangePasswordResponse:
     forbid_in_demo_mode("Password change is disabled")
-    if not current_user.hashed_password or not verify_password(
-        body.current_password, current_user.hashed_password
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Current password is incorrect"
-        )
+    # The shared step-up limit: a right answer is given back before the new
+    # password is judged, so a policy refusal below costs nothing.
+    await require_local_password(
+        db,
+        current_user,
+        body.current_password,
+        action="change_password",
+        resource_type="user",
+        resource_id=str(current_user.id),
+        resource_display=current_user.username,
+        refusal_status=status.HTTP_400_BAD_REQUEST,
+        refusal_detail="Current password is incorrect",
+        unavailable_detail=(
+            "The password can't be changed right now because the attempt limiter "
+            "is unavailable. Try again in a minute."
+        ),
+    )
 
     settings_row = await db.get(PlatformSettings, 1)
     policy = PasswordPolicy.from_row(settings_row)
@@ -1130,6 +1291,11 @@ async def change_password(
     if current_jti is not None:
         revoke_where.append(UserSession.id != current_jti)
     await revoke_live_sessions(db, *revoke_where)
+    tokens_revoked = 0
+    if body.revoke_api_tokens:
+        tokens_revoked = await revoke_user_api_tokens(
+            db, current_user, current_user.id, "password_change"
+        )
 
     audit = AuditLog(
         user_id=current_user.id,
@@ -1141,11 +1307,16 @@ async def change_password(
         resource_display=current_user.username,
         changed_fields=["hashed_password", "force_password_change", "password_changed_at"]
         + (["totp_secret_encrypted", "recovery_codes_encrypted"] if enrolment_dropped else []),
+        new_value={"api_tokens_revoked": tokens_revoked} if body.revoke_api_tokens else None,
         result="success",
     )
     db.add(audit)
     await db.commit()
     logger.info("password_changed", user_id=str(current_user.id))
+    return ChangePasswordResponse(
+        api_tokens_revoked=tokens_revoked,
+        api_token_count=await count_live_api_tokens(db, current_user.id),
+    )
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
@@ -1192,6 +1363,7 @@ async def get_me(current_user: CurrentUser) -> UserResponse:
         is_superadmin=is_effective_superadmin(current_user),
         force_password_change=current_user.password_change_required,
         auth_source=current_user.auth_source,
+        is_tenant_user=is_tenant_user(current_user),
     )
 
 
@@ -1300,9 +1472,17 @@ class MfaStatusResponse(BaseModel):
     #: local account; ``provider_password`` for an LDAP / RADIUS / TACACS+ one
     #: (the password, checked at its own provider); ``provider_reauth`` for an
     #: OIDC / SAML one (a forced re-login at its IdP); ``recent_sign_in`` only
-    #: for an external account whose provider is gone or disabled.
-    enrol_requires: Literal["password", "provider_password", "provider_reauth", "recent_sign_in"]
-    #: The provider named by ``provider_password`` / ``provider_reauth``.
+    #: for an external account whose provider is gone; ``provider_disabled``
+    #: while its provider is turned off, when no enrolment can be started.
+    enrol_requires: Literal[
+        "password",
+        "provider_password",
+        "provider_reauth",
+        "recent_sign_in",
+        "provider_disabled",
+    ]
+    #: The provider named by ``provider_password`` / ``provider_reauth`` /
+    #: ``provider_disabled``.
     enrol_provider_name: str | None = None
     #: For ``recent_sign_in``: whether this session's sign-in is still recent
     #: enough. False means sign out and back in first. Always true for
@@ -1336,18 +1516,62 @@ async def mfa_status(current_user: CurrentUser, request: Request, db: DB) -> Mfa
     )
 
 
-async def _refuse_if_stepup_blocked(user: User, *, claim: bool = False) -> None:
-    """The shared step-up budget gate (``app.api.stepup``), with the MFA
-    wording for its 503. Kept as a wrapper so every MFA endpoint keeps one
-    call site; the budget logic itself lives once, in the shared module."""
-    await refuse_if_stepup_blocked(
-        user,
-        claim=claim,
-        unavailable_detail=(
-            "Two-factor settings can't be changed right now because the "
-            "attempt limiter is unavailable. Try again in a minute."
+_MFA_LIMITER_UNAVAILABLE = (
+    "Two-factor settings can't be changed right now because the "
+    "attempt limiter is unavailable. Try again in a minute."
+)
+
+
+def _enrol_provider_off(provider_name: str) -> HTTPException:
+    """The refusal of every enrolment step while the account's provider is off."""
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=(
+            "Two-factor authentication can't be set up while the sign-in provider "
+            f"of your account ({provider_name}) is turned off. Ask an administrator "
+            "to turn it on again, then try again."
         ),
     )
+
+
+async def _refuse_if_stepup_blocked(user: User) -> None:
+    """The budget gate (``app.api.stepup``) with the MFA wording for its 503,
+    for a step that checks no answer."""
+    await refuse_if_stepup_blocked(user, unavailable_detail=_MFA_LIMITER_UNAVAILABLE)
+
+
+def _mfa_attempt(
+    db: AsyncSession, user: User, action: str
+) -> AbstractAsyncContextManager[StepupAttempt]:
+    """``stepup_attempt`` for an MFA step-up, auditing its 429."""
+    return stepup_attempt(
+        user,
+        on_blocked=audit_blocked_stepup(
+            db,
+            user,
+            action=action,
+            resource_type="user",
+            resource_id=str(user.id),
+            resource_display=user.username,
+        ),
+        unavailable_detail=_MFA_LIMITER_UNAVAILABLE,
+    )
+
+
+async def _refuse_mfa_answer(db: AsyncSession, user: User, action: str, detail: str) -> NoReturn:
+    """Audit and raise a wrong MFA step-up answer. Its attempt stays spent."""
+    db.add(
+        denied_stepup_row(
+            user,
+            action=action,
+            resource_type="user",
+            resource_id=str(user.id),
+            resource_display=user.username,
+            reason="bad_credential",
+        )
+    )
+    await db.commit()
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
 @router.post("/mfa/enroll/begin", response_model=MfaEnrolBeginResponse)
@@ -1380,14 +1604,21 @@ async def mfa_enroll_begin(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="MFA is already enabled — disable it first to re-enrol",
         )
-    await _refuse_if_stepup_blocked(current_user)
     try:
-        kind, outcome = await verify_enrol_stepup(
-            db,
-            current_user,
-            password=body.password if body else None,
-            signed_in_at=getattr(request.state, "signed_in_at", None),
-        )
+        async with _mfa_attempt(db, current_user, "mfa.enrol_begin") as attempt:
+            try:
+                kind, outcome = await verify_enrol_stepup(
+                    db,
+                    current_user,
+                    password=body.password if body else None,
+                    signed_in_at=getattr(request.state, "signed_in_at", None),
+                )
+            except ProofUnavailable:
+                attempt.passed()
+                raise
+            # Only a wrong answer stays counted against the budget.
+            if outcome is not ReauthOutcome.BAD_CREDENTIAL:
+                attempt.passed()
     except ProofUnavailable:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1397,8 +1628,6 @@ async def mfa_enroll_begin(
             ),
             headers={"Retry-After": "60"},
         ) from None
-    if outcome is ReauthOutcome.BAD_CREDENTIAL:
-        await record_stepup_password_failure(current_user.id)
     if outcome is not ReauthOutcome.OK:
         note_denial_audited()
         db.add(
@@ -1418,6 +1647,9 @@ async def mfa_enroll_begin(
             )
         )
         await db.commit()
+        if outcome is ReauthOutcome.PROVIDER_DISABLED:
+            _, off = await resolve_enrol_stepup(db, current_user)
+            raise _enrol_provider_off(off.name if off is not None else "unknown")
         if outcome is ReauthOutcome.SIGN_IN_TOO_OLD:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1494,6 +1726,29 @@ async def mfa_enroll_verify(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No enrolment in progress — call /mfa/enroll/begin first",
         )
+    # An enrolment started before the provider was turned off stops here too.
+    # It is left pending, so it can be finished if the provider comes back
+    # before it expires.
+    kind, provider = await resolve_enrol_stepup(db, current_user)
+    if kind is EnrolStepup.PROVIDER_DISABLED and provider is not None:
+        note_denial_audited()
+        db.add(
+            AuditLog(
+                user_id=current_user.id,
+                user_display_name=current_user.display_name,
+                auth_source=current_user.auth_source,
+                source_ip=_client_ip(request),
+                user_agent=clean_user_agent(request.headers.get("user-agent")),
+                action="mfa.enrol_verify",
+                resource_type="user",
+                resource_id=str(current_user.id),
+                resource_display=current_user.username,
+                result="denied",
+                error_detail=ReauthOutcome.PROVIDER_DISABLED.value,
+            )
+        )
+        await db.commit()
+        raise _enrol_provider_off(provider.name)
     if not enrolment_pending(current_user):
         clear_pending_enrolment(current_user)
         db.add(
@@ -1521,12 +1776,13 @@ async def mfa_enroll_verify(
             ),
         )
     # Claimed, not just checked: the attempt is spent before the code is
-    # compared and given back below only if the code was right.
-    await _refuse_if_stepup_blocked(current_user, claim=True)
-    secret = decrypt_secret(current_user.totp_secret_encrypted)
-    if not verify_totp(secret, body.code):
+    # compared and stays counted only if the code was wrong.
+    async with stepup_attempt(current_user, unavailable_detail=_MFA_LIMITER_UNAVAILABLE) as attempt:
+        matched = verify_totp(decrypt_secret(current_user.totp_secret_encrypted), body.code)
+        if matched:
+            attempt.passed()
+    if not matched:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid TOTP code")
-    await refund_stepup_attempt(current_user.id)
     current_user.totp_enabled = True
     db.add(
         AuditLog(
@@ -1545,6 +1801,16 @@ async def mfa_enroll_verify(
     await db.commit()
 
 
+def _wrong_mfa_answer(user: User, body: MfaPasswordCodeRequest) -> str | None:
+    """The refusal for disable / regenerate, or None when both factors pass."""
+    if uses_local_password(user) and not local_password_matches(user, body.password):
+        return "Invalid credentials"
+    assert user.totp_secret_encrypted is not None  # checked by the caller
+    if not verify_totp(decrypt_secret(user.totp_secret_encrypted), body.code):
+        return "Invalid TOTP code"
+    return None
+
+
 @router.post("/mfa/disable", status_code=status.HTTP_204_NO_CONTENT)
 async def mfa_disable(
     body: MfaPasswordCodeRequest, current_user: CurrentUser, request: Request, db: DB
@@ -1561,18 +1827,16 @@ async def mfa_disable(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="MFA is not currently enabled"
         )
+    # Refused before an attempt is claimed: no code can match (#7260).
+    _refuse_unreadable_factor(current_user, current_user.totp_secret_encrypted)
     # Password is required + checked ONLY for local accounts (which have
     # one). External-auth accounts re-confirm with the TOTP code alone.
-    await _refuse_if_stepup_blocked(current_user)
-    if uses_local_password(current_user):
-        assert current_user.hashed_password is not None  # narrowed by uses_local_password
-        if not body.password or not verify_password(body.password, current_user.hashed_password):
-            await record_stepup_password_failure(current_user.id)
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid credentials")
-    secret = decrypt_secret(current_user.totp_secret_encrypted)
-    if not verify_totp(secret, body.code):
-        await record_stepup_password_failure(current_user.id)
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid TOTP code")
+    async with _mfa_attempt(db, current_user, "mfa.disable") as attempt:
+        wrong = _wrong_mfa_answer(current_user, body)
+        if wrong is None:
+            attempt.passed()
+    if wrong is not None:
+        await _refuse_mfa_answer(db, current_user, "mfa.disable", wrong)
     current_user.totp_enabled = False
     current_user.totp_secret_encrypted = None
     current_user.recovery_codes_encrypted = None
@@ -1611,16 +1875,13 @@ async def mfa_regenerate_recovery_codes(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="MFA is not currently enabled"
         )
-    await _refuse_if_stepup_blocked(current_user)
-    if uses_local_password(current_user):
-        assert current_user.hashed_password is not None  # narrowed by uses_local_password
-        if not body.password or not verify_password(body.password, current_user.hashed_password):
-            await record_stepup_password_failure(current_user.id)
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid credentials")
-    secret = decrypt_secret(current_user.totp_secret_encrypted)
-    if not verify_totp(secret, body.code):
-        await record_stepup_password_failure(current_user.id)
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid TOTP code")
+    _refuse_unreadable_factor(current_user, current_user.totp_secret_encrypted)
+    async with _mfa_attempt(db, current_user, "mfa.recovery_regenerate") as attempt:
+        wrong = _wrong_mfa_answer(current_user, body)
+        if wrong is None:
+            attempt.passed()
+    if wrong is not None:
+        await _refuse_mfa_answer(db, current_user, "mfa.recovery_regenerate", wrong)
     codes = generate_recovery_codes()
     current_user.recovery_codes_encrypted = encrypt_recovery_codes(codes)
     db.add(
@@ -1766,6 +2027,7 @@ _LOGIN_ERROR_REASONS = frozenset(
         "oidc_state_mismatch",
         "oidc_no_code",
         "oidc_exchange_failed",
+        "oidc_clock_skew",
         "oidc_idp_error",
         "oidc_rejected",
         # SAML
@@ -1777,6 +2039,8 @@ _LOGIN_ERROR_REASONS = frozenset(
         "saml_state_mismatch",
         "saml_assertion_rejected",
         "saml_rejected",
+        "saml_idp_refused",
+        "saml_response_unreadable",
         # Either redirect flow, for an account an admin disabled (#1242)
         "account_disabled",
         # Fallback
@@ -1815,11 +2079,27 @@ _ENROL_FLOW_PURPOSE = "mfa_enrol"
 _ACCOUNT_PATH = "/account"
 
 
-def _enrol_reauth_redirect(ok: bool) -> RedirectResponse:
-    """Back to the Account page. Both targets are literals: no IdP- or
-    exception-supplied string reaches the URL (CWE-601, as ``_login_error_redirect``)."""
-    target = f"{_ACCOUNT_PATH}?mfa_reauth={'ok' if ok else 'failed'}"
-    return RedirectResponse(target, status_code=302)
+# The IdP cannot sign the user in again with a password, which the SAML step-up
+# demands: its own audit reason and Account page text.
+_ENROL_NO_PASSWORD_REASON = "password_sign_in_unavailable"
+# The IdP signed the user in without their doing anything: its own audit reason
+# and Account page text.
+_ENROL_AUTOMATIC_REASON = "automatic_sign_in"
+
+
+def _enrol_reauth_redirect(reason: str | None) -> RedirectResponse:
+    """Back to the Account page; ``reason`` is why the step-up failed, or None.
+    Every target is a literal: no IdP- or exception-supplied string reaches the
+    URL (CWE-601, as ``_login_error_redirect``)."""
+    if reason is None:
+        outcome = "ok"
+    elif reason == _ENROL_NO_PASSWORD_REASON:
+        outcome = "no_password"
+    elif reason == _ENROL_AUTOMATIC_REASON:
+        outcome = "automatic"
+    else:
+        outcome = "failed"
+    return RedirectResponse(f"{_ACCOUNT_PATH}?mfa_reauth={outcome}", status_code=302)
 
 
 class MfaEnrolReauthResponse(BaseModel):
@@ -1839,6 +2119,8 @@ async def mfa_enroll_reauth(current_user: CurrentUser, request: Request, db: DB)
             detail="MFA is already enabled — disable it first to re-enrol",
         )
     kind, provider = await resolve_enrol_stepup(db, current_user)
+    if kind is EnrolStepup.PROVIDER_DISABLED and provider is not None:
+        raise _enrol_provider_off(provider.name)
     if kind is not EnrolStepup.PROVIDER_REAUTH or provider is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1885,12 +2167,14 @@ async def _complete_enrol_reauth(
     *,
     identity: ExternalAuthResult | None,
     failure: str | None,
+    authn_context: str | None = None,
 ) -> RedirectResponse:
     """The tail of an MFA-enrolment round trip: bind the IdP's answer to the
     user and session that started it, and leave the proof.
 
     ``identity`` is the IdP's verified answer (None when it was refused, with
-    ``failure`` saying why). Nothing here creates a session or touches the
+    ``failure`` saying why). ``authn_context`` is the SAML class that got it
+    refused, for the audit row. Nothing here creates a session or touches the
     user's groups: a step-up is not a login."""
     reason = failure
     session_ok = False
@@ -1902,6 +2186,9 @@ async def _complete_enrol_reauth(
     if reason is None:
         if user is None or not user.is_active:
             reason = "account_unavailable"
+        elif not provider.is_enabled:
+            # Turned off while the browser was away at the IdP.
+            reason = "provider_disabled"
         elif user.auth_provider_id != provider.id or not user.external_id:
             reason = "provider_mismatch"
         elif identity is None or (identity.external_id or "").strip() != user.external_id:
@@ -1945,13 +2232,17 @@ async def _complete_enrol_reauth(
             resource_display=user.username if user is not None else provider.name,
             result="success" if reason is None else "denied",
             error_detail=reason,
-            new_value={"provider": provider.name, "provider_type": provider.type},
+            new_value={
+                "provider": provider.name,
+                "provider_type": provider.type,
+                **({"authn_context": authn_context} if authn_context else {}),
+            },
         )
     )
     await db.commit()
     if reason is not None:
         logger.warning("mfa_enrol_reauth_refused", provider=provider.name, reason=reason)
-    return _enrol_reauth_redirect(reason is None)
+    return _enrol_reauth_redirect(reason)
 
 
 @router.get("/{provider_id}/authorize")
@@ -2162,7 +2453,13 @@ async def oidc_callback(
         redirect_uri = _oidc_callback_url(base, provider.id)
         result = await oidc_exchange_code(cfg, str(provider.id), code, redirect_uri, flow["nonce"])
     except OIDCServiceError as exc:
-        logger.warning("oidc_exchange_failed", provider=provider.name, error=str(exc))
+        skewed = isinstance(exc, OIDCClockSkewError)
+        logger.warning(
+            "oidc_clock_skew" if skewed else "oidc_exchange_failed",
+            provider=provider.name,
+            error=str(exc),
+            **({"hint": "check NTP on this host and the identity provider"} if skewed else {}),
+        )
         db.add(
             AuditLog(
                 user_display_name="<unknown>",
@@ -2178,7 +2475,7 @@ async def oidc_callback(
             )
         )
         await db.commit()
-        return _login_error_redirect("oidc_exchange_failed")
+        return _login_error_redirect("oidc_clock_skew" if skewed else "oidc_exchange_failed")
 
     try:
         user = await sync_external_user(db, provider, result)
@@ -2190,6 +2487,7 @@ async def oidc_callback(
             reason=exc.reason,
             auth_source=provider.name,
             user=exc.user,
+            detail=exc.audit,
         )
         if exc.reason == "account_disabled":
             return _login_error_redirect("account_disabled")
@@ -2224,9 +2522,11 @@ async def _saml_enrol_callback(
 ) -> RedirectResponse:
     """SAML ACS for an MFA-enrolment re-authentication (#1354): the Response
     answers this flow's ForceAuthn AuthnRequest, its Assertion is spent once,
-    and its ``AuthnInstant`` must be recent."""
+    its ``AuthnInstant`` must be recent, and its authentication context must
+    not be an automatic sign-in."""
     failure = await _spend_enrol_flow(flow)
     result: ExternalAuthResult | None = None
+    authn_context: str | None = None
     if failure is None:
         try:
             cfg = SAMLConfig.from_provider(provider, base)
@@ -2241,10 +2541,25 @@ async def _saml_enrol_callback(
                 raise SAMLServiceError("assertion has already been used")
             result = consumed.result
         except SAMLServiceError as exc:
-            logger.warning("saml_enrol_reauth_failed", provider=provider.name, error=str(exc))
-            failure = "idp_rejected"
+            logger.warning(
+                "saml_enrol_reauth_failed",
+                provider=provider.name,
+                error=str(exc),
+                idp_status=list(exc.idp_status),
+            )
+            if isinstance(exc, SAMLAutomaticSignInError):
+                failure = _ENROL_AUTOMATIC_REASON
+                authn_context = exc.authn_context
+            else:
+                failure = _ENROL_NO_PASSWORD_REASON if is_no_authn_context(exc) else "idp_rejected"
     return await _complete_enrol_reauth(
-        db, request, provider, flow, identity=result, failure=failure
+        db,
+        request,
+        provider,
+        flow,
+        identity=result,
+        failure=failure,
+        authn_context=authn_context,
     )
 
 
@@ -2316,7 +2631,12 @@ async def saml_callback(
                 "already been used to sign in"
             )
     except SAMLServiceError as exc:
-        logger.warning("saml_assertion_rejected", provider=provider.name, error=str(exc))
+        logger.warning(
+            "saml_assertion_rejected",
+            provider=provider.name,
+            error=str(exc),
+            idp_status=list(exc.idp_status),
+        )
         db.add(
             AuditLog(
                 user_display_name="<unknown>",
@@ -2328,11 +2648,15 @@ async def saml_callback(
                 resource_id=str(provider.id),
                 resource_display=provider.name,
                 result="error",
-                new_value={"reason": "saml_rejected", "detail": str(exc)[:500]},
+                new_value={
+                    "reason": "saml_rejected",
+                    "detail": str(exc)[:500],
+                    **({"idp_status": list(exc.idp_status)} if exc.idp_status else {}),
+                },
             )
         )
         await db.commit()
-        return _login_error_redirect("saml_assertion_rejected")
+        return _login_error_redirect(exc.login_error)
 
     try:
         user = await sync_external_user(db, provider, consumed.result)
@@ -2344,6 +2668,7 @@ async def saml_callback(
             reason=exc.reason,
             auth_source=provider.name,
             user=exc.user,
+            detail=exc.audit,
         )
         if exc.reason == "account_disabled":
             return _login_error_redirect("account_disabled")
@@ -2385,6 +2710,14 @@ async def saml_metadata(provider_id: uuid.UUID, request: Request, db: DB) -> Res
         raise HTTPException(status_code=404, detail="Provider not found")
 
     base = await _app_base_url(db, request)
+    # A value stored before Settings checked it (#6587): the SAML library
+    # would refuse it in words that do not name the setting.
+    if not is_absolute_web_url(base):
+        raise HTTPException(
+            status_code=400,
+            detail="The External URL in Settings, Branding & URL is not a full "
+            "http:// or https:// address. Correct it, or leave it empty.",
+        )
     try:
         cfg = SAMLConfig.from_provider(provider, base)
         xml = sp_metadata_xml(cfg)

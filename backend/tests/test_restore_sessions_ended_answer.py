@@ -19,6 +19,9 @@ from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.services.backup.restore import RestoreOutcome
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 backup_router = importlib.import_module("app.api.v1.backup.router")
 
 _NOTE = "Every session was ended; sign in again."

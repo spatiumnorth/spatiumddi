@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import {
   useNavigate as useRouterNavigate,
   useSearchParams,
@@ -139,7 +140,7 @@ const TABS: TabSpec[] = [
     icon: Activity,
     selfOnly: true,
     summary:
-      "Maintenance-mode toggle that drains DNS/DHCP traffic before letting the operator perform host work, plus reboot / shutdown buttons with confirmation prompts so accidental clicks don't take an appliance offline.",
+      "Maintenance-mode flag (recorded and shown; nothing drains traffic from it yet) and the host reboot button, with a confirmation prompt so an accidental click doesn't take an appliance offline.",
   },
   {
     key: "network",
@@ -337,13 +338,17 @@ export function AppliancePage() {
             </>
           )}
         </p>
-        <div className="-mb-px mt-3 flex flex-wrap gap-1 border-b">
+        <div
+          className="-mb-px mt-3 flex flex-wrap gap-1 border-b"
+          {...tabListProps("Appliance sections")}
+        >
           {visibleTabs.map((t) => {
             const Icon = t.icon;
             return (
               <button
                 key={t.key}
                 type="button"
+                {...tabButtonProps(effectiveTab === t.key)}
                 onClick={() => setTab(t.key)}
                 className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-1.5 text-sm ${
                   effectiveTab === t.key

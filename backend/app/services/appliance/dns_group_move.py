@@ -45,7 +45,13 @@ from app.core.agent_wake import collect_wake, dns_group_channel, dns_server_chan
 from app.models.appliance import Appliance
 from app.models.audit import AuditLog
 from app.models.dns import DNSServer, DNSServerGroup
+from app.services.agents.instance_ownership import (
+    engine_switch_of,
+    held_fingerprint,
+    mark_engine_switch,
+)
 from app.services.appliance.ownership import current_dns_drivers, own_server_condition
+from app.services.audit_chain import lock_audit_chain
 from app.services.dns.server_move import (
     ServerMoveError,
     lock_server_row,
@@ -230,6 +236,53 @@ async def retire_stale_engine_rows(
     return retired
 
 
+async def restore_running_engine(db: AsyncSession, appliance: Appliance, user: Any) -> None:
+    """Give a row its old engine back when a save returns to it (#7429).
+
+    A save of engine and group writes the new driver on the row at once
+    (#1856). Returned to the old engine before the new one has registered, the
+    agent that still holds the row's token is the old one and never registers
+    again, so the row would keep the other driver, the settings that go with
+    it, and the open switch.
+
+    ``appliance.assigned_roles`` already holds the roles being saved.
+    """
+    drivers = current_dns_drivers(appliance)
+    if not drivers:
+        return
+    own = await own_server_condition(db, appliance, DNSServer)
+    rows = (await db.execute(select(DNSServer).where(own))).scalars().all()
+    for row in rows:
+        switch = engine_switch_of(row)
+        if switch is None or switch[1] not in drivers:
+            continue
+        await lock_server_row(db, row.id)  # #1703
+        new_driver, old_driver = switch
+        row.agent_fingerprint = held_fingerprint(row)
+        if row.driver == old_driver:
+            continue
+        row.driver = old_driver
+        db.add(
+            AuditLog(
+                user_id=user.id,
+                user_display_name=user.display_name,
+                auth_source=getattr(user, "auth_source", "local") or "local",
+                action="update",
+                resource_type="dns_server",
+                resource_id=str(row.id),
+                resource_display=row.name,
+                changed_fields=["driver"],
+                new_value={
+                    "driver": old_driver,
+                    "old_driver": new_driver,
+                    "via_appliance_id": str(appliance.id),
+                },
+                result="success",
+            )
+        )
+        collect_wake(dns_server_channel(row.id), dns_group_channel(row.group_id))
+
+
 async def move_appliance_dns_servers(
     db: AsyncSession, appliance: Appliance, target_group: DNSServerGroup, user: Any
 ) -> ApplianceDnsMove:
@@ -242,6 +295,7 @@ async def move_appliance_dns_servers(
     """
     outcome = ApplianceDnsMove()
     drivers = current_dns_drivers(appliance)
+    await restore_running_engine(db, appliance, user)
     own_dns = await appliance_own_dns_servers(db, appliance)
     for srv in own_dns:
         if srv.group_id != target_group.id:
@@ -265,8 +319,15 @@ async def move_appliance_dns_servers(
                 issue="#1856",
             )
             old_drivers[adoptee.id] = adoptee.driver
+            # #7313 — the driver stops telling the new engine from the old
+            # one, so note the switch first.
+            mark_engine_switch(adoptee, new_driver)
             adoptee.driver = new_driver
             own_dns = [adoptee]
+    if own_dns:
+        # #6855 — the rows above need the strongest lock and so come first; the
+        # audit chain comes next, before the row of any other server.
+        await lock_audit_chain(db)
     if not own_dns and drivers and target_group.id != appliance.assigned_dns_group_id:
         outcome.registers_new_server = True
     if any(srv.group_id != target_group.id for srv in own_dns):
@@ -316,5 +377,6 @@ __all__ = [
     "appliance_adoptable_dns_server",
     "appliance_own_dns_servers",
     "move_appliance_dns_servers",
+    "restore_running_engine",
     "retire_stale_engine_rows",
 ]

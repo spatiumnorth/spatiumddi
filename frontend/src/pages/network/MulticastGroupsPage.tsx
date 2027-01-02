@@ -1,4 +1,5 @@
 import { armRemovalFocus } from "@/components/ui/focus-return";
+import { putBack } from "@/lib/putBack";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
@@ -21,7 +22,7 @@ import {
   ipamApi,
   multicastApi,
   type IPSpace,
-  type MulticastBulkAllocateItem,
+  type MulticastBulkAllocatePreviewResponse,
   type MulticastBulkAllocateRequest,
   type MulticastGroupCreate,
   type MulticastGroupPortCreate,
@@ -34,7 +35,10 @@ import {
   type MulticastPortTransport,
   formatApiError,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
+import { readWholeNumber } from "@/lib/wholeNumber";
 import { cascadeList } from "@/lib/delete-cascade";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
@@ -140,7 +144,12 @@ export function MulticastGroupModal({
         name: name.trim(),
         application: application.trim(),
         description,
-        rtp_payload_type: rtpPayloadType ? Number(rtpPayloadType) : null,
+        rtp_payload_type: readWholeNumber(
+          "RTP payload type",
+          rtpPayloadType,
+          0,
+          127,
+        ),
         bandwidth_mbps_estimate: bandwidth || null,
         customer_id: customerId,
         domain_id: domainId,
@@ -424,15 +433,20 @@ export function PortsTab({ groupId }: { groupId: string }) {
   const add = useMutation({
     mutationFn: (data: MulticastGroupPortCreate) =>
       multicastApi.createPort(groupId, data),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["multicast-ports", groupId] });
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => {
+      setError(null);
       setPortStart("");
       setPortEnd("");
       setNotes("");
-      setError(null);
     },
-    onError: (e: unknown) => {
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ["multicast-ports", groupId] }),
+    onError: (e: unknown, sent) => {
       setError(formatApiError(e, "Add failed"));
+      setPortStart(putBack(String(sent.port_start)));
+      setPortEnd(putBack(sent.port_end?.toString()));
+      setNotes(putBack(sent.notes ?? ""));
     },
   });
 
@@ -492,15 +506,19 @@ export function PortsTab({ groupId }: { groupId: string }) {
           />
           <button
             type="button"
-            disabled={add.isPending || !portStart}
-            onClick={() =>
-              add.mutate({
-                port_start: Number(portStart),
-                port_end: portEnd ? Number(portEnd) : null,
-                transport,
-                notes,
-              })
-            }
+            disabled={!portStart}
+            onClick={() => {
+              try {
+                add.mutate({
+                  port_start: readWholeNumber("Port", portStart, 0, 65535) ?? 0,
+                  port_end: readWholeNumber("End port", portEnd, 0, 65535),
+                  transport,
+                  notes,
+                });
+              } catch (e) {
+                setError((e as Error).message);
+              }
+            }}
             className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
             Add
@@ -748,7 +766,7 @@ function MembershipRow({
 
 // ── Bulk allocate modal ─────────────────────────────────────────────
 
-function BulkAllocateModal({
+export function BulkAllocateModal({
   spaces,
   spacesError,
   onClose,
@@ -766,10 +784,6 @@ function BulkAllocateModal({
   const [application, setApplication] = useState("");
   const [customerId, setCustomerId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [preview, setPreview] = useState<MulticastBulkAllocateItem[] | null>(
-    null,
-  );
-  const [conflictCount, setConflictCount] = useState(0);
 
   const customersQ = useQuery({
     queryKey: ["customers", "all"],
@@ -778,32 +792,56 @@ function BulkAllocateModal({
   });
   const customers = customersQ.data?.items ?? [];
 
-  function buildBody(): MulticastBulkAllocateRequest {
+  // #6913 — the preview lasts only while every field stays as it was.
+  const settings = {
+    spaceId,
+    count,
+    nameTemplate,
+    startAddress: startAddress.trim(),
+    templateStart,
+    application,
+    customerId,
+  };
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    MulticastBulkAllocatePreviewResponse
+  >(settings);
+  const conflictCount = preview?.value.conflict_count ?? 0;
+
+  function buildBody(s: typeof settings): MulticastBulkAllocateRequest {
     return {
-      space_id: spaceId,
-      count: Number(count),
-      name_template: nameTemplate,
-      start_address: startAddress.trim(),
-      template_start: Number(templateStart) || 0,
-      application,
-      customer_id: customerId,
+      space_id: s.spaceId,
+      count: Number(s.count),
+      name_template: s.nameTemplate,
+      start_address: s.startAddress,
+      template_start:
+        readWholeNumber("Template start", s.templateStart, 0) ?? 0,
+      application: s.application,
+      customer_id: s.customerId,
     };
   }
 
   const previewMut = useMutation({
-    mutationFn: () => multicastApi.bulkAllocatePreview(buildBody()),
-    onSuccess: (res) => {
-      setPreview(res.items);
-      setConflictCount(res.conflict_count);
-      setError(null);
+    // Async, so that a refused number is reported as a failed preview.
+    mutationFn: async (
+      req: PreviewRequest<
+        typeof settings,
+        MulticastBulkAllocatePreviewResponse
+      >,
+    ) => multicastApi.bulkAllocatePreview(buildBody(req.settings)),
+    onSuccess: (res, req) => {
+      if (req.accept(res)) setError(null);
     },
-    onError: (e: unknown) => {
-      setError(formatApiError(e, "Preview failed"));
+    onError: (e: unknown, req) => {
+      if (req.current()) setError(formatApiError(e, "Preview failed"));
     },
   });
 
   const commitMut = useMutation({
-    mutationFn: () => multicastApi.bulkAllocateCommit(buildBody()),
+    mutationFn: async () => {
+      if (!preview) throw new Error("Preview first");
+      return multicastApi.bulkAllocateCommit(buildBody(preview.settings));
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["multicast-groups"] });
       onClose();
@@ -845,7 +883,6 @@ function BulkAllocateModal({
               value={spaceId}
               onChange={(e) => {
                 setSpaceId(e.target.value);
-                setPreview(null);
               }}
             >
               <option value="">— select —</option>
@@ -895,7 +932,6 @@ function BulkAllocateModal({
               value={startAddress}
               onChange={(e) => {
                 setStartAddress(e.target.value);
-                setPreview(null);
               }}
               placeholder="239.10.0.0"
             />
@@ -913,7 +949,6 @@ function BulkAllocateModal({
               value={count}
               onChange={(e) => {
                 setCount(e.target.value);
-                setPreview(null);
               }}
               inputMode="numeric"
             />
@@ -931,7 +966,6 @@ function BulkAllocateModal({
               value={nameTemplate}
               onChange={(e) => {
                 setNameTemplate(e.target.value);
-                setPreview(null);
               }}
               placeholder="stream-{n:03d}"
             />
@@ -954,7 +988,6 @@ function BulkAllocateModal({
               value={templateStart}
               onChange={(e) => {
                 setTemplateStart(e.target.value);
-                setPreview(null);
               }}
               inputMode="numeric"
             />
@@ -978,9 +1011,12 @@ function BulkAllocateModal({
 
         {preview && (
           <div className="rounded-md border">
-            <div className="flex items-center justify-between border-b bg-muted/30 px-3 py-1.5 text-xs">
+            <div
+              role="status"
+              className="flex items-center justify-between border-b bg-muted/30 px-3 py-1.5 text-xs"
+            >
               <span className="font-medium">
-                Preview — {preview.length} address(es)
+                Preview — {preview.value.items.length} address(es)
                 {conflictCount > 0 && (
                   <span className="ml-2 text-destructive">
                     ({conflictCount} conflict{conflictCount === 1 ? "" : "s"})
@@ -1002,7 +1038,7 @@ function BulkAllocateModal({
                   </tr>
                 </thead>
                 <tbody className={zebraBodyCls}>
-                  {preview.map((item, idx) => (
+                  {preview.value.items.map((item, idx) => (
                     <tr
                       key={item.address}
                       className={cn(
@@ -1047,7 +1083,7 @@ function BulkAllocateModal({
           <button
             type="button"
             disabled={previewMut.isPending || !spaceId || !startAddress}
-            onClick={() => previewMut.mutate()}
+            onClick={() => previewMut.mutate(beginPreview())}
             className="rounded-md border px-3 py-1.5 text-sm hover:bg-muted disabled:opacity-50"
           >
             {previewMut.isPending ? "Previewing…" : "Preview"}
@@ -1235,7 +1271,10 @@ export function MulticastGroupsPage() {
         {/* Sub-tab bar — switches between the groups list (default)
             and the PIM-domain registry. URL param ``?tab=domains``
             keeps the choice deep-linkable. */}
-        <div className="flex gap-1 border-b">
+        <div
+          className="flex gap-1 border-b"
+          {...tabListProps("Multicast sections")}
+        >
           <TabPill
             active={tab === "groups"}
             onClick={() => selectTab("groups")}
@@ -1348,6 +1387,7 @@ function TabPill({
   return (
     <button
       type="button"
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={cn(
         "border-b-2 px-3 py-2 text-sm font-medium transition-colors -mb-px",

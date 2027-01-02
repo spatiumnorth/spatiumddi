@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Field } from "@/components/ui/field";
 import { useModuleOn } from "@/hooks/useModuleOn";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -11,6 +12,7 @@ import {
   Power,
   PowerOff,
   QrCode as QrCodeIcon,
+  RefreshCw,
   Trash2,
 } from "lucide-react";
 import {
@@ -26,7 +28,8 @@ import {
   formatApiError,
 } from "@/lib/api";
 import { ReauthFields } from "@/components/ReauthFields";
-import { ListReadError } from "@/components/ui/list-read-error";
+import { SecretRotationModal } from "@/components/SecretRotationModal";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { copyToClipboard } from "@/lib/clipboard";
 import {
   buildEnrolmentUri,
@@ -47,7 +50,7 @@ const inputCls =
 
 // ── Create Token Modal ─────────────────────────────────────────────────────
 
-function CreateTokenModal({
+export function CreateTokenModal({
   onClose,
   onCreated,
 }: {
@@ -108,6 +111,9 @@ function CreateTokenModal({
     queryFn: () => dnsApi.listZones(bindGroupId),
     enabled: dnsOn && bindType === "dns_zone" && !!bindGroupId,
   });
+
+  // #5428: two zones of one name in two views read the same by name alone.
+  const zoneLabel = useZoneLabeler(zonesQ.data ?? []);
 
   const resourceGrants: ApiTokenResourceGrant[] =
     bindType !== "none" && bindResourceId
@@ -352,7 +358,7 @@ function CreateTokenModal({
                       <option value="">Select a zone…</option>
                       {(zonesQ.data ?? []).map((z) => (
                         <option key={z.id} value={z.id}>
-                          {z.name}
+                          {zoneLabel(z)}
                         </option>
                       ))}
                     </select>
@@ -866,7 +872,11 @@ function ReenableTokenModal({
 
 export function ApiTokensPage() {
   const qc = useQueryClient();
-  const { data: tokens = [], isLoading } = useQuery({
+  const {
+    data: tokens = [],
+    isLoading,
+    error: tokensError,
+  } = useQuery({
     queryKey: ["api-tokens"],
     queryFn: apiTokensApi.list,
   });
@@ -877,6 +887,7 @@ export function ApiTokensPage() {
   const [justCreated, setJustCreated] = useState<ApiTokenCreated | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<ApiToken | null>(null);
   const [reenable, setReenable] = useState<ApiToken | null>(null);
+  const [rotating, setRotating] = useState<ApiToken | null>(null);
   const [revokeTarget, setRevokeTarget] = useState<ApiToken | null>(null);
   // Only a superadmin can re-enable an inactive token; owners mint a new one.
   const { isSuperadmin } = usePermissions();
@@ -889,6 +900,20 @@ export function ApiTokensPage() {
       setRevokeTarget(null);
     },
   });
+  const [confirmRevokeAll, setConfirmRevokeAll] = useState(false);
+  // #1359 — own tokens only (the route takes no user id).
+  const revokeAllMut = useMutation({
+    mutationFn: () => apiTokensApi.revokeAll(),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["api-tokens"] });
+      qc.invalidateQueries({ queryKey: ["users"] });
+      setConfirmRevokeAll(false);
+    },
+  });
+  const closeRevokeAll = () => {
+    setConfirmRevokeAll(false);
+    revokeAllMut.reset();
+  };
   const deleteMut = useMutation({
     mutationFn: (id: string) => apiTokensApi.delete(id),
     onSuccess: () => {
@@ -910,6 +935,12 @@ export function ApiTokensPage() {
             </p>
           </div>
           <button
+            onClick={() => setConfirmRevokeAll(true)}
+            className="shrink-0 rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
+          >
+            Revoke all my tokens
+          </button>
+          <button
             onClick={() => setShowCreate(true)}
             className="flex shrink-0 items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90"
           >
@@ -923,8 +954,10 @@ export function ApiTokensPage() {
             <p className="px-4 py-6 text-sm text-muted-foreground">Loading…</p>
           ) : tokens.length === 0 ? (
             <p className="px-4 py-6 text-sm text-muted-foreground">
-              No tokens yet. Create one to use SpatiumDDI's REST API from
-              scripts or CI.
+              <ListEmpty error={tokensError} what="the API tokens">
+                No tokens yet. Create one to use SpatiumDDI's REST API from
+                scripts or CI.
+              </ListEmpty>
             </p>
           ) : (
             <table className="w-full text-sm">
@@ -1011,6 +1044,19 @@ export function ApiTokensPage() {
                                 ? "Blocked: password change required"
                                 : "Active"}
                       </span>
+                      {t.successor_pickup_pending ? (
+                        <div className="mt-1 text-[10px] text-amber-600 dark:text-amber-400">
+                          Rotated: new token waiting to be collected
+                        </div>
+                      ) : t.successor_token_id ? (
+                        <div className="mt-1 text-[10px] text-muted-foreground">
+                          Rotated: stops at the end of the overlap
+                        </div>
+                      ) : t.rotation_days ? (
+                        <div className="mt-1 text-[10px] text-muted-foreground">
+                          Rotates every {t.rotation_days} d
+                        </div>
+                      ) : null}
                     </td>
                     <td className="px-3 py-2">
                       <div className="flex justify-end gap-1">
@@ -1018,7 +1064,8 @@ export function ApiTokensPage() {
                           <button
                             onClick={() => setRevokeTarget(t)}
                             className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-                            title="Revoke"
+                            title="Disable this token: calls using it fail at once. You confirm first; a superadmin can usually re-enable it."
+                            aria-label="Revoke"
                           >
                             <PowerOff className="h-3.5 w-3.5" />
                           </button>
@@ -1044,11 +1091,22 @@ export function ApiTokensPage() {
                             <button
                               onClick={() => setReenable(t)}
                               className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-                              title="Re-enable"
+                              title="Re-enable this token after you confirm your identity. It authenticates again at once."
+                              aria-label="Re-enable"
                             >
                               <Power className="h-3.5 w-3.5" />
                             </button>
                           ))
+                        )}
+                        {t.is_active && (
+                          <button
+                            onClick={() => setRotating(t)}
+                            className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
+                            title="Rotation"
+                            aria-label={`Rotation for ${t.name}`}
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          </button>
                         )}
                         <button
                           onClick={() => setConfirmDelete(t)}
@@ -1081,12 +1139,79 @@ export function ApiTokensPage() {
             onClose={() => setJustCreated(null)}
           />
         )}
+        {rotating && (
+          <SecretRotationModal
+            title="Token rotation"
+            subject={rotating.name}
+            noun="token"
+            initialDays={rotating.rotation_days ?? null}
+            initialOverlap={rotating.rotation_overlap_days ?? 7}
+            nextRotationAt={rotating.next_rotation_at ?? null}
+            overlapEndsAt={
+              rotating.successor_token_id ? rotating.expires_at : null
+            }
+            pickupPending={!!rotating.successor_pickup_pending}
+            alreadyRotated={!!rotating.successor_token_id}
+            needsStepup
+            onSavePolicy={async (days, overlap) => {
+              const updated = await apiTokensApi.setRotationPolicy(
+                rotating.id,
+                {
+                  rotation_days: days,
+                  overlap_days: overlap,
+                },
+              );
+              setRotating(updated);
+              qc.invalidateQueries({ queryKey: ["api-tokens"] });
+            }}
+            onRotate={async (overlap, stepup) => {
+              const created = await apiTokensApi.rotate(rotating.id, {
+                overlap_days: overlap,
+                ...stepup,
+              });
+              qc.invalidateQueries({ queryKey: ["api-tokens"] });
+              setJustCreated(created);
+            }}
+            onCollect={async (stepup) => {
+              const created = await apiTokensApi.revealSuccessor(
+                rotating.id,
+                stepup,
+              );
+              qc.invalidateQueries({ queryKey: ["api-tokens"] });
+              setJustCreated(created);
+            }}
+            onClose={() => setRotating(null)}
+          />
+        )}
         {reenable && (
           <ReenableTokenModal
             token={reenable}
             onClose={() => setReenable(null)}
           />
         )}
+        <ConfirmModal
+          open={confirmRevokeAll}
+          title="Revoke all my API tokens"
+          message={
+            <>
+              Revoke every API token you own? Automation using them stops
+              working; you can mint new ones.
+            </>
+          }
+          confirmLabel="Revoke all"
+          tone="destructive"
+          loading={revokeAllMut.isPending}
+          error={
+            revokeAllMut.error
+              ? formatApiError(
+                  revokeAllMut.error,
+                  "Failed to revoke API tokens",
+                )
+              : null
+          }
+          onConfirm={() => revokeAllMut.mutate()}
+          onClose={closeRevokeAll}
+        />
         <ConfirmModal
           open={revokeTarget !== null}
           title="Revoke API token?"

@@ -55,6 +55,7 @@ vi.mock("@/hooks/usePermissions", async () => {
     ...actual,
     usePermissions: () => ({
       can: () => true,
+      hasAnyGrantFor: () => true,
       isSuperadmin: true,
       isLoading: false,
     }),
@@ -151,7 +152,10 @@ describe("Edit DNS server (#5179)", () => {
     id: "s-1",
     group_id: "g-1",
     name: "ns1",
-    driver: "bind9",
+    // #5336 — roles are editable only on agentless drivers; an agent-managed
+    // server reports its own, so the put-back check is exercised on one.
+    driver: "windows_dns",
+    is_agentless: true,
     host: "10.0.0.1",
     port: 53,
     api_port: null,
@@ -269,6 +273,7 @@ describe("Group Options tab (#5179)", () => {
     allow_transfer: ["none"],
     query_log_enabled: false,
     response_log_enabled: false,
+    query_log_sample_rate: 1,
     query_log_channel: "file",
     query_log_file: "/var/log/named/queries.log",
     query_log_severity: "info",

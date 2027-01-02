@@ -18,10 +18,20 @@ otherwise). So the supervisor adds the required term once three nodes are
 registered, defers the rollout while fewer than three are schedulable, and
 removes the term again below three.
 
+#5682: removing the term starts a rollout as well, and the old pods still
+carry the required term, which keeps every new operator pod off their nodes.
+After a demote to one node the surge pod was refused there and the
+Deployment's 25% maxUnavailable (zero of two) kept the old pod: one Running,
+two Pending, for good. So below three nodes the same patch lets the
+Deployment stop both old pods first (maxUnavailable 100%), and the patch that
+adds the term at three nodes puts the default back.
+
 These tests pin that, the exact patch (a JSON merge-patch that adds or
-deletes only the required term, so the chart's own preferred term and every
-other field stay as Helm rendered them), the selector against the chart's
-own term, the RBAC grant, and that kubeapi errors surface.
+deletes only the required term and sets or deletes only maxUnavailable, so
+the chart's own preferred term and every other field stay as Helm rendered
+them), that a converged Deployment gets no write in either shape, the
+selector against the chart's own term, the RBAC grant, and that kubeapi
+errors surface.
 """
 
 from __future__ import annotations
@@ -60,11 +70,39 @@ def _with_required(term: dict | None = None) -> dict:
     return aff
 
 
-def _deploy(affinity: dict | None) -> str:
+#: The strategy the API server defaults a Deployment to when the chart sets
+#: none, as the operator Deployment reads on a live appliance.
+_DEFAULT_STRATEGY = {
+    "type": "RollingUpdate",
+    "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "25%"},
+}
+#: What the reconciler leaves below three nodes (#5682).
+_SMALL_STRATEGY = {
+    "type": "RollingUpdate",
+    "rollingUpdate": {"maxSurge": "25%", "maxUnavailable": "100%"},
+}
+_FREE_BOTH = {"rollingUpdate": {"maxUnavailable": "100%"}}
+_PUT_DEFAULT_BACK = {"rollingUpdate": {"maxUnavailable": None}}
+
+
+def _deploy(affinity: dict | None, strategy: dict | None = None) -> str:
     tmpl_spec: dict = {"containers": [{"name": "manager"}]}
     if affinity is not None:
         tmpl_spec["affinity"] = affinity
-    return json.dumps({"spec": {"replicas": 2, "template": {"spec": tmpl_spec}}})
+    spec: dict = {"replicas": 2, "template": {"spec": tmpl_spec}}
+    if strategy is not None:
+        spec["strategy"] = strategy
+    return json.dumps({"spec": spec})
+
+
+def _template_patch(required: list | None) -> dict:
+    return {
+        "spec": {
+            "affinity": {
+                "podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": required}
+            }
+        }
+    }
 
 
 class _Recorder:
@@ -132,8 +170,22 @@ def _run(monkeypatch, rec: _Recorder) -> tuple[bool, str | None]:
 def test_below_three_nodes_the_chart_template_is_left_alone(monkeypatch, nodes) -> None:
     """One node: a required rule could never place the second replica. Two
     nodes: the surge pod of the rollout a template change starts would find
-    no free node while the old pods hold both (#750). Either way, no patch."""
-    rec = _Recorder(200, _deploy(_CHART_PREFERRED), nodes=nodes)
+    no free node while the old pods hold both (#750). Either way the pod
+    template is not touched. Only maxUnavailable is set (#5682), which is
+    not part of the pod template and restarts nothing."""
+    rec = _Recorder(200, _deploy(_CHART_PREFERRED, _DEFAULT_STRATEGY), nodes=nodes)
+    assert _run(monkeypatch, rec) == (True, None)
+    [(path, body, ctype)] = rec.patches
+    assert path == _OPERATOR_PATH
+    assert ctype == "application/merge-patch+json"
+    assert body == {"spec": {"strategy": _FREE_BOTH}}
+
+
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_below_three_nodes_the_converged_shape_gets_no_write(monkeypatch, nodes) -> None:
+    """Reconciled every seed heartbeat: once the term is gone and
+    maxUnavailable reads 100%, nothing is written, so nothing rolls."""
+    rec = _Recorder(200, _deploy(_CHART_PREFERRED, _SMALL_STRATEGY), nodes=nodes)
     assert _run(monkeypatch, rec) == (False, None)
     assert rec.patches == []
 
@@ -180,11 +232,13 @@ def test_an_already_spread_template_is_converged(monkeypatch) -> None:
     assert rec.patches == []
 
 
-def test_the_rollout_is_deferred_while_a_node_is_down(monkeypatch) -> None:
+@pytest.mark.parametrize("strategy", [None, _SMALL_STRATEGY])
+def test_the_rollout_is_deferred_while_a_node_is_down(monkeypatch, strategy) -> None:
     """Three registered but two Ready: the surge pod has no free node, so
     the change waits for the next heartbeat instead of authoring a stuck
-    rollout. Not an error: nothing is wrong."""
-    rec = _Recorder(200, _deploy(_CHART_PREFERRED), nodes=3, schedulable=2)
+    rollout. Not an error: nothing is wrong. A maxUnavailable of 100% left
+    from below three waits with the term (#5682)."""
+    rec = _Recorder(200, _deploy(_CHART_PREFERRED, strategy), nodes=3, schedulable=2)
     assert _run(monkeypatch, rec) == (False, None)
     assert rec.patches == []
 
@@ -208,22 +262,137 @@ def test_a_term_that_is_not_ours_is_replaced(monkeypatch) -> None:
 @pytest.mark.parametrize("nodes,schedulable", [(2, 2), (2, 1), (1, 1)])
 def test_the_term_is_removed_below_three_nodes(monkeypatch, nodes, schedulable) -> None:
     """``null`` deletes the key under a JSON merge-patch, back to the chart's
-    own template. Never deferred: a preferred-only rollout can always place
-    its surge pod, so removing the term cannot deadlock anything."""
-    rec = _Recorder(200, _deploy(_with_required()), nodes=nodes, schedulable=schedulable)
+    own template. Never deferred.
+
+    #5682: the rollout that removal starts replaces pods that still carry
+    the required term, and a required term keeps every new operator pod off
+    the node its pod runs on. After a demote to one node the surge pod was
+    refused there while maxUnavailable 25% (zero of two) kept the old pod:
+    one Running, two Pending, for good. So the same patch lets the
+    Deployment stop both old pods first."""
+    rec = _Recorder(
+        200,
+        _deploy(_with_required(), _DEFAULT_STRATEGY),
+        nodes=nodes,
+        schedulable=schedulable,
+    )
     assert _run(monkeypatch, rec) == (True, None)
     [(_path, body, _ctype)] = rec.patches
-    assert body == {
-        "spec": {
-            "template": {
-                "spec": {
-                    "affinity": {
-                        "podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": None}
-                    }
-                }
-            }
-        }
-    }
+    assert body == {"spec": {"strategy": _FREE_BOTH, "template": _template_patch(None)}}
+
+
+def test_a_rollout_an_older_supervisor_left_stuck_is_freed(monkeypatch) -> None:
+    """#5682 as it was found: one node, the term already gone from the
+    template, maxUnavailable still 25%. An older supervisor took that for
+    converged and the rollout stayed stuck. The strategy alone is patched:
+    the old pods may all stop, and the pod template is not touched."""
+    rec = _Recorder(200, _deploy(_CHART_PREFERRED, _DEFAULT_STRATEGY), nodes=1)
+    assert _run(monkeypatch, rec) == (True, None)
+    [(_path, body, _ctype)] = rec.patches
+    assert body == {"spec": {"strategy": _FREE_BOTH}}
+    assert "template" not in body["spec"]
+
+
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_a_recreate_strategy_is_left_alone(monkeypatch, nodes) -> None:
+    """Recreate stops every old pod before it starts a new one already, and
+    the API refuses a rollingUpdate block next to it: only the term moves."""
+    recreate = {"type": "Recreate"}
+    rec = _Recorder(200, _deploy(_with_required(), recreate), nodes=nodes)
+    assert _run(monkeypatch, rec) == (True, None)
+    [(_path, body, _ctype)] = rec.patches
+    assert body == {"spec": {"template": _template_patch(None)}}
+
+    rec = _Recorder(200, _deploy(_CHART_PREFERRED, recreate), nodes=nodes)
+    assert _run(monkeypatch, rec) == (False, None)
+    assert rec.patches == []
+
+
+# ── Back to three nodes: the term returns and the default comes back ───────
+
+
+@pytest.mark.parametrize("nodes", [3, 5])
+def test_the_spread_coming_back_puts_the_default_strategy_back(monkeypatch, nodes) -> None:
+    """With three schedulable nodes the surge pod always has a node without
+    an operator pod, so the rollout that adds the term, and every later one,
+    keeps an operator running throughout. ``null`` deletes maxUnavailable,
+    and the API server defaults it to 25% again."""
+    rec = _Recorder(200, _deploy(_CHART_PREFERRED, _SMALL_STRATEGY), nodes=nodes)
+    assert _run(monkeypatch, rec) == (True, None)
+    [(_path, body, _ctype)] = rec.patches
+    assert body == {"spec": {"strategy": _PUT_DEFAULT_BACK, "template": _template_patch([_TERM])}}
+
+
+def test_a_spread_cluster_left_at_100_percent_gets_the_default_without_a_rollout(
+    monkeypatch,
+) -> None:
+    rec = _Recorder(200, _deploy(_with_required(), _SMALL_STRATEGY), nodes=3, schedulable=2)
+    assert _run(monkeypatch, rec) == (True, None)
+    [(_path, body, _ctype)] = rec.patches
+    assert body == {"spec": {"strategy": _PUT_DEFAULT_BACK}}
+
+
+def test_a_strategy_that_is_not_ours_is_left_alone_from_three_nodes(monkeypatch) -> None:
+    """From three nodes only the value this reconciler sets is taken back;
+    any other maxUnavailable stands as Helm or an operator set it."""
+    mine_not = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 1}}
+    rec = _Recorder(200, _deploy(_with_required(), mine_not), nodes=3)
+    assert _run(monkeypatch, rec) == (False, None)
+    assert rec.patches == []
+
+
+# ── The whole lifecycle, applied as the API server would ───────────────────
+
+
+class _Cluster(_Recorder):
+    """A fake whose PATCH changes the Deployment it serves, with the API
+    server's defaulting of a deleted maxUnavailable back to 25%."""
+
+    def __init__(self, deployment: str, nodes: int):
+        super().__init__(200, deployment, nodes=nodes)
+        self.dep = json.loads(deployment)
+
+    def __call__(self, method, path, body=None, content_type=None, timeout=None):
+        if method == "GET" and path == _OPERATOR_PATH:
+            self.calls.append((method, path, body, content_type))
+            return (200, json.dumps(self.dep))
+        if method == "PATCH":
+            self.calls.append((method, path, body, content_type))
+            self.dep = k8s_api._merge_patch(self.dep, json.loads(body))
+            rolling = self.dep["spec"].setdefault("strategy", {}).setdefault("rollingUpdate", {})
+            rolling.setdefault("maxUnavailable", "25%")
+            return (200, "{}")
+        return super().__call__(method, path, body, content_type, timeout)
+
+
+def test_three_to_one_to_three_writes_each_shape_once(monkeypatch) -> None:
+    """A demote to one node, its heartbeats, then the grow back: one patch
+    per change of shape, none in between (no write, so no restart, on every
+    reconcile), and the pod template changes only when the term does."""
+    cluster = _Cluster(_deploy(_with_required(), _DEFAULT_STRATEGY), nodes=3)
+    monkeypatch.setattr(k8s_api, "_request", cluster)
+
+    assert k8s_api.ensure_cnpg_operator_spread() == (False, None)
+    cluster._nodes = cluster._schedulable = 1
+    assert k8s_api.ensure_cnpg_operator_spread() == (True, None)
+    for _ in range(3):
+        assert k8s_api.ensure_cnpg_operator_spread() == (False, None)
+    spec = cluster.dep["spec"]
+    assert spec["strategy"]["rollingUpdate"]["maxUnavailable"] == "100%"
+    assert "requiredDuringSchedulingIgnoredDuringExecution" not in (
+        spec["template"]["spec"]["affinity"]["podAntiAffinity"]
+    )
+
+    cluster._nodes = cluster._schedulable = 3
+    assert k8s_api.ensure_cnpg_operator_spread() == (True, None)
+    for _ in range(3):
+        assert k8s_api.ensure_cnpg_operator_spread() == (False, None)
+    spec = cluster.dep["spec"]
+    assert spec["strategy"]["rollingUpdate"] == {"maxSurge": "25%", "maxUnavailable": "25%"}
+    assert spec["template"]["spec"]["affinity"]["podAntiAffinity"][
+        "requiredDuringSchedulingIgnoredDuringExecution"
+    ] == [_TERM]
+    assert len(cluster.patches) == 2
 
 
 # ── No operator, and errors ─────────────────────────────────────────────────

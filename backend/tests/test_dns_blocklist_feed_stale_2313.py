@@ -71,6 +71,8 @@ async def test_alert_uses_three_intervals_from_the_last_success(db_session: Asyn
     message, severity = fired["past-3x"]
     assert severity == "warning"
     assert "73 h ago" in message
+    # Enforcement is promised only to a server that renders the list (#5394).
+    assert "A server that renders this list keeps enforcing" in message
 
 
 @pytest.mark.asyncio
@@ -97,6 +99,8 @@ async def test_never_succeeded_is_measured_from_creation(db_session: AsyncSessio
     fired = await _fired(db_session)
     assert set(fired) == {"old-never"}
     assert "never refreshed successfully" in fired["old-never"][0]
+    # It has no entries from the feed to keep enforcing (#5394).
+    assert "keeps enforcing" not in fired["old-never"][0]
 
 
 @pytest.mark.asyncio

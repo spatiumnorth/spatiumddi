@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
 
@@ -119,6 +120,44 @@ def test_read_base_conf_marker_hardened(monkeypatch, _k3s, tmp_path) -> None:
     marker, lanwide = appliance_state.read_base_conf_marker()
     assert marker and len(marker) == 64
     assert lanwide is False
+
+
+_LIVE_K3S_HA = 'tcp dport { 6443, 2379, 2380, 10250 } accept comment "k3s-ha"'
+
+
+def test_base_conf_marker_shipped_hardened_file_not_lanwide_5645(
+    monkeypatch, _k3s
+) -> None:
+    shipped = (
+        Path(__file__).resolve().parents[3]
+        / "appliance"
+        / "mkosi.extra"
+        / "etc"
+        / "nftables.conf"
+    )
+    assert shipped.is_file()
+    monkeypatch.setattr(appliance_state, "_HOST_NFTABLES_CONF", shipped)
+    marker, lanwide = appliance_state.read_base_conf_marker()
+    assert marker
+    assert lanwide is False
+
+
+def test_base_conf_marker_live_rule_with_other_lines_5645(
+    monkeypatch, _k3s, tmp_path
+) -> None:
+    conf = tmp_path / "nftables.conf"
+    conf.write_text(f"# header\n        {_LIVE_K3S_HA}  # trailing\n")
+    monkeypatch.setattr(appliance_state, "_HOST_NFTABLES_CONF", conf)
+    assert appliance_state.read_base_conf_marker()[1] is True
+
+
+def test_base_conf_marker_commented_rule_not_lanwide_5645(
+    monkeypatch, _k3s, tmp_path
+) -> None:
+    conf = tmp_path / "nftables.conf"
+    conf.write_text(f"tcp dport 22 accept\n        #     {_LIVE_K3S_HA}\n")
+    monkeypatch.setattr(appliance_state, "_HOST_NFTABLES_CONF", conf)
+    assert appliance_state.read_base_conf_marker()[1] is False
 
 
 def test_read_base_conf_marker_unmounted(monkeypatch, _k3s, tmp_path) -> None:

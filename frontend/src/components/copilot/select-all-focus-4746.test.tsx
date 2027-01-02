@@ -49,11 +49,9 @@ Element.prototype.scrollTo ??= () => {};
 
 beforeEach(() => {
   chats = [chat("a"), chat("b")];
-  vi.stubGlobal("confirm", () => true);
 });
 afterEach(() => {
   cleanup();
-  vi.unstubAllGlobals();
 });
 
 const tick = () => act(() => new Promise((r) => setTimeout(r, 50)));
@@ -73,6 +71,16 @@ async function openHistory() {
   await user.click(screen.getByTitle("Recent chats"));
   await tick();
   return user;
+}
+
+// Answer the dialog that the press just opened, from the keyboard.
+async function confirmWith(
+  user: ReturnType<typeof userEvent.setup>,
+  name: string,
+) {
+  screen.getByRole("button", { name }).focus();
+  await user.keyboard("{Enter}");
+  await tick();
 }
 
 const inDrawer = () =>
@@ -102,6 +110,7 @@ describe("History focus hand-offs (#4746)", () => {
     screen.getAllByTitle("Delete")[0].focus();
     await user.keyboard("{Enter}");
     await tick();
+    await confirmWith(user, "Delete chat");
     expect(screen.getAllByTitle("Delete")).toHaveLength(1);
     expect(document.activeElement).toBe(
       screen.getByRole("button", { name: "Select all" }),
@@ -110,10 +119,10 @@ describe("History focus hand-offs (#4746)", () => {
 
   it("a row's Archive hands focus to Select all while chats remain", async () => {
     const user = await openHistory();
-    screen.getAllByTitle("Archive")[0].focus();
+    screen.getAllByLabelText("Archive")[0].focus();
     await user.keyboard("{Enter}");
     await tick();
-    expect(screen.getAllByTitle("Archive")).toHaveLength(1);
+    expect(screen.getAllByLabelText("Archive")).toHaveLength(1);
     expect(document.activeElement).toBe(
       screen.getByRole("button", { name: "Select all" }),
     );
@@ -125,6 +134,7 @@ describe("History focus hand-offs (#4746)", () => {
     screen.getByTitle("Delete").focus();
     await user.keyboard("{Enter}");
     await tick();
+    await confirmWith(user, "Delete chat");
     expect(inDrawer()).toBe(true);
     expect(document.activeElement).toBe(screen.getByTitle("New chat"));
   });
@@ -137,6 +147,7 @@ describe("History focus hand-offs (#4746)", () => {
     screen.getByRole("button", { name: "Delete 2" }).focus();
     await user.keyboard("{Enter}");
     await tick();
+    await confirmWith(user, "Delete 2 chats");
     expect(inDrawer()).toBe(true);
     expect(document.activeElement).toBe(screen.getByTitle("New chat"));
   });
@@ -146,6 +157,7 @@ describe("History focus hand-offs (#4746)", () => {
     screen.getByRole("button", { name: "Delete all" }).focus();
     await user.keyboard("{Enter}");
     await tick();
+    await confirmWith(user, "Delete 2 chats");
     expect(inDrawer()).toBe(true);
     expect(document.activeElement).toBe(screen.getByTitle("New chat"));
   });

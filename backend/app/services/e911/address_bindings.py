@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.dhcp import DHCPStaticAssignment
 from app.models.e911 import ERLBinding
 from app.models.ipam import IPAddress
+from app.services.ipam.hung_records import registered_clause
 
 
 async def bound_ip_ids(db: AsyncSession, ids: Collection[uuid.UUID]) -> set[uuid.UUID]:
@@ -45,6 +46,25 @@ async def keep_row_if_bound(db: AsyncSession, row: IPAddress) -> bool:
     """
     if not await bound_ip_ids(db, [row.id]):
         return False
+    await _free_row(db, row)
+    return True
+
+
+async def keep_row_if_registered(db: AsyncSession, row: IPAddress) -> bool:
+    """:func:`keep_row_if_bound` for a LEASE's row, which any registry entry keeps:
+    an E911 binding, an OT or BACnet device, a multicast membership or a DICOM AE
+    title (#6952). Not for a reservation's row, whose delete takes them."""
+    if not await db.scalar(
+        select(IPAddress.id)
+        .where(IPAddress.id == row.id, registered_clause())
+        .execution_options(include_deleted=True)
+    ):
+        return False
+    await _free_row(db, row)
+    return True
+
+
+async def _free_row(db: AsyncSession, row: IPAddress) -> None:
     row.status = "available"
     row.hostname = ""
     row.mac_address = None
@@ -56,20 +76,26 @@ async def keep_row_if_bound(db: AsyncSession, row: IPAddress) -> bool:
     # room - a precise answer about the wrong phone, which is worse than the
     # coarser live one (E911.md). Kept for the operator, but inactive until they
     # re-activate it (the resolver only walks active bindings).
+    await deactivate_ip_bindings(db, [row.id], "its address was released")
+
+
+async def deactivate_ip_bindings(db: AsyncSession, ids: Collection[uuid.UUID], why: str) -> None:
+    """Switch the ``ip`` bindings of these addresses off, saying ``why`` in their notes."""
+    if not ids:
+        return
     await db.execute(
         update(ERLBinding)
-        .where(ERLBinding.ip_address_id == row.id, ERLBinding.is_active.is_(True))
+        .where(ERLBinding.ip_address_id.in_(ids), ERLBinding.is_active.is_(True))
         .values(
             is_active=False,
             notes=func.concat(
                 ERLBinding.notes,
                 case((ERLBinding.notes == "", ""), else_=" "),
-                "[Deactivated: its address was released; re-activate when the new device is known.]",
+                f"[Deactivated: {why}; re-activate when the new device is known.]",
             ),
         )
         .execution_options(synchronize_session=False)
     )
-    return True
 
 
 async def carry_ip_bindings(db: AsyncSession, old_id: uuid.UUID, new_id: uuid.UUID) -> bool:

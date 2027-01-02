@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 
 import httpx
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import encrypt_str
@@ -229,3 +229,42 @@ async def test_disabling_a_rule_over_rest_publishes_resolved(
     rows = await _outbox(db_session)
     assert [x.event_type for x in rows] == ["alert.resolved"]
     assert rows[0].payload["event_id"] == str(ev.id)
+
+
+async def test_deleting_a_rule_publishes_resolved_for_open_alerts_5822(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from app.core.security import create_access_token, hash_password
+    from app.models.auth import User
+
+    admin = User(
+        username=f"al-{uuid.uuid4().hex[:8]}",
+        email=f"{uuid.uuid4().hex[:8]}@example.test",
+        display_name="Alert Admin",
+        hashed_password=hash_password("x"),
+        is_superadmin=True,
+    )
+    db_session.add(admin)
+    await db_session.commit()
+    hdr = {"Authorization": f"Bearer {create_access_token(str(admin.id))}"}
+    await _sub(db_session, ["alert.resolved"])
+    rule = await _rule(db_session)
+    ev = await _fire(db_session, rule)
+    rule_id = rule.id
+    await db_session.refresh(rule)
+    rule_name = rule.name
+    ev_id = ev.id
+
+    r = await client.delete(f"/api/v1/alerts/rules/{rule_id}", headers=hdr)
+    assert r.status_code == 204, r.text
+    rows = await _outbox(db_session)
+    assert [x.event_type for x in rows] == ["alert.resolved"]
+    assert rows[0].payload["event_id"] == str(ev_id)
+    # The rule is gone in the same transaction; the payload still names it.
+    assert rows[0].payload["rule_name"] == rule_name
+    assert rows[0].payload["resolved_at"] is not None
+    assert await db_session.get(AlertRule, rule_id) is None
+    left = await db_session.execute(
+        select(func.count()).select_from(AlertEvent).where(AlertEvent.id == ev_id)
+    )
+    assert left.scalar_one() == 0

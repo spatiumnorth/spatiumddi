@@ -209,24 +209,27 @@ async def _fixture(db: AsyncSession, *, views: bool) -> DNSServer:
 # at 18 (#4594): the bundle options gain ``query_log_severity`` and the two
 # ``query_log_print_*`` flags; PINNED_TRICKY_AT_MAIN moved with them. Both
 # moved at 19 (#3567): the options gain ``recursive_clients`` and the three
-# serve-stale keys.
+# serve-stale keys. Both moved at 20 (#6418): the fixture's ``bücher.example``
+# entry ships as its A-label. Both moved again at 25 (#3576):
+# ``ixfr_from_differences``, ``max_journal_size`` and ``notify_defer`` joined
+# the options. Recomputed for the merge of 1.1.2 into 1.2.0 (revision 25).
 # The gzip bytes are deliberately not pinned: deflate's output is a property of
 # the zlib build, not of the render (the desk's pin, taken in another image,
 # does not reproduce in the dev image for the identical body). The test pins
 # them against ``compress_body`` of the same body in the same process.
 PINNED_AT_1C00A7E4: dict[str, dict[str, str]] = {
     "plain": {
-        "body_sha256": "feab2a29378ab7f8856f6b138715c0b233b2d1c29d345e28ed660a8014caa87d",
-        "etag": "sha256:5123516a1fccf341e5d8b58a849e0f2f21e055a711ccf8e5586c2f842511c4eb",
+        "body_sha256": "e95e6eb44856375c77a96f607e4c57079049bab8a259883c3d0a814a41be8efa",
+        "etag": "sha256:295f023985b644dbf6947627a14c4370c1c8f167731a187d4cbdfdd0a6fcbc63",
         "structural_etag": (
-            "sha256:38d8a78e9d0f35b19626242f849f34ca5b61e08c91dd822dd2484a32a663d85d"
+            "sha256:3983e2eca06c40016e25af8200fee3529776d6a94afd94dff18958bc5e3686c0"
         ),
     },
     "views": {
-        "body_sha256": "c608bb128be333925cd12e1e2ca16c94dcd1b6c50c36cb5db1ba6791cc8882e4",
-        "etag": "sha256:e4f2d0ee8ed85e9019759b504f61dca22125caf8394e2d8af79cfce92e272249",
+        "body_sha256": "70dc81a2d55eb2ae1b2da883c1a4599fe5cb0d8805a0140ebd49f1d239b16f74",
+        "etag": "sha256:b24a74a1626f1780f346a0dff0e23ba5ca92b0daf6094ee1b6ddc01437fb7a15",
         "structural_etag": (
-            "sha256:7e8699b8cb345f656813cc95469cc2932558d79d3267e67c0565f42c873e6f28"
+            "sha256:d4789ff838b16eda8e51c6f88f078400208a98633692f48f5ab30116043ddaca"
         ),
     },
 }
@@ -409,8 +412,8 @@ async def test_rendering_a_large_list_holds_a_batch_not_the_list(db_session: Asy
 async def _tricky_fixture(db: AsyncSession, *, view_only: bool) -> DNSServer:
     """Shapes the pinned fixture does not reach. ``view_only=False``: one list
     assigned to a view AND the group (``setdefault`` keeps it once in that
-    view's zone), names that JSON must escape (quote, backslash, tab, U+2028,
-    a non-BMP code point, upper-case non-ASCII), a quoted redirect target, a
+    view's zone), rows both renders must leave out alike (quote, backslash,
+    tab, U+2028, #6418), non-ASCII names, a quoted redirect target, a
     view with no list of its own, and a view whose own list is disabled.
     ``view_only=True``: every group-level list disabled, so the bundle carries
     view zones and no group zone."""
@@ -481,17 +484,19 @@ async def _tricky_fixture(db: AsyncSession, *, view_only: bool) -> DNSServer:
 # #1662): body sha256, ETag, structural ETag. Re-pinned at RENDERER_REVISION 8
 # (#1523), 9 (#1786), 10 (#1817), 11 (#1706; the False pin only) and 12
 # (#2157, ``rpz_sha256``) and 13 (#2124 — the sinkhole list's
-# ``sinkhole_ip``; the False pin only), as ``PINNED_AT_1C00A7E4`` above.
+# ``sinkhole_ip``; the False pin only), as ``PINNED_AT_1C00A7E4`` above. The
+# False pin moved at 20 (#6418): the rows no server could load (the quote,
+# backslash and tab names among them) are no longer shipped.
 PINNED_TRICKY_AT_MAIN: dict[bool, tuple[str, str, str]] = {
     False: (
-        "7a7000e80420f11be3365e7d512df829e14f37a7daeb24b5ea58a65e97d841cc",
-        "sha256:a9dbb2b44c70f2137c6e4eb0d085d9f240fcf8c9f211db738b417100861c84f9",
-        "sha256:7d9e49e1faab35fe656a40f52b5535e391b85dd213a37210eb2a287e37749e75",
+        "7f8336865556c05bed4387d41e196b2a8bc5c633cad918eab293b995c267681d",
+        "sha256:1b43d2f62a84eb8bd29baf5de632b3bf717bd3ecb42a333c71e7b01f4980cb0e",
+        "sha256:58f2c087edfbbedd23daeb2a7614842fedf1ff3b5786830c31a74b2b1d14e0eb",
     ),
     True: (
-        "992eef97db97c3775ae485b18f077fc4f9a099d017046d93925c41b5fa2d89ac",
-        "sha256:fa1616e6558f3553a1632dd9118c8862699d462f8d32319ca07437856c172487",
-        "sha256:ad477fa2cbbc768ff1659108ce4f61d1f1cf2837728d8c05ba9c0dd93de954ca",
+        "0a76f64aae495070bde8ebcd184c9308686191d9cb4d613211db26481a846d3e",
+        "sha256:9567c3f35a2d0cc504e30d4dacf41610ff2388ce07220b4ae6034c52c51a9ab0",
+        "sha256:f957501b63163ff4854cd778de3f48b2825ab399b2e61dfc929d6e354c1ed03d",
     ),
 }
 
@@ -570,9 +575,9 @@ async def test_a_failure_mid_stream_stores_nothing_and_closes_the_cursor(
     real = agent_config.stream_entries
     closed: list[bool] = []
 
-    async def _tracked(db: AsyncSession, lists: Any, batch: int) -> Any:
+    async def _tracked(db: AsyncSession, lists: Any, batch: int, max_len: int) -> Any:
         try:
-            async for rows in real(db, lists, batch):
+            async for rows in real(db, lists, batch, max_len):
                 yield rows
         finally:
             closed.append(True)

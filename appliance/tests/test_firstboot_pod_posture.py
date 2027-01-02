@@ -116,9 +116,15 @@ def test_namespace_never_enforces() -> None:
 # ── Control-plane HelmChart values ──────────────────────────────────────────
 
 
+def _helmchart_doc(text: str) -> dict:
+    """The HelmChart in a render: the control manifest also carries the Secret
+    that holds the agents' keys, so it is no longer one document."""
+    return next(d for d in yaml.safe_load_all(text) if d and d["kind"] == "HelmChart")
+
+
 def _control_values(chart_tgz: Path | None) -> dict:
     env = {"CHART_TGZ": str(chart_tgz) if chart_tgz else "/nonexistent/appliance.tgz"}
-    doc = yaml.safe_load(_run("_render_control_helmchart", env))
+    doc = _helmchart_doc(_run("_render_control_helmchart", env))
     assert doc["kind"] == "HelmChart"
     return yaml.safe_load(doc["spec"]["valuesContent"])
 
@@ -167,7 +173,7 @@ def test_the_node_selector_gate_still_renders(tmp_path: Path) -> None:
 
 
 def test_control_manifest_has_no_stray_top_level_keys() -> None:
-    doc = yaml.safe_load(_run("_render_control_helmchart"))
+    doc = _helmchart_doc(_run("_render_control_helmchart"))
     assert set(doc) == {"apiVersion", "kind", "metadata", "spec"}, (
         f"stray top-level keys {sorted(set(doc) - {'apiVersion','kind','metadata','spec'})} "
         f"— something echoed to stdout inside the render function, and stdout "
@@ -197,7 +203,7 @@ def test_control_manifest_parses_when_memtotal_is_unreadable(tmp_path: Path) -> 
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    doc = yaml.safe_load(proc.stdout)  # raises ScannerError on the bug
+    doc = _helmchart_doc(proc.stdout)  # raises ScannerError on the bug
     assert set(doc) == {"apiVersion", "kind", "metadata", "spec"}
     values = yaml.safe_load(doc["spec"]["valuesContent"])
     assert "resources" not in (values.get("api") or {}), (
@@ -214,7 +220,7 @@ def test_control_manifest_parses_when_memtotal_is_unreadable(tmp_path: Path) -> 
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    doc = yaml.safe_load(proc.stdout)
+    doc = _helmchart_doc(proc.stdout)
     assert set(doc) == {"apiVersion", "kind", "metadata", "spec"}
     values = yaml.safe_load(doc["spec"]["valuesContent"])
     assert values["api"]["resources"] == {"limits": {"cpu": "2000m"}}
@@ -223,7 +229,7 @@ def test_control_manifest_parses_when_memtotal_is_unreadable(tmp_path: Path) -> 
 
 def test_control_manifest_carries_the_sizing_when_memtotal_is_readable() -> None:
     """The other half: the fragment must actually land inside `api:`."""
-    doc = yaml.safe_load(_run("_render_control_helmchart"))
+    doc = _helmchart_doc(_run("_render_control_helmchart"))
     values = yaml.safe_load(doc["spec"]["valuesContent"])
     assert values["api"]["resources"]["limits"]["memory"].endswith("Mi")
     assert values["worker"]["concurrency"] in (2, 4)
@@ -259,7 +265,7 @@ def _strip(manifest: Path) -> dict:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    doc = yaml.safe_load(manifest.read_text())
+    doc = _helmchart_doc(manifest.read_text())
     return yaml.safe_load(doc["spec"]["valuesContent"])
 
 
@@ -267,7 +273,7 @@ def test_stripper_matches_what_the_renderer_emits(tmp_path: Path) -> None:
     """The coupling that would rot silently: a sed pattern on one side, a
     heredoc on the other. Assert the round trip, not either half."""
     m = _render_control_manifest(tmp_path, chart_present=True)
-    before = yaml.safe_load(yaml.safe_load(m.read_text())["spec"]["valuesContent"])
+    before = yaml.safe_load(_helmchart_doc(m.read_text())["spec"]["valuesContent"])
     assert before["global"]["priorityClassName"] == "spatium-control-plane"
     after = _strip(m)
     assert after["global"]["priorityClassName"] == ""
@@ -277,7 +283,7 @@ def test_stripping_leaves_the_rest_of_the_values_intact(tmp_path: Path) -> None:
     """An over-broad pattern would be worse than no pattern — this manifest
     carries the agent PSKs, the node-selector gate and the cp-size markers."""
     m = _render_control_manifest(tmp_path, chart_present=True)
-    before = yaml.safe_load(yaml.safe_load(m.read_text())["spec"]["valuesContent"])
+    before = yaml.safe_load(_helmchart_doc(m.read_text())["spec"]["valuesContent"])
     after = _strip(m)
     before["global"]["priorityClassName"] = ""
     assert after == before

@@ -157,6 +157,13 @@ describe("Subnet bulk edit custom fields (#4304)", () => {
     });
   });
 
+  it("names a boolean field's value checkbox (#5835)", async () => {
+    mount();
+    await openSection();
+    fireEvent.click(await screen.findByLabelText("Flag"));
+    expect(await screen.findByLabelText("Flag value")).toBeTruthy();
+  });
+
   it("sends no custom_fields when nothing is ticked", async () => {
     const bulk = mount();
     fireEvent.change(await screen.findAllByRole("textbox").then((e) => e[0]), {

@@ -1,7 +1,9 @@
+import { allNetworkDevices } from "@/lib/allNetworkDevices";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
-import { useMemo, useState } from "react";
+import { useMemo, useState, useId } from "react";
 import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -20,7 +22,6 @@ import {
   customersApi,
   formatApiError,
   ipamApi,
-  networkApi,
   overlaysApi,
   sitesApi,
   type ApplicationRead,
@@ -44,6 +45,7 @@ import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { RecordReadError } from "@/components/ui/list-read-error";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -139,8 +141,12 @@ export function OverlayDetailPage() {
   }
   if (overlayQ.isError || !overlayQ.data) {
     return (
-      <div className="p-6 text-sm text-destructive">
-        Overlay not found.{" "}
+      <div className="p-6 text-sm">
+        <RecordReadError
+          error={overlayQ.error}
+          what="this overlay"
+          notFound="Overlay not found."
+        />{" "}
         <Link to="/network/overlays" className="underline">
           Back to overlays
         </Link>
@@ -183,11 +189,15 @@ export function OverlayDetailPage() {
           </div>
         </div>
 
-        <div className="mt-4 -mb-px flex gap-1 border-b">
+        <div
+          className="mt-4 -mb-px flex gap-1 border-b"
+          {...tabListProps("Overlay sections")}
+        >
           {TABS.map(([key, label]) => (
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key
@@ -629,7 +639,7 @@ function SiteTable({
                 </button>
                 <button
                   type="button"
-                  title="Detach"
+                  title="Remove this site from the overlay after you confirm. The site itself is not deleted."
                   aria-label="Detach"
                   onClick={() => onDelete(r)}
                   className="ml-1 rounded p-1 text-destructive hover:bg-destructive/10 disabled:opacity-30"
@@ -709,7 +719,7 @@ function SiteEditorModal({
   });
   const devicesQ = useQuery({
     queryKey: ["network-devices", "all"],
-    queryFn: () => networkApi.listDevices(),
+    queryFn: () => allNetworkDevices(),
     staleTime: 60_000,
   });
   const subnetsQ = useQuery({
@@ -834,7 +844,7 @@ function SiteEditorModal({
               onChange={(e) => setDeviceId(e.target.value || null)}
             >
               <option value="">— None —</option>
-              {(devicesQ.data?.items ?? []).map((d) => (
+              {(devicesQ.data ?? []).map((d) => (
                 <option key={d.id} value={d.id}>
                   {d.hostname || d.name}
                 </option>
@@ -898,7 +908,8 @@ function SiteEditorModal({
                       </span>
                       <button
                         type="button"
-                        title="Move up"
+                        title="Try this circuit earlier in the failover order. Applied when you save the site."
+                        aria-label="Move up"
                         disabled={idx === 0}
                         onClick={() => moveCircuit(idx, -1)}
                         className="rounded p-1 hover:bg-muted disabled:opacity-30"
@@ -907,7 +918,8 @@ function SiteEditorModal({
                       </button>
                       <button
                         type="button"
-                        title="Move down"
+                        title="Try this circuit later in the failover order. Applied when you save the site."
+                        aria-label="Move down"
                         disabled={idx === preferredCircuits.length - 1}
                         onClick={() => moveCircuit(idx, 1)}
                         className="rounded p-1 hover:bg-muted disabled:opacity-30"
@@ -1125,7 +1137,7 @@ function PoliciesTab({ overlayId }: { overlayId: string }) {
                 <td className="px-3 py-2 align-top text-right">
                   <button
                     type="button"
-                    title="Move up"
+                    title="Place this policy above the previous one by lowering its priority number (the list is ordered lowest first). Saved at once."
                     aria-label="Move up"
                     disabled={idx === 0 || updatePriority.isPending}
                     onClick={() => move(idx, -1)}
@@ -1136,7 +1148,7 @@ function PoliciesTab({ overlayId }: { overlayId: string }) {
                   </button>
                   <button
                     type="button"
-                    title="Move down"
+                    title="Place this policy below the next one by raising its priority number (the list is ordered lowest first). Saved at once."
                     aria-label="Move down"
                     disabled={
                       idx === (policiesQ.data?.length ?? 0) - 1 ||
@@ -1233,6 +1245,9 @@ function PolicyEditorModal({
   onClose: () => void;
 }) {
   const qc = useQueryClient();
+  // One label, a different box for each kind (#6765).
+  const matchValueId = useId();
+  const actionTargetId = useId();
   const [name, setName] = useState(existing?.name ?? "");
   const [priority, setPriority] = useState(String(existing?.priority ?? 100));
   const [matchKind, setMatchKind] = useState<RoutingMatchKind>(
@@ -1268,7 +1283,11 @@ function PolicyEditorModal({
       if (!matchValue.trim()) throw new Error("Match value is required");
       const body: RoutingPolicyCreate | RoutingPolicyUpdate = {
         name,
-        priority: Number(priority) || 100,
+        // 0 is a priority (#6759); an emptied box keeps the stored one.
+        priority:
+          priority.trim() === ""
+            ? (existing?.priority ?? 100)
+            : Number(priority),
         match_kind: matchKind,
         match_value: matchValue,
         action,
@@ -1406,14 +1425,14 @@ function PolicyEditorModal({
         </div>
         <div>
           <label
-            htmlFor="overlay-detail-match-value"
+            htmlFor={matchValueId}
             className="text-xs font-medium text-muted-foreground"
           >
             Match value
           </label>
           {matchKind === "application" ? (
             <select
-              id="overlay-detail-match-value"
+              id={matchValueId}
               className={inputCls}
               value={matchValue}
               onChange={(e) => setMatchValue(e.target.value)}
@@ -1427,6 +1446,7 @@ function PolicyEditorModal({
             </select>
           ) : (
             <input
+              id={matchValueId}
               className={inputCls}
               value={matchValue}
               onChange={(e) => setMatchValue(e.target.value)}
@@ -1461,14 +1481,14 @@ function PolicyEditorModal({
         </div>
         <div>
           <label
-            htmlFor="overlay-detail-action-target"
+            htmlFor={actionTargetId}
             className="text-xs font-medium text-muted-foreground"
           >
             Action target
           </label>
           {action === "steer_to_transport_class" ? (
             <select
-              id="overlay-detail-action-target"
+              id={actionTargetId}
               className={inputCls}
               value={actionTarget}
               onChange={(e) => setActionTarget(e.target.value)}
@@ -1482,6 +1502,7 @@ function PolicyEditorModal({
             </select>
           ) : action === "steer_to_circuit" ? (
             <select
+              id={actionTargetId}
               className={inputCls}
               value={actionTarget}
               onChange={(e) => setActionTarget(e.target.value)}
@@ -1495,6 +1516,7 @@ function PolicyEditorModal({
             </select>
           ) : (
             <input
+              id={actionTargetId}
               className={inputCls}
               value={actionTarget}
               onChange={(e) => setActionTarget(e.target.value)}

@@ -30,4 +30,4 @@ export function partialApplyDetail(error: string | null | undefined): string {
 export const PARTIAL_APPLY_LABEL = "Zones held back";
 
 export const PARTIAL_APPLY_EXPLAIN =
-  "This agent applied the saved configuration, but is holding back the zones named below: its daemon refused them, or the agent cannot store them (a name too long for its files). Every other zone is served as saved, and nothing was rolled back. The reason after each zone's name says what to change.";
+  "This agent applied the saved configuration, but is holding back the zones named below: its daemon refused them, or the agent cannot store them (a name too long for its files). Every other zone is served as saved, and nothing was rolled back. The reason after each zone's name says what to change. A signed zone listed as served without DNSSEC signatures is still being served, unsigned.";

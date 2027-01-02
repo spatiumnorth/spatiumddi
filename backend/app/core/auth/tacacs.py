@@ -26,6 +26,8 @@ from typing import Any
 import structlog
 from tacacs_plus.client import TACACSClient
 
+from app.core.auth.backup_list import split_backup_list
+from app.core.auth.number_config import read_number
 from app.core.auth.user_sync import ExternalAuthResult
 from app.core.crypto import decrypt_dict
 from app.models.auth_provider import AuthProvider
@@ -72,14 +74,6 @@ def _parse_host_port(entry: str, default_port: int) -> tuple[str, int]:
     return s, default_port
 
 
-def _split_backup_list(raw: Any) -> list[str]:
-    if isinstance(raw, list):
-        return [str(h).strip() for h in raw if str(h).strip()]
-    if isinstance(raw, str):
-        return [tok.strip() for tok in raw.replace("\n", ",").split(",") if tok.strip()]
-    return []
-
-
 @dataclass
 class TACACSConfig:
     server: str
@@ -98,7 +92,10 @@ class TACACSConfig:
     @classmethod
     def from_provider(cls, provider: AuthProvider) -> TACACSConfig:
         cfg = provider.config or {}
-        secrets = decrypt_dict(provider.secrets_encrypted) if provider.secrets_encrypted else {}
+        try:
+            secrets = decrypt_dict(provider.secrets_encrypted) if provider.secrets_encrypted else {}
+        except ValueError as exc:
+            raise TACACSServiceError(f"stored secrets cannot be read: {exc}") from exc
 
         server = str(cfg.get("server") or "").strip()
         if not server:
@@ -107,15 +104,16 @@ class TACACSConfig:
         if not secret_s:
             raise TACACSServiceError("secrets.secret is required")
 
-        port_raw = cfg.get("port")
-        port = int(port_raw) if port_raw is not None else 49
-        timeout_raw = cfg.get("timeout")
-        timeout = int(timeout_raw) if timeout_raw is not None else 5
+        try:
+            port = read_number(cfg, "port", 49)
+            timeout = read_number(cfg, "timeout", 5)
+        except ValueError as exc:
+            raise TACACSServiceError(str(exc)) from exc
 
         return cls(
             server=server,
             port=port,
-            backup_servers=_split_backup_list(cfg.get("backup_servers")),
+            backup_servers=split_backup_list(cfg.get("backup_servers")),
             secret=secret_s,
             timeout=timeout,
             attr_groups=str(cfg.get("attr_groups") or "priv-lvl"),

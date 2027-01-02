@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Field } from "@/pages/dhcp/_shared";
 import { useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { dndAccessibility } from "@/lib/dndAccessibility";
 import {
   DndContext,
+  KeyboardSensor,
   type DragEndEvent,
   PointerSensor,
   closestCenter,
@@ -27,18 +29,23 @@ import {
 } from "lucide-react";
 import {
   ipamApi,
-  dnsApi,
-  dhcpApi,
   type PlanNode,
   type PlanValidationConflict,
   formatDialogError,
 } from "@/lib/api";
+import { WarningNotes } from "@/components/ui/warning-notes";
 import { newNodeId } from "@/lib/uuid";
 import { suggestChildCidr } from "@/lib/plan-suggest";
 import { hydrationAction } from "@/lib/plan-hydration";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { useModuleOn } from "@/hooks/useModuleOn";
+import { useTenantUser } from "@/hooks/useTenantUser";
+import { useServerGroupLists } from "@/hooks/useServerGroupLists";
+import { MissingGroupOption } from "@/components/MissingGroupOption";
+import { TenantRefusedSelect } from "@/components/tenant-refused";
 import { Modal } from "@/components/ui/modal";
+import { ListReadError } from "@/components/ui/list-read-error";
+import { apiErrorStatus } from "@/lib/refusal";
 
 /**
  * Subnet planner editor — left = tree, right = node properties + actions.
@@ -74,7 +81,12 @@ export function SubnetPlannerEditorPage() {
     "Requires write permission on IP blocks and subnets",
   );
 
-  const { data: plan, isLoading } = useQuery({
+  const {
+    data: plan,
+    isLoading,
+    error: planError,
+    refetch: refetchPlan,
+  } = useQuery({
     queryKey: ["subnet-plan", id],
     queryFn: () => ipamApi.getSubnetPlan(id),
   });
@@ -184,7 +196,13 @@ export function SubnetPlannerEditorPage() {
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor),
   );
+
+  const plannerAccessibility = dndAccessibility((item) => {
+    const n = tree ? findNode(tree, String(item.id)) : null;
+    return n ? `${n.kind} ${n.network}` : undefined;
+  }, "the node");
 
   function handleDragEnd(e: DragEndEvent) {
     if (!tree) return;
@@ -212,6 +230,40 @@ export function SubnetPlannerEditorPage() {
     return m;
   }, [conflicts]);
 
+  // #5377 — a failed read says so, with a retry and a way back, instead of
+  // the spinner below (which is for a read still in flight).
+  if (!plan && planError) {
+    const notFound = apiErrorStatus(planError) === 404;
+    return (
+      <div role="alert" className="space-y-3 p-6 text-sm">
+        {notFound ? (
+          <p className="text-destructive">
+            This plan was not found. It may have been deleted.
+          </p>
+        ) : (
+          <ListReadError error={planError} what="this plan" />
+        )}
+        <div className="flex gap-2">
+          {!notFound && (
+            <button
+              type="button"
+              className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent"
+              onClick={() => void refetchPlan()}
+            >
+              Try again
+            </button>
+          )}
+          <button
+            type="button"
+            className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent"
+            onClick={() => navigate("/ipam/plans")}
+          >
+            Back to plans
+          </button>
+        </div>
+      </div>
+    );
+  }
   if (isLoading || !plan) {
     return (
       <div className="flex h-full items-center justify-center">
@@ -365,6 +417,7 @@ export function SubnetPlannerEditorPage() {
       <div className="flex flex-1 overflow-hidden">
         <DndContext
           sensors={sensors}
+          accessibility={plannerAccessibility}
           collisionDetection={closestCenter}
           onDragEnd={handleDragEnd}
         >
@@ -424,6 +477,7 @@ export function SubnetPlannerEditorPage() {
           )}
         </div>
       </div>
+      <WarningNotes notes={applyMut.data?.warnings} className="m-4" />
       {showApplyConfirm && tree && (
         <ApplyConfirmModal
           tree={tree}
@@ -712,20 +766,14 @@ export function PropertiesPanel({
   // invalidations refresh these pickers without a full reload.
   // #2135 — DNS server groups only exist while core.dns is on.
   const dnsOn = useModuleOn("core.dns");
-  const { data: dnsGroups = [] } = useQuery({
-    queryKey: ["dns-groups"],
-    queryFn: () => dnsApi.listGroups(),
-    staleTime: 5 * 60 * 1000,
-    enabled: dnsOn,
-  });
+  // The server group lists refuse every tenant user.
+  const tenantUser = useTenantUser();
   // #2130 — DHCP server groups only exist while core.dhcp is on.
   const dhcpOn = useModuleOn("core.dhcp");
-  const { data: dhcpGroups = [] } = useQuery({
-    queryKey: ["dhcp-groups"],
-    queryFn: () => dhcpApi.listGroups(),
-    staleTime: 5 * 60 * 1000,
-    enabled: dhcpOn,
-  });
+  // Neither list is asked without the right to read it (#6389).
+  const { dnsGroupsQ, dhcpGroupsQ } = useServerGroupLists(dnsOn, dhcpOn);
+  const dnsGroups = dnsGroupsQ.data ?? [];
+  const dhcpGroups = dhcpGroupsQ.data ?? [];
 
   const isSubnet = node.kind === "subnet";
   const cannotChangeKind =
@@ -815,40 +863,62 @@ export function PropertiesPanel({
         </p>
         {dnsOn && (
           <Field label="DNS server group">
-            <select
-              value={node.dns_group_id ?? ""}
-              onChange={(e) =>
-                onChange({ dns_group_id: e.target.value || null })
-              }
-              disabled={readOnly}
-              className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
-            >
-              <option value="">— inherit —</option>
-              {dnsGroups.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.name}
-                </option>
-              ))}
-            </select>
+            {tenantUser ? (
+              <TenantRefusedSelect
+                linked={!!node.dns_group_id}
+                className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
+              />
+            ) : (
+              <select
+                value={node.dns_group_id ?? ""}
+                onChange={(e) =>
+                  onChange({ dns_group_id: e.target.value || null })
+                }
+                disabled={readOnly}
+                className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
+              >
+                <option value="">— inherit —</option>
+                <MissingGroupOption
+                  groupId={node.dns_group_id}
+                  list={dnsGroupsQ}
+                />
+                {dnsGroups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            )}
           </Field>
         )}
         {dhcpOn && (
           <Field label="DHCP server group">
-            <select
-              value={node.dhcp_server_group_id ?? ""}
-              onChange={(e) =>
-                onChange({ dhcp_server_group_id: e.target.value || null })
-              }
-              disabled={readOnly}
-              className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
-            >
-              <option value="">— inherit —</option>
-              {dhcpGroups.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.name}
-                </option>
-              ))}
-            </select>
+            {tenantUser ? (
+              <TenantRefusedSelect
+                linked={!!node.dhcp_server_group_id}
+                className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
+              />
+            ) : (
+              <select
+                value={node.dhcp_server_group_id ?? ""}
+                onChange={(e) =>
+                  onChange({ dhcp_server_group_id: e.target.value || null })
+                }
+                disabled={readOnly}
+                className="w-full rounded border bg-background px-2 py-1 text-sm disabled:opacity-50"
+              >
+                <option value="">— inherit —</option>
+                <MissingGroupOption
+                  groupId={node.dhcp_server_group_id}
+                  list={dhcpGroupsQ}
+                />
+                {dhcpGroups.map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}
+                  </option>
+                ))}
+              </select>
+            )}
           </Field>
         )}
         {isSubnet && (

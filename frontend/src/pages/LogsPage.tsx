@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
@@ -52,6 +53,18 @@ import {
 import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { DNSThreatTab } from "./logs/DNSThreatTab";
+import {
+  analyticsFilterParams,
+  describeAnalyticsFilters,
+} from "./logs/analyticsFilters";
+import {
+  ActionFooter,
+  BlockedByLine,
+  ClientPanel,
+  NotFromListNote,
+  UndoBanner,
+} from "./logs/DNSQueryActions";
+import { useDnsQueryTriage, type TriageDone } from "./logs/dnsQueryTriage";
 import {
   ActiveViewChip,
   ExportControl,
@@ -245,7 +258,10 @@ export function LogsPage() {
             Sources
           </button>
         </div>
-        <div className="mt-3 flex flex-wrap gap-1 border-b -mb-4">
+        <div
+          className="mt-3 flex flex-wrap gap-1 border-b -mb-4"
+          {...tabListProps("Log sources")}
+        >
           {dnsTabsShown && (
             <TabButton
               active={tab === "dns-queries"}
@@ -333,6 +349,7 @@ function TabButton({
 }) {
   return (
     <button
+      {...tabButtonProps(active)}
       onClick={onClick}
       title={hint}
       className={cn(
@@ -1279,11 +1296,23 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
   const selection = effectiveSelection(pickedSelection, sources);
   const [maxEvents, setMaxEvents] = useState(200);
   const [since, setSince] = useState<string>("");
-  const [q, setQ] = useState("");
+  // ``?client=`` / ``?q=`` seed the filters (the details modal's "Copy link
+  // to this filter", #4250). Read once: typing a filter does not rewrite the
+  // URL, so the link is what the operator copies, not a live mirror.
+  const [urlParams] = useSearchParams();
+  const [q, setQ] = useState(() => urlParams.get("q") ?? "");
   const [qtype, setQtype] = useState<string>("");
-  const [clientIp, setClientIp] = useState<string>("");
+  const [clientIp, setClientIp] = useState<string>(
+    () => urlParams.get("client") ?? "",
+  );
   const [view, setView] = useState<string>("");
   const [rcode, setRcode] = useState<string>("");
+  // Off = the strip covers the whole window, as it always did (#4072).
+  const [followFilters, setFollowFilters] = useSessionState<boolean>(
+    "logs-dns-analytics-follow-filters",
+    false,
+  );
+  const [answerSource, setAnswerSource] = useState<string>("");
 
   const scope = selection ? selectionToScope(selection) : {};
 
@@ -1304,6 +1333,7 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
       debouncedClientIp,
       view,
       rcode,
+      answerSource,
     ],
     queryFn: () =>
       logsApi.dnsQueries({
@@ -1315,6 +1345,7 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
         client_ip: debouncedClientIp.trim() || null,
         view: view.trim() || null,
         rcode: rcode.trim() || null,
+        answer_source: answerSource || null,
       }),
     enabled,
     staleTime: 5_000,
@@ -1322,14 +1353,31 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
     retry: false,
   });
 
-  // Analytics rollups — keyed off (server_id, since) only so per-keystroke
-  // filter changes (qtype / client_ip / q) don't refetch the entire summary.
+  // Analytics rollups. With "follow filters" off the key is (scope, since)
+  // only, so filter changes don't refetch the whole summary; with it on the
+  // filters join the key, and the free-text ones are debounced because each
+  // change re-runs five aggregations (#4072).
+  const debouncedQ = useDebouncedValue(q);
+  const analyticsFilters = analyticsFilterParams(followFilters, {
+    q: debouncedQ,
+    qtype,
+    client_ip: debouncedClientIp,
+    view,
+    rcode,
+    answer_source: answerSource,
+  });
   const analyticsQuery = useQuery({
-    queryKey: ["logs-dns-queries-analytics", selection, sinceIso],
+    queryKey: [
+      "logs-dns-queries-analytics",
+      selection,
+      sinceIso,
+      analyticsFilters,
+    ],
     queryFn: () =>
       logsApi.dnsQueryAnalytics({
         ...scope,
         since: sinceIso,
+        ...analyticsFilters,
         limit: 10,
       }),
     enabled,
@@ -1356,10 +1404,7 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
   );
   const events = dnsQueriesQuery.data?.events ?? [];
   const showServer = coversManyServers(dnsQueriesQuery.data);
-  const selectedHost = useMemo(
-    () => selectionHost(selection, sources),
-    [selection, sources],
-  );
+  const selectedHost = selectionHost(selection, sources);
 
   if (sources.length === 0) {
     return <EmptyAgentTab kind="DNS" drivers="bind9 / powerdns" />;
@@ -1415,6 +1460,24 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
             <option value="UNKNOWN">Unrecorded</option>
           </select>
         </label>
+        {/* Answer-source filter (#4251). Only servers whose log reports it
+            (PowerDNS Authoritative today) have values; BIND9 rows are all
+            "Not reported". */}
+        <label className="flex items-center gap-1.5 text-xs">
+          <span className="text-muted-foreground">Answered by</span>
+          <select
+            value={answerSource}
+            onChange={(e) => setAnswerSource(e.target.value)}
+            className="rounded-md border bg-background px-2 py-1 text-sm"
+          >
+            <option value="">Any</option>
+            <option value="authoritative">Authoritative</option>
+            <option value="cache">Cache</option>
+            <option value="forwarded">Forwarded</option>
+            <option value="recursion">Recursion</option>
+            <option value="unknown">Not reported</option>
+          </select>
+        </label>
         <label className="flex items-center gap-1.5 text-xs">
           <span className="inline-flex items-center gap-1 text-muted-foreground">
             <Calendar className="h-3 w-3" />
@@ -1433,7 +1496,8 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
                 handOffFocusOnRemove(e.currentTarget);
                 setSince("");
               }}
-              title="Clear"
+              title="Clear the Since time so the log is no longer cut off at that point."
+              aria-label="Clear"
               className="rounded p-0.5 text-muted-foreground hover:text-foreground"
             >
               <XCircle className="h-3.5 w-3.5" />
@@ -1454,9 +1518,16 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
               client_ip: clientIp.trim() || null,
               view: view.trim() || null,
               rcode: rcode.trim() || null,
+              answer_source: answerSource.trim() || null,
             }}
           />
-          {(q || qtype || clientIp || view || rcode || since) && (
+          {(q ||
+            qtype ||
+            clientIp ||
+            view ||
+            rcode ||
+            answerSource ||
+            since) && (
             <button
               type="button"
               onClick={(e) => {
@@ -1470,6 +1541,7 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
                 setClientIp("");
                 setView("");
                 setRcode("");
+                setAnswerSource("");
                 setSince("");
               }}
               title="Clear all filters"
@@ -1489,6 +1561,9 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
       <DNSQueryAnalyticsStrip
         analytics={analyticsQuery.data ?? null}
         loading={analyticsQuery.isFetching}
+        followFilters={followFilters}
+        onToggleFollow={setFollowFilters}
+        filterLabel={describeAnalyticsFilters(analyticsFilters)}
         onPickQname={(name) => setQ(name)}
         onPickClient={(ip) => setClientIp(ip)}
         onPickQtype={(t) => setQtype(t)}
@@ -1508,6 +1583,16 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
 
       {events.length > 0 && (
         <div className="flex-1 overflow-auto">
+          {events.some((e) => (e.sample_rate ?? 1) > 1) && (
+            <div className="border-b bg-amber-500/10 px-6 py-1 text-[11px] text-amber-600">
+              Sampled: this log keeps one query in{" "}
+              {Math.max(...events.map((e) => e.sample_rate ?? 1))}. Rows are a
+              sample, not every query.{" "}
+              {describeAnalyticsFilters(analyticsFilters)
+                ? "Filtered analytics figures are estimates."
+                : "Total, query types and response codes are exact counts; top names and clients are approximate."}
+            </div>
+          )}
           <div
             className={cn(
               "grid gap-x-3 border-b bg-muted/30 px-6 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground",
@@ -1533,6 +1618,7 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
                 key={row.id}
                 row={row}
                 showServer={showServer}
+                sources={sources}
                 onFilterClient={(ip) => setClientIp(ip)}
                 onFilterQname={(name) => setQ(name)}
               />
@@ -1550,9 +1636,12 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
   );
 }
 
-function DNSQueryAnalyticsStrip({
+export function DNSQueryAnalyticsStrip({
   analytics,
   loading,
+  followFilters,
+  onToggleFollow,
+  filterLabel,
   onPickQname,
   onPickClient,
   onPickQtype,
@@ -1561,6 +1650,9 @@ function DNSQueryAnalyticsStrip({
 }: {
   analytics: import("@/lib/api").DNSQueryAnalyticsResponse | null;
   loading: boolean;
+  followFilters: boolean;
+  onToggleFollow: (on: boolean) => void;
+  filterLabel: string;
   onPickQname: (name: string) => void;
   onPickClient: (ip: string) => void;
   onPickQtype: (t: string) => void;
@@ -1593,8 +1685,31 @@ function DNSQueryAnalyticsStrip({
         <span className="text-muted-foreground/70">
           {loading
             ? "computing…"
-            : `${total.toLocaleString()} ${total === 1 ? "query" : "queries"} in window`}
+            : `${filterLabel ? `${filterLabel} · ` : ""}${total.toLocaleString()} ${total === 1 ? "query" : "queries"}${filterLabel ? "" : " in window"}`}
         </span>
+        {analytics?.sampled && (
+          <span
+            className="rounded bg-amber-500/15 px-1.5 py-0.5 normal-case tracking-normal text-amber-600"
+            title={
+              filterLabel
+                ? "The log keeps one query in N. The agent's exact counters cannot be filtered, so these figures are estimated from the matching logged rows, each weighted by the queries it stands for."
+                : "The log keeps one query in N. Total, query-type and response-code panels are the agent's exact counters; top names and clients are approximate (each agent batch reports its heaviest keys); individual rows are a sample."
+            }
+          >
+            sampled 1 in {analytics.sample_rate ?? 1} ·{" "}
+            {filterLabel
+              ? "filtered figures are estimates"
+              : "totals exact, top-N approximate"}
+          </span>
+        )}
+        <label className="ml-auto flex cursor-pointer items-center gap-1.5 font-normal normal-case tracking-normal">
+          <input
+            type="checkbox"
+            checked={followFilters}
+            onChange={(e) => onToggleFollow(e.target.checked)}
+          />
+          Analytics follow filters
+        </label>
       </div>
       <div className={cn("grid grid-cols-1 gap-3", cols)}>
         <AnalyticsCard
@@ -1749,10 +1864,14 @@ export function DNSQueryRow({
   showServer = false,
   onFilterClient,
   onFilterQname,
+  sources,
 }: {
   row: DNSQueryLogRow;
   /** Render the Server column (#2120) — the read merged several servers. */
   showServer?: boolean;
+  /** Agent sources, so the details modal can tell which group and driver
+   *  answered the row (#4250). Without it the block actions stay disabled. */
+  sources?: AgentLogSource[];
   onFilterClient?: (ip: string) => void;
   onFilterQname?: (qname: string) => void;
 }) {
@@ -1771,13 +1890,23 @@ export function DNSQueryRow({
           onClose={closeDetails}
           onFilterClient={onFilterClient}
           onFilterQname={onFilterQname}
+          source={sources?.find(
+            (s) => s.server_id === row.server_id && s.server_kind === "dns",
+          )}
         />
       )}
       <span
         className="font-mono tabular-nums text-muted-foreground"
-        title={row.ts}
+        title={
+          (row.sample_rate ?? 1) > 1
+            ? `${row.ts} — sampled 1 in ${row.sample_rate}; this row stands for ${row.sample_weight ?? 1} ${(row.sample_weight ?? 1) === 1 ? "query" : "queries"}`
+            : row.ts
+        }
       >
         {formatTime(row.ts)}
+        {(row.sample_rate ?? 1) > 1 && (
+          <span className="ml-1 text-amber-600">×{row.sample_weight ?? 1}</span>
+        )}
       </span>
       {showServer && <ServerCell name={row.server_name} />}
       <span
@@ -1872,10 +2001,7 @@ function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
   );
   const events = activityQuery.data?.events ?? [];
   const showServer = coversManyServers(activityQuery.data);
-  const selectedHost = useMemo(
-    () => selectionHost(selection, sources),
-    [selection, sources],
-  );
+  const selectedHost = selectionHost(selection, sources);
 
   if (sources.length === 0) {
     return <EmptyAgentTab kind="DHCP" drivers="kea" />;
@@ -1949,7 +2075,8 @@ function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
                 handOffFocusOnRemove(e.currentTarget);
                 setSince("");
               }}
-              title="Clear"
+              title="Clear the Since time so the log is no longer cut off at that point."
+              aria-label="Clear"
               className="rounded p-0.5 text-muted-foreground hover:text-foreground"
             >
               <XCircle className="h-3.5 w-3.5" />
@@ -2223,17 +2350,28 @@ function describeRcode(
   return { label: rcode, note: "" };
 }
 
+const ANSWER_SOURCE_LABELS: Record<string, string> = {
+  authoritative: "Authoritative",
+  cache: "Cache",
+  forwarded: "Forwarded",
+  recursion: "Recursion",
+};
+
 function DNSQueryDetailModal({
   row,
   onClose,
   onFilterClient,
   onFilterQname,
+  source,
 }: {
   row: DNSQueryLogRow;
   onClose: () => void;
   onFilterClient?: (ip: string) => void;
   onFilterQname?: (qname: string) => void;
+  source?: AgentLogSource;
 }) {
+  const triage = useDnsQueryTriage(row, source);
+  const [done, setDone] = useState<TriageDone | null>(null);
   const rcode = row.rcode ?? null;
   const answers = row.answer_count ?? null;
   const result = describeRcode(rcode, answers);
@@ -2242,6 +2380,14 @@ function DNSQueryDetailModal({
     : null;
   return (
     <Modal title="DNS query details" onClose={onClose} wide>
+      {done && (
+        <UndoBanner
+          done={done}
+          canDelete={triage.perms.can("delete", "dns_blocklist")}
+          canWrite={triage.perms.can("write", "dns_blocklist")}
+          onChange={setDone}
+        />
+      )}
       <dl className="grid grid-cols-[110px_1fr] gap-x-4 gap-y-2">
         <DetailField label="Timestamp" mono>
           {formatFullTimestamp(row.ts)}
@@ -2278,45 +2424,49 @@ function DNSQueryDetailModal({
               {result.note}
             </span>
           )}
+          <BlockedByLine triage={triage} />
+          <NotFromListNote triage={triage} rcode={rcode} />
         </DetailField>
         <DetailField label="Answers" mono>
           {answers ?? <Missing />}
+        </DetailField>
+        <DetailField label="Answered by">
+          {row.answer_source ? (
+            <span data-testid="dns-answer-source" className="font-medium">
+              {ANSWER_SOURCE_LABELS[row.answer_source] ?? row.answer_source}
+              {row.answer_upstream && (
+                <span className="font-mono"> via {row.answer_upstream}</span>
+              )}
+            </span>
+          ) : (
+            <span
+              data-testid="dns-answer-source"
+              className="italic text-muted-foreground"
+            >
+              not reported
+            </span>
+          )}
+          {!row.answer_source && (
+            <span className="mt-0.5 block text-xs text-muted-foreground">
+              This server&apos;s log does not say whether the answer came from
+              cache, a zone it serves, or an upstream resolver.
+            </span>
+          )}
         </DetailField>
         <DetailField label="Flags" mono>
           {row.flags ?? <Missing />}
         </DetailField>
       </dl>
+      <ClientPanel ip={row.client_ip} />
       <RawLineBlock raw={row.raw} />
-      {((onFilterClient && row.client_ip) || (onFilterQname && row.qname)) && (
-        <div className="mt-4 flex flex-wrap justify-end gap-2">
-          {onFilterClient && row.client_ip && (
-            <button
-              type="button"
-              onClick={() => {
-                onFilterClient(row.client_ip!);
-                onClose();
-              }}
-              className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-xs hover:bg-accent/50"
-            >
-              <Search className="h-3.5 w-3.5" />
-              Filter by client
-            </button>
-          )}
-          {onFilterQname && row.qname && (
-            <button
-              type="button"
-              onClick={() => {
-                onFilterQname(row.qname!);
-                onClose();
-              }}
-              className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-xs hover:bg-accent/50"
-            >
-              <Search className="h-3.5 w-3.5" />
-              Filter by qname
-            </button>
-          )}
-        </div>
-      )}
+      <ActionFooter
+        row={row}
+        triage={triage}
+        onFilterClient={onFilterClient}
+        onFilterQname={onFilterQname}
+        onClose={onClose}
+        onDone={setDone}
+      />
     </Modal>
   );
 }

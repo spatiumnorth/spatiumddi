@@ -559,6 +559,16 @@ class DNSQueryLogRow(BaseModel):
     # render the two differently or an unrecorded query reads as healthy.
     rcode: str | None = None
     answer_count: int | None = None
+    # Sampling (#4730). ``sample_rate`` > 1 means the agent logs one query in
+    # that many, and ``sample_weight`` is how many queries THIS row stands for
+    # (1 for an always-kept error row). Both are 1 on an unsampled server.
+    sample_rate: int = 1
+    sample_weight: int = 1
+    # How the server produced the answer (#4251): ``authoritative`` /
+    # ``cache`` / ``forwarded`` / ``recursion``, or NULL when the server's
+    # log does not say (every BIND9 row). NULL is UNKNOWN, not a source.
+    answer_source: str | None = None
+    answer_upstream: str | None = None
     raw: str
 
 
@@ -581,6 +591,9 @@ class DNSQueryLogRequest(BaseModel):
     # never recorded, which is a question an operator genuinely asks
     # ("is response logging actually on?") and cannot express otherwise.
     rcode: str | None = None
+    # Exact answer source (#4251); ``unknown`` selects rows the server did
+    # not report one for.
+    answer_source: str | None = None
     max_events: int = Field(default=200, ge=1, le=1000)
 
 
@@ -630,6 +643,7 @@ async def query_dns_queries(
             client_ip=body.client_ip,
             view=body.view,
             rcode=body.rcode,
+            answer_source=body.answer_source,
             limit=body.max_events,
             include_orphans=include_orphaned_logs(
                 current_user, server_id=body.server_id, group_id=body.group_id
@@ -652,6 +666,10 @@ async def query_dns_queries(
             view=r.view,
             rcode=r.rcode,
             answer_count=r.answer_count,
+            sample_rate=r.sample_rate,
+            sample_weight=r.sample_weight,
+            answer_source=r.answer_source,
+            answer_upstream=r.answer_upstream,
             raw=r.raw,
         )
         for r in rows
@@ -685,6 +703,8 @@ EXPORT_COLUMNS: tuple[str, ...] = (
     "view",
     "rcode",
     "answer_count",
+    "answer_source",
+    "answer_upstream",
     "raw",
 )
 _EXPORT_AUDIT_RESOURCE = "dns_query_log"
@@ -704,6 +724,8 @@ def _export_record(row: Any, server_name: str) -> dict[str, Any]:
         "view": row.view,
         "rcode": row.rcode,
         "answer_count": row.answer_count,
+        "answer_source": row.answer_source,
+        "answer_upstream": row.answer_upstream,
         "raw": row.raw,
     }
 
@@ -834,6 +856,7 @@ async def export_dns_queries_csv(
     client_ip: str | None = Query(default=None, max_length=64),
     view: str | None = Query(default=None, max_length=255),
     rcode: str | None = Query(default=None, max_length=16),
+    answer_source: str | None = Query(default=None, max_length=32),
 ) -> StreamingResponse:
     """The DNS query log slice the filters select, as CSV, streamed.
 
@@ -845,6 +868,7 @@ async def export_dns_queries_csv(
     """
     filters = dict(since=since, until=until, q=q, qtype=qtype, client_ip=client_ip, view=view)
     filters["rcode"] = rcode
+    filters["answer_source"] = answer_source
     return await _export_dns_queries(
         fmt="csv",
         db=db,
@@ -873,10 +897,12 @@ async def export_dns_queries_jsonl(
     client_ip: str | None = Query(default=None, max_length=64),
     view: str | None = Query(default=None, max_length=255),
     rcode: str | None = Query(default=None, max_length=16),
+    answer_source: str | None = Query(default=None, max_length=32),
 ) -> StreamingResponse:
     """:func:`export_dns_queries_csv` as JSON Lines (one object per row)."""
     filters = dict(since=since, until=until, q=q, qtype=qtype, client_ip=client_ip, view=view)
     filters["rcode"] = rcode
+    filters["answer_source"] = answer_source
     return await _export_dns_queries(
         fmt="jsonl",
         db=db,
@@ -903,6 +929,14 @@ class DNSQueryAnalyticsRequest(BaseModel):
     # asking past that returns nothing useful anyway.
     since: datetime | None = None
     until: datetime | None = None
+    # Optional narrowing, same meaning as on ``DNSQueryLogRequest`` (#4072).
+    # Omitted = the whole window, as before.
+    q: str | None = None
+    qtype: str | None = None
+    client_ip: str | None = None
+    view: str | None = None
+    rcode: str | None = None
+    answer_source: str | None = None
     limit: int = Field(default=10, ge=1, le=100)
 
 
@@ -924,6 +958,13 @@ class DNSQueryAnalyticsResponse(BaseModel):
     # with response logging off shows one honest bar instead of an empty
     # panel that reads as "no failures".
     rcode_distribution: list[DNSQueryAnalyticsRow]
+    # Sampling (#4730). When ``sampled``, the agent logs one query in
+    # ``sample_rate``: ``total_queries``, the qtype / rcode split and the top
+    # names / clients come from the agent's exact counters (heaviest keys per
+    # batch), and ``top_views`` is a sample-weighted estimate. With a narrowing
+    # filter (#4072) every figure is a sample-weighted estimate.
+    sampled: bool = False
+    sample_rate: int = 1
 
 
 def _rows(pairs: list[tuple[str, int]]) -> list[DNSQueryAnalyticsRow]:
@@ -955,16 +996,25 @@ async def query_dns_analytics(
     except LogScopeError as exc:
         raise _scope_http_error(exc) from exc
     server_ids = [s.id for s in servers]
-    a = await dns_query_analytics(
-        db,
-        server_ids,
-        since=body.since,
-        until=body.until,
-        limit=body.limit,
-        include_orphans=include_orphaned_logs(
-            current_user, server_id=body.server_id, group_id=body.group_id
-        ),
-    )
+    try:
+        a = await dns_query_analytics(
+            db,
+            server_ids,
+            since=body.since,
+            until=body.until,
+            q=body.q,
+            qtype=body.qtype,
+            client_ip=body.client_ip,
+            view=body.view,
+            rcode=body.rcode,
+            answer_source=body.answer_source,
+            limit=body.limit,
+            include_orphans=include_orphaned_logs(
+                current_user, server_id=body.server_id, group_id=body.group_id
+            ),
+        )
+    except InvalidLogFilter as exc:
+        raise HTTPException(status_code=422, detail=exc.detail) from exc
     return DNSQueryAnalyticsResponse(
         server_id=body.server_id,
         group_id=body.group_id,
@@ -977,6 +1027,8 @@ async def query_dns_analytics(
         qtype_distribution=_rows(a.qtype_distribution),
         top_views=_rows(a.top_views),
         rcode_distribution=_rows(a.rcode_distribution),
+        sampled=a.sampled,
+        sample_rate=a.sample_rate,
     )
 
 

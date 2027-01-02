@@ -242,6 +242,64 @@ def legacy_group_key(group: DNSServerGroup | None) -> TsigKey | None:
     )
 
 
+async def group_key_material(
+    db: AsyncSession, group_id: uuid.UUID
+) -> dict[str, tuple[str, bytes | None]]:
+    """``normalised name -> (algorithm, secret bytes)`` of every key a group renders.
+
+    For comparing two groups' keys of one name (#7392). The secret bytes never
+    leave the comparison: not into a response, a log or an audit row. ``None``
+    is a stored secret that does not decrypt or decode, which equals nothing.
+    """
+
+    def raw(secret: str) -> bytes | None:
+        try:
+            return base64.b64decode(secret, validate=False)
+        except (binascii.Error, ValueError):
+            return None
+
+    out: dict[str, tuple[str, bytes | None]] = {}
+    legacy = legacy_group_key(await db.get(DNSServerGroup, group_id))
+    if legacy is not None:
+        out[normalize_tsig_name(legacy.name)] = (legacy.algorithm, raw(legacy.secret))
+    rows = (
+        await db.execute(
+            select(DNSTSIGKey).where(DNSTSIGKey.group_id == group_id).order_by(DNSTSIGKey.name)
+        )
+    ).scalars()
+    for row in rows:
+        try:
+            secret = raw(decrypt_str(row.secret_encrypted))
+        except ValueError:
+            secret = None
+        out.setdefault(normalize_tsig_name(row.name), (row.algorithm, secret))
+    return out
+
+
+def same_key_material(a: tuple[str, bytes | None], b: tuple[str, bytes | None]) -> bool:
+    """Whether a client of key ``a`` is accepted by key ``b`` (same name assumed)."""
+    if a[0].lower() != b[0].lower() or a[1] is None or b[1] is None:
+        return False
+    return hmac.compare_digest(a[1], b[1])
+
+
+def zone_master_key_names(master_options: Any) -> list[str]:
+    """The TSIG key names a zone's per-primary options sign its transfers with (#5685).
+
+    ``DNSZone.master_options`` maps a primary to ``{tsig_key, tls_hostname}``
+    and holds the key by name, so a rename or delete of the key, or a move of
+    the zone to a group that lacks it, has to read this map as well as the
+    address-match lists.
+    """
+    if not isinstance(master_options, dict):
+        return []
+    return [
+        str(o["tsig_key"])
+        for o in master_options.values()
+        if isinstance(o, dict) and o.get("tsig_key")
+    ]
+
+
 async def group_key_names(db: AsyncSession, group_id: uuid.UUID) -> frozenset[str]:
     """Every ``key {}`` name a group's rendered config defines.
 
@@ -261,6 +319,11 @@ async def group_key_names(db: AsyncSession, group_id: uuid.UUID) -> frozenset[st
     if legacy is not None:
         names.add(legacy.name)
     return frozenset(names)
+
+
+def view_transfer_key_name(view_name: str) -> str:
+    """The name of :func:`view_transfer_key` for ``view_name``."""
+    return VIEW_TRANSFER_KEY_PREFIX + hashlib.sha256(view_name.encode()).hexdigest()[:16]
 
 
 def view_transfer_key(group_key: TsigKey, view_name: str) -> TsigKey:
@@ -297,7 +360,7 @@ def view_transfer_key(group_key: TsigKey, view_name: str) -> TsigKey:
         material, b"spatium-view-transfer\x00" + view_name.encode(), hashlib.sha256
     ).digest()
     return TsigKey(
-        name=VIEW_TRANSFER_KEY_PREFIX + hashlib.sha256(view_name.encode()).hexdigest()[:16],
+        name=view_transfer_key_name(view_name),
         algorithm="hmac-sha256",
         secret=base64.b64encode(digest).decode(),
     )
@@ -305,6 +368,18 @@ def view_transfer_key(group_key: TsigKey, view_name: str) -> TsigKey:
 
 def is_view_transfer_key(key: TsigKey | None) -> bool:
     return key is not None and key.name.startswith(VIEW_TRANSFER_KEY_PREFIX)
+
+
+async def group_view_descriptors(db: AsyncSession, group_id: Any) -> list[dict[str, Any]]:
+    """Every view the group's agents render, in render order; empty when the
+    group renders none."""
+    views = list(
+        (await db.execute(select(DNSView).where(DNSView.group_id == group_id))).scalars().all()
+    )
+    geo = await build_geo_steering(db, group_id)
+    if not views and not geo.active:
+        return []
+    return build_view_descriptors(sorted(views, key=lambda v: (v.order, v.name)), geo)
 
 
 async def zone_holding_views(db: AsyncSession, zone: DNSZone) -> list[dict[str, Any]]:
@@ -315,13 +390,9 @@ async def zone_holding_views(db: AsyncSession, zone: DNSZone) -> list[dict[str, 
     (:func:`~app.services.dns.pool_geo.views_rendering_zone`), so a view this
     names is one the agents serve the zone in.
     """
-    views = list(
-        (await db.execute(select(DNSView).where(DNSView.group_id == zone.group_id))).scalars().all()
-    )
-    geo = await build_geo_steering(db, zone.group_id)
-    if not views and not geo.active:
+    descs = await group_view_descriptors(db, zone.group_id)
+    if not descs:
         return []
-    descs = build_view_descriptors(sorted(views, key=lambda v: (v.order, v.name)), geo)
     scoped = set(
         (
             await db.execute(
@@ -377,20 +448,55 @@ async def resolve_view_transfer_key(db: AsyncSession, zone: DNSZone) -> tuple[Ts
     return view_transfer_key(legacy, view_name), view_name
 
 
-def _answered_badkey(exc: BaseException) -> bool:
+def answered_badkey(exc: BaseException) -> bool:
     """True when the server answered BADKEY — "I don't know that key".
 
     The one failure trying another key can change. The AXFR helper re-raises
     dnspython's ``PeerBadKey`` as a ``RuntimeError`` carrying it as the cause,
     so walk the chain rather than test the outer type.
     """
+    return _caused_by(exc, "PeerBadKey")
+
+
+def _answered_transfer_error(exc: BaseException) -> bool:
+    """True when the server answered the transfer with an error rcode
+    (REFUSED, NOTAUTH), which dnspython raises as ``TransferError``."""
+    return _caused_by(exc, "TransferError")
+
+
+def _caused_by(exc: BaseException, type_name: str) -> bool:
     seen: BaseException | None = exc
     for _ in range(8):
         if seen is None:
             return False
-        if type(seen).__name__ == "PeerBadKey":
+        if type(seen).__name__ == type_name:
             return True
         seen = seen.__cause__
+    return False
+
+
+async def server_knows_any_key(
+    driver: Any,
+    server: Any,
+    zone_name: str,
+    keys: Sequence[TsigKey],
+    **pull_kwargs: Any,
+) -> bool:
+    """Whether the server answers a transfer signed with any of ``keys`` with
+    something other than BADKEY: the transfer itself, or a refusal of it.
+
+    A failure that is neither (unreachable, a timeout) says nothing about the
+    key, and is raised.
+    """
+    for key in keys:
+        try:
+            await driver.pull_zone_records(server, zone_name, tsig=key, **pull_kwargs)
+        except Exception as exc:  # noqa: BLE001 — classified below, else re-raised
+            if answered_badkey(exc):
+                continue
+            if not _answered_transfer_error(exc):
+                raise
+        return True
     return False
 
 
@@ -480,6 +586,11 @@ async def pull_zone_records_signed(
     ``pull_kwargs`` go to every ``pull_zone_records`` call unchanged (the
     drift report's ``include_apex_ns``, #1857).
 
+    Under views the next key's answer is another view's copy, so a caller
+    that compares it goes through
+    :func:`~app.services.dns.view_expectation.read_first_view`, which refuses
+    it when the server does know the view keys (#6024).
+
     Moves to the next key only when the server answered BADKEY. That is how an
     agent that predates the per-view keys (#920) answers one — it never
     rendered the key — so falling back to the group key keeps such a server
@@ -499,10 +610,10 @@ async def pull_zone_records_signed(
             return await driver.pull_zone_records(server, zone_name, tsig=key, **pull_kwargs), key
         except Exception as exc:  # noqa: BLE001 — classified below, re-raised
             first = first or exc
-            if i == len(keys) - 1 or not _answered_badkey(exc):
+            if i == len(keys) - 1 or not answered_badkey(exc):
                 break
     assert first is not None  # keys is never empty at a call site
-    if view_name is not None and is_view_transfer_key(keys[0]) and _answered_badkey(first):
+    if view_name is not None and is_view_transfer_key(keys[0]) and answered_badkey(first):
         raise RuntimeError(
             f"{first} This zone is served from the DNS view {view_name!r}, and the "
             "server answers this way when a transfer matches none of its views: "
@@ -514,7 +625,9 @@ async def pull_zone_records_signed(
 
 __all__ = [
     "VIEW_TRANSFER_KEY_PREFIX",
+    "answered_badkey",
     "group_key_names",
+    "group_view_descriptors",
     "group_tsig_secret",
     "is_view_transfer_key",
     "legacy_group_key",
@@ -526,10 +639,12 @@ __all__ = [
     "resolve_group_transfer_key",
     "resolve_view_transfer_key",
     "rotate_group_tsig_key",
+    "server_knows_any_key",
     "set_group_tsig_secret",
     "transfer_needs_tsig",
     "transfer_view_name",
     "view_transfer_key",
+    "view_transfer_key_name",
 ]
 
 

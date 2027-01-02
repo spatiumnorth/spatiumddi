@@ -6,6 +6,7 @@ import { Modal } from "@/components/ui/modal";
 import { SwatchPicker } from "@/components/ui/swatch-picker";
 import { useFieldControl } from "@/components/ui/field";
 import { FormError } from "@/components/ui/form-error";
+import { spaceOptionLabel, useTenantNames } from "./space-label";
 
 // Dropdown + "+ New" shortcut used inside the integration-endpoint modals
 // (Proxmox / Kubernetes / Docker). Operators coming from a fresh install
@@ -31,6 +32,7 @@ export function IPSpacePicker({
     queryKey: ["spaces"],
     queryFn: () => ipamApi.listSpaces(),
   });
+  const tenantNames = useTenantNames();
   const [showCreate, setShowCreate] = useState(false);
   const fieldControl = useFieldControl();
 
@@ -51,7 +53,7 @@ export function IPSpacePicker({
           {isPending && value && <option value={value}>Loading…</option>}
           {spaces.map((s) => (
             <option key={s.id} value={s.id}>
-              {s.name}
+              {spaceOptionLabel(s, tenantNames, spaces)}
             </option>
           ))}
         </select>

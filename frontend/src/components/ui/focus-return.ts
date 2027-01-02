@@ -40,7 +40,7 @@ function repeatedUnit(from: Element): HTMLElement | null {
   if (row) return row;
   let a: HTMLElement | null = from.parentElement;
   for (let i = 0; a && i < 6; i++, a = a.parentElement) {
-    if (a.matches('main, body, [role="dialog"]')) return null;
+    if (a.matches('main, body, html, [role="dialog"]')) return null;
     const twin = (s: Element | null) =>
       !!s && s.tagName === a!.tagName && s.className === a!.className;
     if (twin(a.nextElementSibling) || twin(a.previousElementSibling)) return a;
@@ -82,7 +82,7 @@ export function captureSuccessors(
       const chain: HTMLElement[] = [];
       let a = from.parentElement;
       for (let i = 0; a && i < 8; i++, a = a.parentElement) {
-        if (a.matches('main, body, [role="dialog"]')) break;
+        if (a.matches('main, body, html, [role="dialog"]')) break;
         chain.push(a);
       }
       if (chain.length)

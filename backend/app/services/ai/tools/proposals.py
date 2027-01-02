@@ -4,7 +4,7 @@ A ``propose_*`` tool is the LLM-facing entry point for a write
 operation. It takes the operation's args, runs :func:`preview` to
 validate + describe the change, persists an
 :class:`AIOperationProposal` row, and returns a special tool-result
-payload the chat surface understands as a "render an Apply / Discard
+payload the chat surface understands as a "render an Approve / Reject
 card" signal.
 
 Crucially these tools never *apply* the mutation. Apply only runs
@@ -36,6 +36,8 @@ from app.services.ai.operations import (
     CreateDNSZoneArgs,
     CreateIPAddressArgs,
     CreateMulticastGroupArgs,
+    CreateSubnetHoldArgs,
+    ReprovisionLeaseArgs,
     RunNmapScanArgs,
     WakeHostArgs,
 )
@@ -44,7 +46,7 @@ from app.services.ai.tools.base import register_tool
 
 # The tool result shape the frontend pattern-matches on. Stable
 # contract — drawer.tsx looks for the ``kind == "proposal"`` key and
-# renders an Apply / Discard card with the proposal_id wired into a
+# renders an Approve / Reject card with the proposal_id wired into a
 # POST /apply / POST /discard call.
 def _proposal_result(proposal: AIOperationProposal, *, preview_text: str) -> dict[str, Any]:
     return {
@@ -57,7 +59,7 @@ def _proposal_result(proposal: AIOperationProposal, *, preview_text: str) -> dic
         # something appropriate to the operator.
         "instruction": (
             "A proposal has been prepared. Tell the operator they need "
-            "to review and click Apply to commit, or Discard to cancel."
+            "to review and click Approve to commit, or Reject to cancel."
         ),
     }
 
@@ -103,7 +105,7 @@ async def _persist_proposal(
     permission=("write", "subnet"),
     description=(
         "Prepare an IP-address allocation proposal. The operator must "
-        "explicitly click Apply (or you must call apply_proposal with "
+        "explicitly click Approve (or you must call apply_proposal with "
         "the returned proposal_id, which is not yet enabled) for the "
         "mutation to land. Returns a kind='proposal' payload — surface "
         "the preview to the operator and wait for their decision. "
@@ -131,7 +133,7 @@ async def propose_create_ip_address(
         db,
         user=user,
         operation="create_ip_address",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -146,7 +148,7 @@ async def propose_create_ip_address(
     description=(
         "Prepare a proposal to carve the next free child subnet of a "
         "given prefix length out of an IP block (e.g. 'allocate a /24 "
-        "from block X'). The operator must explicitly click Apply for "
+        "from block X'). The operator must explicitly click Approve for "
         "the subnet to be created. Returns a kind='proposal' payload — "
         "surface the previewed CIDR to the operator and wait for their "
         "decision. Never call this twice for the same request without "
@@ -173,7 +175,7 @@ async def propose_allocate_subnet(
         db,
         user=user,
         operation="allocate_subnet",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -188,7 +190,7 @@ async def propose_allocate_subnet(
     module="tools.nmap",
     description=(
         "Prepare an nmap scan proposal. The operator must explicitly "
-        "click Apply for the scan to actually run — nmap touches the "
+        "click Approve for the scan to actually run — nmap touches the "
         "network so silent execution is never appropriate. Use this "
         "for any operator question that requires *new* port / "
         "service / OS data; for *existing* scan history use "
@@ -218,7 +220,7 @@ async def propose_run_nmap_scan(
         db,
         user=user,
         operation="run_nmap_scan",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -232,7 +234,7 @@ async def propose_run_nmap_scan(
     permission=("read", "use_network_tools"),
     description=(
         "Prepare a Wake-on-LAN proposal for an IP. The operator must "
-        "click Apply to actually send the magic packet — WoL touches the "
+        "click Approve to actually send the magic packet — WoL touches the "
         "network. Resolve the IP first with find_ip and pass its id as "
         "address_id. Returns kind='proposal' — surface the preview and "
         "wait for the operator's decision."
@@ -256,7 +258,7 @@ async def propose_wake_host(db: AsyncSession, user: User, args: WakeHostArgs) ->
         db,
         user=user,
         operation="wake_host",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -302,7 +304,7 @@ async def _propose_via(
         db,
         user=user,
         operation=operation_name,
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -337,6 +339,30 @@ async def propose_create_address_set(
     db: AsyncSession, user: User, args: CreateAddressSetArgs
 ) -> dict[str, Any]:
     return await _propose_via(db=db, user=user, operation_name="create_address_set", args=args)
+
+
+# ── propose_subnet_hold (issue #4492) ─────────────────────────────────
+
+
+@register_tool(
+    name="propose_subnet_hold",
+    permission=("write", "subnet"),
+    description=(
+        "Prepare a proposal to hold a CIDR for a future project (reason + "
+        "optional expiry). Operator must click Approve in the chat drawer. "
+        "Creates no subnet, placeholder addresses, reverse zone or DHCP; "
+        "subnet creation refuses the space until the hold is released. "
+        "Returns a kind='proposal' card; never call twice for the same change."
+    ),
+    args_model=CreateSubnetHoldArgs,
+    writes=False,
+    category="ipam",
+    default_enabled=True,
+)
+async def propose_subnet_hold(
+    db: AsyncSession, user: User, args: CreateSubnetHoldArgs
+) -> dict[str, Any]:
+    return await _propose_via(db=db, user=user, operation_name="create_subnet_hold", args=args)
 
 
 # ── propose_create_dns_record ─────────────────────────────────────────
@@ -466,7 +492,9 @@ async def propose_allocate_multicast_group(
         "click Approve to apply — the reservation propagates to the "
         "Kea / Windows DHCP backend. Pass scope_id (UUID), ip_address "
         "(must lie inside the scope), mac_address; hostname + "
-        "description are optional. Use when the operator says 'pin "
+        "description are optional. A hostname another address already uses is "
+        "refused unless force=true, which you set only when the operator says "
+        "two addresses should share the name. Use when the operator says 'pin "
         "11:22:33:44:55:66 to 10.0.0.7 in the corp scope'."
     ),
     args_model=CreateDHCPStaticArgs,
@@ -479,6 +507,54 @@ async def propose_create_dhcp_static(
     db: AsyncSession, user: User, args: CreateDHCPStaticArgs
 ) -> dict[str, Any]:
     return await _propose_via(db=db, user=user, operation_name="create_dhcp_static", args=args)
+
+
+# ── propose_reprovision_lease (#1287) ─────────────────────────────────
+
+
+@register_tool(
+    name="propose_reprovision_lease",
+    # Superadmin, like the REST commit and the operation's apply step.
+    permission="superadmin",
+    description=(
+        "Prepare a proposal to move a device with a dynamic DHCPv4 lease (Kea) "
+        "to a static address: a reservation for its MAC, A + PTR under the new "
+        "name, and the old lease, its IPAM mirror and DNS removed. Pass lease_id; "
+        "target_ip and hostname are optional (default: first free address in the "
+        "scope's reserved pools, and the lease's hostname). Run "
+        "preview_reprovision_lease first if the operator wants to see the plan. "
+        "The operator must click Approve."
+    ),
+    args_model=ReprovisionLeaseArgs,
+    writes=False,
+    category="dhcp",
+    # Off by default (non-negotiable #13): it removes the lease from every
+    # Kea server in the group and drops DNS records, like its neighbour
+    # propose_create_dhcp_static. preview_reprovision_lease stays on.
+    default_enabled=False,
+    module="core.dhcp",
+)
+async def propose_reprovision_lease(
+    db: AsyncSession, user: User, args: ReprovisionLeaseArgs
+) -> dict[str, Any]:
+    # Pin the picked address into the proposal, so Apply moves the device to
+    # the address the operator approved — not whatever is first free later.
+    if not args.target_ip:
+        from uuid import UUID  # noqa: PLC0415
+
+        from app.services.dhcp.reprovision import (  # noqa: PLC0415
+            ReprovisionError,
+            preview_reprovision,
+        )
+
+        try:
+            plan = await preview_reprovision(db, UUID(args.lease_id), hostname=args.hostname)
+        except ValueError:
+            return {"error": f"Invalid lease id {args.lease_id!r}"}
+        except ReprovisionError as exc:
+            return {"error": exc.detail, "status": exc.status_code}
+        args = args.model_copy(update={"target_ip": plan.target_ip})
+    return await _propose_via(db=db, user=user, operation_name="reprovision_lease", args=args)
 
 
 # ── propose_create_alert_rule ─────────────────────────────────────────
@@ -543,6 +619,7 @@ async def propose_archive_session(
 # surface.
 
 from app.services.ai.operations_writes import (  # noqa: E402
+    CloneConformityPolicyArgs,
     CommitDHCPImportArgs,
     CommitDNSImportArgs,
     CommitNetboxImportArgs,
@@ -552,6 +629,7 @@ from app.services.ai.operations_writes import (  # noqa: E402
     CreateWebhookArgs,
     DeleteMulticastDomainArgs,
     EvaluateConformityPolicyArgs,
+    PopulateIpamFromDnsArgs,
     SignZoneDNSSECArgs,
     TestWebhookArgs,
     UnsignZoneDNSSECArgs,
@@ -610,6 +688,27 @@ async def propose_update_conformity_policy(
     return await _propose_via(
         db=db, user=user, operation_name="update_conformity_policy", args=args
     )
+
+
+@register_tool(
+    name="propose_clone_conformity_policy",
+    permission=("admin", "conformity"),
+    description=(
+        "Prepare a copy of a conformity policy (typically a built-in one) "
+        "as an editable, disabled custom policy. Pass policy_id and an "
+        "optional name; then use propose_update_conformity_policy to change "
+        "the copy. Operator clicks Approve."
+    ),
+    args_model=CloneConformityPolicyArgs,
+    writes=False,
+    category="compliance",
+    default_enabled=False,
+    module="compliance.conformity",
+)
+async def propose_clone_conformity_policy(
+    db: AsyncSession, user: User, args: CloneConformityPolicyArgs
+) -> dict[str, Any]:
+    return await _propose_via(db=db, user=user, operation_name="clone_conformity_policy", args=args)
 
 
 @register_tool(
@@ -726,8 +825,9 @@ async def propose_sign_zone_dnssec(
     permission=("write", "dns_zone"),
     description=(
         "Prepare a DNSSEC-unsign proposal. Pass group_id + zone_id. "
-        "Clears keys + DS; validating resolvers SERVFAIL until the "
-        "parent DS is removed. Operator clicks Approve."
+        "Clears keys + DS. The DS record at the parent (registrar) has to be "
+        "removed, and its TTL run out, BEFORE this is approved, or validating "
+        "resolvers answer SERVFAIL. Operator clicks Approve."
     ),
     args_model=UnsignZoneDNSSECArgs,
     writes=False,
@@ -968,6 +1068,31 @@ async def propose_commit_phpipam_import(
     db: AsyncSession, user: User, args: CommitPhpipamImportArgs
 ) -> dict[str, Any]:
     return await _propose_via(db=db, user=user, operation_name="commit_phpipam_import", args=args)
+
+
+# ── Populate IPAM from existing DNS records (#2251) ──────────────────
+
+
+@register_tool(
+    name="propose_populate_ipam_from_dns",
+    permission=("write", "subnet"),
+    description=(
+        "Prepare a 'populate IPAM from DNS' proposal: create IPAM addresses from A / AAAA "
+        "records that already exist in DNS and link them to those records. Writes NO DNS. "
+        "Pass exactly one of space_id / block_id / subnet_id, optional zone_ids, status "
+        "(allocated / reserved / deprecated) and dynamic_action (skip / dhcp / static). "
+        "Run preview_populate_ipam_from_dns first; conflicts need the UI to resolve. "
+        "The operator clicks Approve to commit. A bulk write, so off by default."
+    ),
+    args_model=PopulateIpamFromDnsArgs,
+    writes=False,
+    category="ipam",
+    default_enabled=False,
+)
+async def propose_populate_ipam_from_dns(
+    db: AsyncSession, user: User, args: PopulateIpamFromDnsArgs
+) -> dict[str, Any]:
+    return await _propose_via(db=db, user=user, operation_name="populate_ipam_from_dns", args=args)
 
 
 # ── New-device watch proposals (issue #459) ──────────────────────────────────

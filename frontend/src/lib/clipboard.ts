@@ -57,10 +57,21 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   ta.style.boxShadow = "none";
   ta.style.background = "transparent";
   ta.style.opacity = "0";
-  document.body.appendChild(ta);
+  // A modal Radix menu / dialog traps focus: a textarea appended to
+  // <body> never keeps it, and execCommand("copy") then copies nothing
+  // yet returns true (#5471). Mount it inside the focus trap instead.
+  const prev = document.activeElement as HTMLElement | null;
+  const host =
+    prev?.closest<HTMLElement>('[role="menu"], [role="dialog"]') ??
+    document.body;
+  host.appendChild(ta);
   try {
+    ta.focus();
     ta.select();
     ta.setSelectionRange(0, text.length);
+    // If focus did not land on the textarea the copy would silently
+    // grab the wrong selection, so report failure instead.
+    if (document.activeElement !== ta) return false;
     // execCommand is deprecated but the only option on insecure
     // origins; eslint complaint silenced where it's called.
     const ok = document.execCommand("copy");
@@ -68,8 +79,22 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   } catch {
     return false;
   } finally {
-    document.body.removeChild(ta);
+    host.removeChild(ta);
+    if (prev && typeof prev.focus === "function") prev.focus();
   }
+}
+
+type CopyFailedListener = (text: string) => void;
+
+const copyFailedListeners = new Set<CopyFailedListener>();
+
+/** Subscribe to `copyOrAlert` failures; returns the unsubscribe function. The
+ *  app's one `CopyFailedDialog` is the subscriber. */
+export function onCopyFailed(listener: CopyFailedListener): () => void {
+  copyFailedListeners.add(listener);
+  return () => {
+    copyFailedListeners.delete(listener);
+  };
 }
 
 /**
@@ -79,10 +104,6 @@ export async function copyToClipboard(text: string): Promise<boolean> {
  */
 export async function copyOrAlert(text: string): Promise<boolean> {
   const ok = await copyToClipboard(text);
-  if (!ok && typeof window !== "undefined") {
-    window.alert(
-      "Copy to clipboard failed. Select the text and copy it manually.",
-    );
-  }
+  if (!ok) copyFailedListeners.forEach((listener) => listener(text));
   return ok;
 }

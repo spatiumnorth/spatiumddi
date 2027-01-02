@@ -25,6 +25,9 @@ tree may have changed between preview and commit):
 6. **Block resize: children must still fit.** Mathematically redundant
    (old ⊂ new ⇒ children ⊂ new) but re-checked as a belt-and-braces.
 7. **Space immutable.** ``space_id`` never changes during a resize.
+8. **No DHCP overlap in a server group** (subnets). The new CIDR may not
+   overlap another active scope of a group an active scope of this subnet is
+   in, in any IP space (#844, #7270).
 
 Side-effects committed atomically with the CIDR change:
 
@@ -41,9 +44,10 @@ Side-effects committed atomically with the CIDR change:
 * Re-create default-named placeholder rows at the **new** boundaries.
 * Call ``ensure_reverse_zones_for_subnet`` so any new reverse-zone
   coverage is backfilled — this is idempotent if the zone already exists.
-* Bump the DHCP ``config_etag`` + enqueue an ``apply_config`` op for any
-  agent-based DHCP server that serves a scope on this subnet. Agentless
-  (Windows DHCP read-only) drivers are skipped — they have no write path.
+* Wake every agent-based DHCP server that serves a scope on this subnet so
+  its long-poll picks up the shifted bundle ETag (no ``apply_config`` op:
+  #5627). Agentless (Windows DHCP) drivers are skipped — they poll for no
+  bundle.
 * Update block utilization rollups.
 
 Concurrency:
@@ -83,7 +87,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.agent_wake import collect_wake, dhcp_server_channel
 from app.drivers.dhcp import is_agentless
 from app.models.dhcp import (
-    DHCPConfigOp,
     DHCPLease,
     DHCPPool,
     DHCPScope,
@@ -92,7 +95,8 @@ from app.models.dhcp import (
 )
 from app.models.dns import DNSRecord
 from app.models.ipam import IPAddress, IPBlock, Subnet
-from app.services.dhcp.config_bundle import build_config_bundle
+from app.services.dhcp.scope_overlap import resize_overlap_refusals
+from app.services.ipam.holds import hold_conflicts
 from app.services.ipam.subnet_boundary import (
     boundary_addresses,
     boundary_host_conflicts,
@@ -100,10 +104,12 @@ from app.services.ipam.subnet_boundary import (
 )
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
+    address_delete_audit,
     find_untouched_gateway_row,
     gateway_target_problem,
     registry_referenced_ip_ids,
 )
+from app.services.lock_order import lock_ipam_spaces
 
 logger = structlog.get_logger(__name__)
 
@@ -293,6 +299,30 @@ async def _try_advisory_lock(db: AsyncSession, resource_id: uuid.UUID, namespace
 # ── Shared validation ────────────────────────────────────────────────────────
 
 
+def _smaller_size_advice(old_net: IPNetwork, new_net: IPNetwork, what: str) -> str:
+    """What to do instead of a shrink: the way that keeps what is there (#7397).
+
+    Split (``subnet_split``) divides a subnet's own range, down to a /30 (IPv6:
+    /126). A block has none, and a delete takes everything under it.
+    """
+    if what == "block":
+        return (
+            "A block cannot be split, and deleting it takes every block and subnet "
+            "in it, with their addresses, DNS records and DHCP reservations."
+        )
+    deepest = 30 if old_net.version == 4 else 126
+    if new_net.prefixlen <= deepest and new_net.subnet_of(old_net):  # type: ignore[arg-type]
+        return (
+            f"To get a smaller subnet and keep what is in it, use Tools → Split… into "
+            f"/{new_net.prefixlen} parts, then delete the parts you do not need. Split's "
+            "preview names anything that is in the way."
+        )
+    return (
+        f"Split cannot make {new_net} out of {old_net}. Deleting the subnet takes its "
+        "addresses, DNS records and DHCP reservations with it."
+    )
+
+
 def _validate_grow(old_net: IPNetwork, new_net: IPNetwork, *, _what: str = "subnet") -> None:
     if isinstance(old_net, ipaddress.IPv4Network) != isinstance(new_net, ipaddress.IPv4Network):
         raise ResizeError(
@@ -301,12 +331,13 @@ def _validate_grow(old_net: IPNetwork, new_net: IPNetwork, *, _what: str = "subn
             status_code=422,
         )
     if new_net.prefixlen >= old_net.prefixlen:
-        raise ResizeError(
+        detail = (
             "Resize is grow-only — the new CIDR must have a smaller prefix "
-            f"length (shorter mask) than the current /{old_net.prefixlen}. "
-            f"To reduce a {_what}, delete it and recreate at the smaller size.",
-            status_code=422,
+            f"length (shorter mask) than the current /{old_net.prefixlen}."
         )
+        if new_net.prefixlen > old_net.prefixlen:
+            detail += f" {_smaller_size_advice(old_net, new_net, _what)}"
+        raise ResizeError(detail, status_code=422)
     if not old_net.subnet_of(new_net):  # type: ignore[arg-type]
         raise ResizeError(
             f"{old_net} is not contained within {new_net} — resize only grows; "
@@ -403,14 +434,24 @@ async def _overlap_conflicts_space_blocks_for_subnet(
     it; those are supplied in ``exclude_block_ids`` and filtered out.
     Anything else (cousins, nested children of ancestors) is a true conflict
     — the subnet would claim address space already attributed to a block.
+
+    Except a block around the subnet's own one that is not its ancestor: an
+    integration used to leave its private block beside the blocks inside it
+    (#7324). It held the subnet's whole range before, and holds it after.
     """
     q = (
-        "SELECT id, network FROM ip_block "
-        "WHERE space_id = CAST(:space_id AS uuid) "
-        "AND network && CAST(:network AS cidr) "
-        "AND deleted_at IS NULL"  # raw SQL skips the ORM soft-delete filter (#490)
+        "SELECT b.id, b.network FROM ip_block b "
+        "WHERE b.space_id = CAST(:space_id AS uuid) "
+        "AND b.network && CAST(:network AS cidr) "
+        "AND b.deleted_at IS NULL "  # raw SQL skips the ORM soft-delete filter (#490)
+        "AND NOT EXISTS (SELECT 1 FROM ip_block own "
+        "WHERE own.id = ANY(CAST(:own AS uuid[])) AND own.network <<= b.network)"
     )
-    params: dict[str, Any] = {"space_id": str(space_id), "network": new_cidr}
+    params: dict[str, Any] = {
+        "space_id": str(space_id),
+        "network": new_cidr,
+        "own": [str(block_id) for block_id in exclude_block_ids],
+    }
     rows = (await db.execute(text(q), params)).fetchall()
     conflicts: list[ResizeConflict] = []
     for row in rows:
@@ -453,11 +494,15 @@ async def _overlap_conflicts_space_blocks(
     refused every nested block's growth with its own parent named as the
     obstacle. Whether the new CIDR still fits inside the parent is
     ``_parent_containment_conflicts_block``'s question, asked on its own.
+
+    So is any other block around the whole new CIDR: it stood around the
+    block before as well (#7324, see the check for a subnet above).
     """
     q = (
         "SELECT id, network FROM ip_block "
         "WHERE space_id = CAST(:space_id AS uuid) "
         "AND network && CAST(:network AS cidr) "
+        "AND NOT network >> CAST(:network AS cidr) "
         "AND deleted_at IS NULL"  # raw SQL skips the ORM soft-delete filter (#490)
     )
     params: dict[str, Any] = {"space_id": str(space_id), "network": new_cidr}
@@ -668,6 +713,7 @@ async def preview_subnet_resize(
     new_cidr: str,
     *,
     move_gateway_to_first_usable: bool = False,
+    current_user: Any | None = None,
 ) -> SubnetResizePreview:
     """Compute the blast radius of resizing ``subnet`` to ``new_cidr``.
 
@@ -758,7 +804,17 @@ async def preview_subnet_resize(
                 exclude_block_ids=ancestor_block_ids,
             )
         )
+        conflicts.extend(
+            ResizeConflict(type="subnet_hold", detail=d)
+            for d in await hold_conflicts(db, subnet.space_id, canonical_new)
+        )
         conflicts.extend(await _parent_containment_conflicts_subnet(db, subnet, new_net))
+        conflicts.extend(
+            ResizeConflict(type="dhcp_scope_overlap", detail=d)
+            for d in await resize_overlap_refusals(
+                db, [subnet.id], canonical_new, user=current_user
+            )
+        )
         conflicts.extend(
             ResizeConflict(
                 type="host_on_new_boundary", detail=d.replace(" first.", " before resizing.")
@@ -838,11 +894,10 @@ async def preview_subnet_resize(
 
     active_leases = 0
     if scope_ids:
+        # An HA pair reports each lease once per member (#6889).
         active_leases = (
             await db.scalar(
-                select(func.count())
-                .select_from(DHCPLease)
-                .where(
+                select(func.count(func.distinct(DHCPLease.ip_address))).where(
                     DHCPLease.scope_id.in_(scope_ids),
                     DHCPLease.state == "active",
                 )
@@ -1150,7 +1205,7 @@ async def commit_subnet_resize(
     5. Re-create default-named placeholder rows at the new boundaries.
     6. ``ensure_reverse_zones_for_subnet`` — idempotent backfill.
     7. Bump DHCP config bundles on any agent-based server serving a scope
-       on this subnet. Skip agentless (Windows DHCP read-only) drivers.
+       on this subnet. Skip agentless (Windows DHCP) drivers.
     8. Update block utilization rollup.
     """
     # Lazy import to avoid the router → service → router cycle.
@@ -1165,6 +1220,8 @@ async def commit_subnet_resize(
             "Another operation is already in progress for this subnet. " "Retry once it completes.",
             status_code=423,
         )
+    # #6273 — the wider range is checked and written under the space's lock.
+    await lock_ipam_spaces(db, [subnet.space_id])
 
     old_net = _parse_cidr(str(subnet.network), label="subnet")
     new_net = _parse_cidr(new_cidr, label="new CIDR")
@@ -1205,6 +1262,12 @@ async def commit_subnet_resize(
             + "; ".join(c.detail for c in overlap),
             status_code=409,
         )
+    held = await hold_conflicts(db, subnet.space_id, canonical_new)
+    if held:
+        raise ResizeError(
+            "New CIDR overlaps a held CIDR in the same space: " + "; ".join(held),
+            status_code=409,
+        )
     # Sibling/cousin BLOCK overlap — a subnet resize must not silently
     # swallow a block in the same space. Ancestors of the subject subnet
     # (its parent, grandparent, …) legitimately contain it and are
@@ -1225,6 +1288,9 @@ async def commit_subnet_resize(
     parent_conflicts = await _parent_containment_conflicts_subnet(db, subnet, new_net)
     if parent_conflicts:
         raise ResizeError(parent_conflicts[0].detail, status_code=422)
+    unserved = await resize_overlap_refusals(db, [subnet.id], canonical_new, user=current_user)
+    if unserved:
+        raise ResizeError(" ".join(unserved), status_code=409)
     # Only a boundary the resize moves onto a host is refused: a host already
     # on the old network address (skip_auto_addresses, or an IPv6 subnet from
     # before #506) stays where it was when the network address does not move.
@@ -1277,8 +1343,11 @@ async def commit_subnet_resize(
     _registry_kept = await registry_referenced_ip_ids(db, [r.id for r in default_named])
     default_named = [r for r in default_named if r.id not in _registry_kept]
     placeholders_deleted = 0
+    # #6149 — added once every zone write is done (#3503).
+    removed_address_audits: list[Any] = []
     if replace_default_placeholders:
         for row in default_named:
+            removed_address_audits.append(address_delete_audit(current_user, row))
             await db.delete(row)
             placeholders_deleted += 1
         await db.flush()
@@ -1326,6 +1395,7 @@ async def commit_subnet_resize(
                 # move does (#3709): a bare delete leaves the PTR served.
                 # The sync takes the zones it writes in id order (#3617).
                 await _sync_dns_record(db, old_row, subnet, action="delete")
+                removed_address_audits.append(address_delete_audit(current_user, old_row))
                 await db.delete(old_row)
         # None when a reserved row already holds the address: kept as the
         # gateway's. An available row is taken over (#3709).
@@ -1361,6 +1431,8 @@ async def commit_subnet_resize(
 
     # 6. Notify agent-based DHCP servers with a scope on this subnet.
     dhcp_servers_notified = await _bump_dhcp_bundles_for_subnet(db, subnet.id)
+
+    db.add_all(removed_address_audits)
 
     summary = [
         f"Grew {canonical_old} → {canonical_new}",
@@ -1405,10 +1477,10 @@ async def commit_subnet_resize(
 
 
 async def _bump_dhcp_bundles_for_subnet(db: AsyncSession, subnet_id: uuid.UUID) -> int:
-    """Rebuild the DHCP ConfigBundle for every agent-based server whose
-    group has a scope targeting this subnet, and enqueue an
-    ``apply_config`` op if one isn't already pending. Returns the number
-    of servers notified.
+    """Wake every agent-based DHCP server whose group has a scope targeting
+    this subnet. Returns the number of servers woken. No ``apply_config`` op is queued (#5627): the shifted bundle ETag
+    already makes the agent's long-poll answer, and a pending op would keep it
+    answering, re-applying the unchanged config, until the next heartbeat ack.
 
     Under the group-centric model, one scope change cascades to every
     member of the scope's group — all peers render the same config.
@@ -1430,29 +1502,9 @@ async def _bump_dhcp_bundles_for_subnet(db: AsyncSession, subnet_id: uuid.UUID) 
     for server in servers:
         if server is None or server.id in seen:
             continue
-        # Agentless (Windows DHCP read-only) has no write path — skip.
+        # Agentless (Windows DHCP) servers poll for no bundle — skip.
         if is_agentless(server.driver):
             continue
-        bundle = await build_config_bundle(db, server)
-        server.config_etag = bundle.etag
-        existing = (
-            await db.execute(
-                select(DHCPConfigOp).where(
-                    DHCPConfigOp.server_id == server.id,
-                    DHCPConfigOp.op_type == "apply_config",
-                    DHCPConfigOp.status == "pending",
-                )
-            )
-        ).scalar_one_or_none()
-        if existing is None:
-            db.add(
-                DHCPConfigOp(
-                    server_id=server.id,
-                    op_type="apply_config",
-                    payload={"etag": bundle.etag, "reason": "subnet_resize"},
-                    status="pending",
-                )
-            )
         collect_wake(dhcp_server_channel(server.id))
         seen.add(server.id)
     return len(seen)
@@ -1485,6 +1537,8 @@ async def commit_block_resize(
             "Another operation is already in progress for this block. " "Retry once it completes.",
             status_code=423,
         )
+    # #6273 — the wider range is checked and written under the space's lock.
+    await lock_ipam_spaces(db, [block.space_id])
 
     old_net = _parse_cidr(str(block.network), label="block")
     new_net = _parse_cidr(new_cidr, label="new CIDR")

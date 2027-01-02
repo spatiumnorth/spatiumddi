@@ -1,12 +1,15 @@
 import {
   useCallback,
   useEffect,
+  useId,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type RefObject,
 } from "react";
+import { ChevronDown } from "lucide-react";
 
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { cn } from "@/lib/utils";
@@ -106,6 +109,67 @@ export function useResizableWidth(storageKey: string, defaultWidth: number) {
   };
 }
 
+/**
+ * Phone-width state for a pane (#6063, #6207). Below `md`, where the main
+ * sidebar becomes a drawer, the pane folds away behind a button above the
+ * detail pane. From `md` up `narrow` is false and nothing here has an effect.
+ *
+ * The page calls `pick()` when an item is chosen in the pane, gives the pane
+ * `fold={fold}`, spreads `detailProps` on the detail pane beside it and adds
+ * `detailClassName` to its classes.
+ */
+export function useFoldingPane(
+  /** Accessible name of the current item, or null with nothing selected. */
+  current: string | null,
+  /** Where focus goes after a pick; the detail pane itself by default. */
+  focusRef?: RefObject<HTMLElement | null>,
+) {
+  // The exact complement of Tailwind's `md`, and false where there is no
+  // `matchMedia`, so the wide layout is the fallback.
+  const narrow = useMediaQuery("not all and (min-width: 768px)");
+  const [open, setOpen] = useState(false);
+  const detailRef = useRef<HTMLDivElement>(null);
+  const focusDetail = useRef(false);
+  useEffect(() => {
+    // After a pick from the folded pane: the detail pane is showing again,
+    // so move focus there.
+    if (open || !focusDetail.current) return;
+    focusDetail.current = false;
+    (focusRef ?? detailRef).current?.focus();
+  }, [open, focusRef]);
+
+  const covering = narrow && open;
+  return {
+    narrow,
+    open,
+    setOpen,
+    current,
+    pick() {
+      // Not open: the item was chosen elsewhere, so leave focus alone.
+      if (!covering) return;
+      focusDetail.current = true;
+      setOpen(false);
+    },
+    detailProps: {
+      ref: detailRef,
+      tabIndex: narrow ? -1 : undefined,
+      // Named after the item, so the focus moved there after a pick says
+      // where it landed.
+      role: narrow && current ? "region" : undefined,
+      "aria-label": narrow ? (current ?? undefined) : undefined,
+      // Hidden rather than unmounted under the open pane, so unsaved input
+      // survives.
+      hidden: covering,
+    },
+    detailClassName: cn(
+      narrow && "min-h-0 min-w-0 focus:outline-none",
+      covering && "hidden",
+    ),
+  };
+}
+
+export type FoldingPane = ReturnType<typeof useFoldingPane>;
+
 interface ResizablePaneProps {
   /** Unique per page; the localStorage key suffix. */
   storageKey: string;
@@ -116,13 +180,19 @@ interface ResizablePaneProps {
   /** Classes for the pane itself (border, background, overflow, flex). */
   className?: string;
   as?: "div" | "aside";
+  /** Folds the pane away below `md`; from `useFoldingPane`. */
+  fold?: FoldingPane;
+  /** With `fold`: what the toggle button calls the current item. */
+  foldName?: string;
+  /** Top of the pane. Below `md` it stays above the toggle button. */
+  header?: ReactNode;
   children: ReactNode;
 }
 
 /**
- * A left-hand tree pane with a draggable right edge. Below `md` (where these
- * pages keep their fixed-width layout) the pane renders at `defaultWidth`
- * with no handle, exactly as before.
+ * A left-hand tree pane with a draggable right edge. Below `md` there is no
+ * handle: with `fold` the pane takes the full width and opens from a button,
+ * without it the pane renders at `defaultWidth`.
  */
 export function ResizablePane({
   storageKey,
@@ -130,6 +200,9 @@ export function ResizablePane({
   label,
   className,
   as: Tag = "div",
+  fold,
+  foldName,
+  header,
   children,
 }: ResizablePaneProps) {
   const isDesktop = useMediaQuery("(min-width: 768px)");
@@ -205,16 +278,73 @@ export function ResizablePane({
     setWidth(next);
   }
 
+  const contentId = useId();
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const folding = fold?.narrow ? fold : null;
+
+  function onFoldKeyDown(e: ReactKeyboardEvent<HTMLDivElement>) {
+    if (e.key !== "Escape" || !folding?.open || e.defaultPrevented) return;
+    // A dialog or menu opened from the pane is portalled out of it, but its
+    // events still bubble through here; its Escape is its own.
+    if (!e.currentTarget.contains(e.target as Node)) return;
+    e.preventDefault();
+    folding.setOpen(false);
+    toggleRef.current?.focus();
+  }
+
   // One element tree at every width, so crossing `md` does not remount the
-  // pane's children (and drop their expand / scroll state). Below `md` the
-  // pane is its old fixed width with no handle.
+  // pane's children (and drop their expand / scroll state).
   return (
     <div
-      className="flex flex-shrink-0"
-      style={{ width: isDesktop ? width : defaultWidth }}
+      className={cn(
+        "flex flex-shrink-0",
+        folding && "flex-col border-b bg-card",
+        folding?.open && "min-h-0 flex-1 flex-shrink",
+      )}
+      style={folding ? undefined : { width: isDesktop ? width : defaultWidth }}
+      onKeyDown={folding ? onFoldKeyDown : undefined}
     >
-      <Tag className={cn("min-w-0 flex-1", className)}>{children}</Tag>
-      {isDesktop && (
+      {folding && header}
+      {folding && (
+        <div className={cn("px-4 py-2", folding.open && "border-b")}>
+          <button
+            ref={toggleRef}
+            type="button"
+            aria-expanded={folding.open}
+            aria-controls={contentId}
+            onClick={() => folding.setOpen(!folding.open)}
+            className="flex w-full items-center gap-2 rounded-md border bg-background px-3 py-2 text-left text-sm hover:bg-accent"
+          >
+            <span className="min-w-0 flex-1 break-words">
+              <span className="text-muted-foreground">{foldName}:</span>{" "}
+              <span className="font-medium">
+                {folding.current ?? "none selected"}
+              </span>
+            </span>
+            <ChevronDown
+              className={cn(
+                "h-4 w-4 flex-shrink-0",
+                folding.open && "rotate-180",
+              )}
+              aria-hidden="true"
+            />
+          </button>
+        </div>
+      )}
+      <Tag
+        id={fold ? contentId : undefined}
+        hidden={folding ? !folding.open : undefined}
+        className={cn(
+          "min-w-0 flex-1",
+          className,
+          folding && "min-h-0 border-r-0",
+          folding && !folding.open && "hidden",
+        )}
+      >
+        {!folding && header}
+        {children}
+      </Tag>
+      {!folding && isDesktop && (
         // In flow beside the pane's border rather than overlapping it, so the
         // grab strip never covers the tree's scrollbar or the detail pane.
         <div

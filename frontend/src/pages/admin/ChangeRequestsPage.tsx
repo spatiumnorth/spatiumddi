@@ -21,6 +21,8 @@
  * + backend ``require_module`` both gate it).
  */
 
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useState } from "react";
 import {
   useInfiniteQuery,
@@ -59,6 +61,7 @@ import {
 import { featureModulesApi } from "@/lib/api";
 import { plainText } from "@/lib/requestWords";
 import { usePermissions } from "@/hooks/usePermissions";
+import { breakLongWords } from "@/lib/longWords";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { FreshEdit } from "@/components/FreshEdit";
@@ -141,8 +144,25 @@ function stateBadge(state: ChangeRequestState): StateMeta {
   }
 }
 
-function StateChip({ state }: { state: ChangeRequestState }) {
-  const { label, className, Icon } = stateBadge(state);
+// An approved request whose change was not carried out is "executed" to the
+// server (#7424); it must not read as done.
+const NOT_CARRIED_OUT: StateMeta = {
+  label: "not carried out",
+  className:
+    "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30",
+  Icon: AlertTriangle,
+};
+
+function StateChip({
+  state,
+  notMade,
+}: {
+  state: ChangeRequestState;
+  notMade?: string | null;
+}) {
+  const { label, className, Icon } = notMade
+    ? NOT_CARRIED_OUT
+    : stateBadge(state);
   return (
     <span
       className={cn(
@@ -199,7 +219,9 @@ function DecisionModal({
   const [note, setNote] = useState("");
   const [confirmed, setConfirmed] = useState(mode === "reject");
   const [error, setError] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
+  // The approval went through but the request cannot be decided again: it
+  // failed (#5140) or its change was not made (#7424).
+  const [settled, setSettled] = useState(false);
 
   const mutation = useMutation({
     mutationFn: () =>
@@ -220,7 +242,14 @@ function DecisionModal({
             /[.!?]$/.test(reason) ? "" : "."
           } The request is now marked failed.`,
         );
-        setFailed(true);
+        setSettled(true);
+        return;
+      }
+      if (mode === "approve" && done.not_made) {
+        setError(
+          `Approved, but the change was not made: ${plainText(done.not_made)}.`,
+        );
+        setSettled(true);
         return;
       }
       onClose();
@@ -233,6 +262,29 @@ function DecisionModal({
       setError(message);
     },
   });
+
+  // What approving does NOW (#5657): the single GET re-runs the preview, so a
+  // row whose target is gone reads as refused, with the reason. Hold Approve
+  // until it answers; Reject stays (as the Requests dialog does, #5141).
+  const recheck = useQuery({
+    queryKey: ["change-request-recheck", cr.id],
+    queryFn: () => changeRequestsApi.get(cr.id),
+    enabled: mode === "approve" && cr.state === "pending",
+    staleTime: 0,
+    gcTime: 0,
+  });
+  const rechecking = mode === "approve" && recheck.isLoading;
+  const refusal =
+    mode === "approve" &&
+    recheck.data &&
+    recheck.data.state === "pending" &&
+    !recheck.data.can_approve
+      ? (recheck.data.approve_blocked_reason ?? "You cannot approve this")
+      : null;
+  const noop =
+    mode === "approve" && recheck.data?.state === "pending"
+      ? recheck.data.approve_noop_reason
+      : null;
 
   const title =
     mode === "approve" ? "Approve change request" : "Reject change request";
@@ -298,16 +350,47 @@ function DecisionModal({
           </label>
         )}
 
+        {rechecking && (
+          <p className="text-xs text-muted-foreground">
+            Checking what approving does now…
+          </p>
+        )}
+        {refusal && (
+          <p
+            role="alert"
+            className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-600 dark:text-rose-400"
+          >
+            This can no longer be approved: {plainText(refusal)} Reject it; the
+            requester can cancel it and submit it again.
+          </p>
+        )}
+
+        {!settled && !refusal && noop && (
+          <p
+            role="alert"
+            className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-600 dark:text-amber-400"
+          >
+            Approving will change nothing: {plainText(noop)}. It only closes the
+            request.
+          </p>
+        )}
+
         {error && <FormError>{error}</FormError>}
 
         <div className="flex justify-end gap-2">
           <HeaderButton variant="secondary" onClick={onClose}>
-            {failed ? "Close" : "Cancel"}
+            {settled ? "Close" : "Cancel"}
           </HeaderButton>
           <HeaderButton
             variant={mode === "approve" ? "primary" : "destructive"}
             icon={mode === "approve" ? Check : ThumbsDown}
-            disabled={!confirmed || mutation.isPending || failed}
+            disabled={
+              !confirmed ||
+              mutation.isPending ||
+              settled ||
+              rechecking ||
+              refusal !== null
+            }
             onClick={() => {
               setError(null);
               mutation.mutate();
@@ -356,7 +439,17 @@ function RequestRow({
     gcTime: 0,
   });
   const checking = needsDriftCheck && drift.isPending;
+  // The check itself failed (a 5xx, a dropped connection): say so and hold
+  // Approve rather than offer it as if the scope still matched (#5642).
+  const checkFailed = needsDriftCheck && drift.isError;
   const driftReason = drift.data?.approve_blocked_reason ?? "";
+  // Any other refusal the row's own read reports (#5657): the target is gone.
+  const otherRefusal =
+    drift.data && !drift.data.can_approve && drift.data.state === "pending"
+      ? driftReason.startsWith(SCOPE_CHANGED_PREFIX)
+        ? ""
+        : driftReason || "You cannot approve this"
+      : "";
   const scopeChanged =
     scopeChangedHere ||
     (cr.approve_blocked_reason ?? "").startsWith(SCOPE_CHANGED_PREFIX) ||
@@ -364,17 +457,58 @@ function RequestRow({
   return (
     <tr className="border-b align-top">
       <td className="px-3 py-2">
-        <StateChip state={cr.state} />
+        <StateChip state={cr.state} notMade={cr.not_made} />
       </td>
-      <td className="px-3 py-2">
+      <td
+        className={cn(
+          "px-3 py-2",
+          breakLongWords(
+            [cr.resource_display, cr.error, cr.not_made, otherRefusal].join(
+              " ",
+            ),
+          ),
+        )}
+      >
         <div className="font-mono text-xs">{cr.operation}</div>
         <div className="text-[11px] text-muted-foreground">
           {cr.resource_type}
           {cr.resource_display ? ` · ${cr.resource_display}` : ""}
         </div>
         {cr.error && (
-          <div className="mt-1 text-[11px] text-destructive break-words">
-            {cr.error}
+          <div className="mt-1 text-[11px] text-destructive">{cr.error}</div>
+        )}
+        {cr.not_made ? (
+          <div className="mt-1 text-[11px] text-amber-600 dark:text-amber-400 break-words">
+            Not carried out: {plainText(cr.not_made)}.
+          </div>
+        ) : (
+          cr.state === "executed" &&
+          cr.result?.idempotent === true && (
+            <div className="mt-1 text-[11px] text-muted-foreground">
+              Nothing left to change.
+            </div>
+          )
+        )}
+        {isPending && otherRefusal && !scopeChanged && (
+          <div className="mt-1 text-[11px] text-destructive">
+            {plainText(otherRefusal)} Reject it; the requester can cancel it and
+            submit it again.
+          </div>
+        )}
+        {isPending && checkFailed && (
+          <div
+            role="alert"
+            className="mt-1 text-[11px] text-destructive break-words"
+          >
+            Couldn't check whether the change's scope still matches, so Approve
+            is held.{" "}
+            <button
+              type="button"
+              className="underline"
+              onClick={() => void drift.refetch()}
+            >
+              Retry
+            </button>
           </div>
         )}
         {isPending && scopeChanged && (
@@ -383,7 +517,7 @@ function RequestRow({
           </div>
         )}
       </td>
-      <td className="px-3 py-2 text-xs">
+      <td className={cn("px-3 py-2 text-xs", breakLongWords(cr.decision_note))}>
         <UserChip label={cr.requested_by_display} />
         {cr.decided_by_display && (
           <>
@@ -392,7 +526,7 @@ function RequestRow({
           </>
         )}
         {cr.decision_note && (
-          <div className="mt-1 italic text-muted-foreground break-words">
+          <div className="mt-1 italic text-muted-foreground">
             “{cr.decision_note}”
           </div>
         )}
@@ -413,16 +547,26 @@ function RequestRow({
                 <HeaderButton
                   variant="primary"
                   icon={Check}
-                  disabled={!cr.can_approve || scopeChanged || checking}
+                  disabled={
+                    !cr.can_approve ||
+                    scopeChanged ||
+                    checking ||
+                    checkFailed ||
+                    otherRefusal !== ""
+                  }
                   title={
                     scopeChanged
                       ? SCOPE_CHANGED_NOTE
-                      : checking
-                        ? "Checking whether the change's scope still matches…"
-                        : cr.can_approve
-                          ? undefined
-                          : (cr.approve_blocked_reason ??
-                            "You cannot approve this")
+                      : otherRefusal
+                        ? otherRefusal
+                        : checking
+                          ? "Checking whether the change's scope still matches…"
+                          : checkFailed
+                            ? "Couldn't check whether the change's scope still matches"
+                            : cr.can_approve
+                              ? undefined
+                              : (cr.approve_blocked_reason ??
+                                "You cannot approve this")
                   }
                   onClick={() => onDecide(cr, "approve")}
                 >
@@ -584,6 +728,7 @@ function PolicyEditor({
     void
   >({
     mutationFn: () => {
+      assertBoxesComplete();
       const body: ApprovalPolicyWrite = {
         name: name.trim(),
         resource_type: resourceType.trim(),
@@ -1090,8 +1235,10 @@ function LoadMore({ q, noun }: { q: PagedRequests; noun: string }) {
 }
 
 export function ChangeRequestsPage() {
-  const { can, isSuperadmin } = usePermissions();
+  const { can, isSuperadmin, unanswered } = usePermissions();
   const canApprove = can("approve", "change_request");
+  // The server lists only the caller's own rows for anyone else (#7062).
+  const ownOnly = !canApprove && !unanswered;
   const myUserId = useMyUserId();
 
   const [tab, setTab] = useState<"queue" | "history" | "policies">("queue");
@@ -1153,13 +1300,17 @@ export function ChangeRequestsPage() {
           </div>
         </div>
 
-        <div className="flex gap-1 border-b">
+        <div
+          className="flex gap-1 border-b"
+          {...tabListProps("Change request sections")}
+        >
           {(["queue", "history", isSuperadmin ? "policies" : null] as const)
             .filter((t): t is "queue" | "history" | "policies" => t !== null)
             .map((t) => (
               <button
                 key={t}
                 type="button"
+                {...tabButtonProps(tab === t)}
                 onClick={() => setTab(t)}
                 className={cn(
                   "border-b-2 px-3 py-1.5 text-sm capitalize",
@@ -1190,7 +1341,11 @@ export function ChangeRequestsPage() {
               scopeChanged={scopeChanged}
               onDecide={(cr, mode) => setDecision({ cr, mode })}
               onCancel={setCancelTarget}
-              emptyText="Nothing waiting for approval."
+              emptyText={
+                ownOnly
+                  ? "None of your own requests is waiting. Only an approver sees the requests of others."
+                  : "Nothing waiting for approval."
+              }
               error={queueQuery.error}
             />
           ))}
@@ -1208,7 +1363,11 @@ export function ChangeRequestsPage() {
               scopeChanged={scopeChanged}
               onDecide={(cr, mode) => setDecision({ cr, mode })}
               onCancel={setCancelTarget}
-              emptyText="No decided requests yet."
+              emptyText={
+                ownOnly
+                  ? "None of your own requests has been decided. Only an approver sees the requests of others."
+                  : "No decided requests yet."
+              }
               error={historyQuery.error}
             />
           ))}

@@ -1,0 +1,4 @@
+### Fixed
+
+- Fleet firewall rules with the source `mgmt` or `vip` now match those addresses, and a rule whose source has no address on an appliance renders no line there instead of a line without a source. Preview and Effective name each such rule and say why. A rule for one address family with the source `any` matches that family only, and a CIDR source that contradicts the rule's family is refused at save.
+- **Before upgrading, with firewall enforcement on:** an `accept` rule whose source is `mgmt` or `vip`, or resolves to nothing for another reason, has been open to every address until now and narrows with this release. `mgmt` is the network of the node's management interface; `vip` matches only traffic sent from the VIP address. If you rely on such a rule to reach a port from elsewhere, list those networks as a `cidr` source. SSH, the web UI and the ports cluster nodes use among themselves do not depend on fleet rules.

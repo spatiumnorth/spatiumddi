@@ -1,5 +1,5 @@
-"""The CURRENT conformity state — what the summary, the PDF and the
-Copilot rollup report (#2278).
+"""The CURRENT conformity state: what the summary, the PDF, the lists of
+results in the console and the Copilot's tools report (#2278, #6794).
 
 ``conformity_result`` is append-only history: every pass of a policy
 writes one row per target it resolved, all stamped with the same
@@ -45,9 +45,12 @@ policy ever stamped the same instant.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Iterable
+from datetime import datetime
+from typing import Any
 
-from sqlalchemy import Select, and_, func, select
+from sqlalchemy import Select, and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.conformity import ConformityPolicy, ConformityResult
@@ -107,6 +110,67 @@ async def current_results(
     return list(rows.scalars().all())
 
 
+async def current_results_page(
+    db: AsyncSession,
+    *,
+    policy_id: uuid.UUID | None = None,
+    resource_kind: str | None = None,
+    resource_id: str | None = None,
+    status: str | None = None,
+    since: datetime | None = None,
+    limit: int,
+) -> tuple[list[ConformityResult], int]:
+    """At most ``limit`` current results that match the filters, and how
+    many match in all (#6794).
+
+    The failures come first, then the warnings, the passes and what did
+    not apply, so a list that is cut drops the rows nobody has to act on.
+    The filters go on top of the current rows, never into the choice of
+    them: the list counts what :func:`current_status_counts` counts.
+    """
+    current = _current(
+        select(
+            ConformityResult.id,
+            ConformityResult.policy_id,
+            ConformityResult.resource_kind,
+            ConformityResult.resource_id,
+            ConformityResult.resource_display,
+            ConformityResult.status,
+            ConformityResult.evaluated_at,
+            case({"fail": 0, "warn": 1, "pass": 2}, value=ConformityResult.status, else_=3).label(
+                "urgency"
+            ),
+        ),
+        framework=None,
+    ).subquery()
+    matching = select(current, func.count().over().label("total"))
+    if policy_id is not None:
+        matching = matching.where(current.c.policy_id == policy_id)
+    if resource_kind:
+        matching = matching.where(current.c.resource_kind == resource_kind)
+    if resource_id:
+        matching = matching.where(current.c.resource_id == resource_id)
+    if status:
+        matching = matching.where(current.c.status == status)
+    if since is not None:
+        matching = matching.where(current.c.evaluated_at >= since)
+
+    def in_order(c: Any) -> tuple[Any, ...]:
+        return c.urgency, c.evaluated_at.desc(), c.resource_display, c.id
+
+    # The page is cut on these narrow rows; the detail and the diagnostic
+    # are read for what it keeps.
+    page = matching.order_by(*in_order(current.c)).limit(limit).subquery()
+    rows = (
+        await db.execute(
+            select(ConformityResult, page.c.total)
+            .join(page, page.c.id == ConformityResult.id)
+            .order_by(*in_order(page.c))
+        )
+    ).all()
+    return [row for row, _ in rows], int(rows[0].total) if rows else 0
+
+
 async def current_status_counts(
     db: AsyncSession, *, framework: str | None = None
 ) -> dict[str, dict[str, int]]:
@@ -134,6 +198,7 @@ async def current_status_counts(
 __all__ = [
     "SCOPE_FIELDS",
     "current_results",
+    "current_results_page",
     "current_status_counts",
     "retire_pass_if_rescoped",
 ]

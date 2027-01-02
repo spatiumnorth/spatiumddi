@@ -22,10 +22,16 @@ No database, no Docker, no appliance ISO required.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
+import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
+
+import pytest
 
 RUNNER = (
     Path(__file__).parent.parent
@@ -156,24 +162,63 @@ def test_stalled_apply_self_fails_via_timeout(tmp_path: Path) -> None:
 
 
 def test_sigterm_mid_apply_trap_writes_failed(tmp_path: Path) -> None:
-    """systemd's TimeoutStartSec backstop SIGTERMs a wedged runner — the
-    EXIT trap must then record failed rather than leaving in-flight."""
-    stub = _write_stub(tmp_path, "sleep 60")
+    """``systemctl stop`` and the unit's time limit (TimeoutStartSec) signal
+    every process at once, the apply's own children included. The state must
+    end at failed, saying the apply was killed, never stay in-flight."""
+    stub = tmp_path / "spatium-upgrade-slot"
+    stub.write_text(
+        "#!/usr/bin/env python3\nimport subprocess\nsubprocess.run(['sleep', '60'])\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
     _seed_trigger(tmp_path)
     proc = subprocess.Popen(
         ["bash", str(RUNNER)],
         env=_env(tmp_path, stub, SPATIUM_SLOT_APPLY_TIMEOUT="120"),
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
+        start_new_session=True,
     )
-    # Wait until it enters the in-flight region, then SIGTERM the runner.
     deadline = time.time() + 10
     while time.time() < deadline and not _state(tmp_path).startswith("in-flight"):
         time.sleep(0.1)
     assert _state(tmp_path).startswith("in-flight")
-    proc.terminate()
+    time.sleep(1)  # the apply is running
+    # The session, not the process group: `timeout` moves the apply to its own.
+    session = subprocess.run(
+        ["ps", "-o", "pid=", "-s", str(proc.pid)], capture_output=True, text=True, check=True
+    ).stdout.split()
+    for pid in map(int, session):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGTERM)
     proc.wait(timeout=15)
     assert _state(tmp_path).startswith("failed ")
+    prog = (tmp_path / "slot-upgrade.progress").read_text(encoding="utf-8")
+    assert "was killed" in prog and "signal 15" in prog
+
+
+def test_a_stop_still_signalling_does_not_lose_the_reason(tmp_path: Path) -> None:
+    """systemd also signals what a stopping unit starts afterwards, such as the
+    ``mktemp`` that writes the result."""
+    signalled = tmp_path / "stopping"
+    stub = _write_stub(tmp_path, f"touch {signalled}\nkill -TERM $$")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "mktemp").write_text(
+        f'#!/bin/bash\n[ -e {signalled} ] && kill -TERM $$\nexec {shutil.which("mktemp")} "$@"\n',
+        encoding="utf-8",
+    )
+    (tools / "mktemp").chmod(0o755)
+    _seed_trigger(tmp_path)
+    subprocess.run(
+        ["bash", str(RUNNER)],
+        env=_env(tmp_path, stub, PATH=f"{tools}:{os.environ['PATH']}"),
+        capture_output=True,
+        timeout=30,
+    )
+    assert _state(tmp_path).startswith("failed ")
+    prog = (tmp_path / "slot-upgrade.progress").read_text(encoding="utf-8")
+    assert "was killed" in prog and "signal 15" in prog
 
 
 def test_ticker_keeps_stamp_fresh_then_cleans_up(tmp_path: Path) -> None:
@@ -322,3 +367,140 @@ def test_exit_trap_is_armed_before_the_in_flight_stamp() -> None:
     text = RUNNER.read_text(encoding="utf-8")
     body = text[text.index('if [ ! -f "$TRIGGER" ]; then') :]
     assert body.index("trap on_exit EXIT") < body.index("\nmark_inflight")
+
+
+# --- #5724: the documented file:// form, and refusals that say so -----------
+
+ROLLBACK_RUNNER = RUNNER.with_name("spatiumddi-slot-rollback")
+
+
+def _run_with_trigger(tmp_path: Path, trigger_text: str, stub_body: str = "exit 0") -> None:
+    stub = _write_stub(tmp_path, stub_body)
+    (tmp_path / "slot-upgrade-pending").write_text(trigger_text, encoding="utf-8")
+    subprocess.run(
+        ["bash", str(RUNNER)], env=_env(tmp_path, stub), capture_output=True, timeout=30
+    )
+
+
+def test_file_url_is_handed_to_apply_as_an_absolute_path(tmp_path: Path) -> None:
+    argv = tmp_path / "argv"
+    _run_with_trigger(
+        tmp_path,
+        "file:///var/lib/spatiumddi/img.raw.xz\nchecksum=file:///var/lib/x.sha256\n",
+        f'echo "$@" >> {argv}; exit 0',
+    )
+    assert _state(tmp_path).startswith("done ")
+    first = argv.read_text(encoding="utf-8").splitlines()[0]
+    assert first.startswith("apply /var/lib/spatiumddi/img.raw.xz ")
+    assert "--checksum /var/lib/x.sha256" in first
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "file://host/var/lib/img.raw.xz",
+        "file://img.raw.xz",
+        "file:/var/lib/img.raw.xz",
+        "relative/img.raw.xz",
+        "ftp://h/img.raw.xz",
+    ],
+)
+def test_refused_image_source_is_reported_failed_with_the_reason(
+    tmp_path: Path, src: str
+) -> None:
+    """An early refusal used to leave no state at all, so Fleet kept saying
+    ``ready`` and nothing followed (#5724)."""
+    _run_with_trigger(tmp_path, src + "\n")
+    assert _state(tmp_path).startswith("failed ")
+    prog = json.loads((tmp_path / "slot-upgrade.progress").read_text(encoding="utf-8"))
+    assert prog["step"] == "failed"
+    assert "image src must be" in prog["detail"]
+    assert not (tmp_path / "slot-upgrade-pending").exists()
+
+
+def test_other_early_refusals_are_reported_failed(tmp_path: Path) -> None:
+    _run_with_trigger(tmp_path, "https://h/i.raw.xz\nsha256=nothex\n")
+    assert _state(tmp_path).startswith("failed ")
+    (tmp_path / "slot-upgrade-pending.state").unlink()
+    _run_with_trigger(tmp_path, "https://h/i.raw.xz\ninsecure-tls\n")
+    assert _state(tmp_path).startswith("failed ")
+
+
+def test_rollback_refusal_is_reported_failed(tmp_path: Path) -> None:
+    trig = tmp_path / "slot-rollback-pending"
+    trig.write_text("slot_z\n", encoding="utf-8")
+    subprocess.run(
+        ["bash", str(ROLLBACK_RUNNER)],
+        env={
+            **os.environ,
+            "SPATIUM_SLOT_ROLLBACK_TRIGGER": str(trig),
+            "SPATIUM_SLOT_LOG_DIR": str(tmp_path / "log"),
+        },
+        capture_output=True,
+        timeout=30,
+    )
+    state = tmp_path / "slot-rollback-pending.state"
+    assert state.read_text(encoding="utf-8").startswith("failed ")
+
+
+# The same rows are asserted against the API (backend/tests/
+# test_slot_image_url_scheme_1752.py) and the supervisor
+# (agent/supervisor/tests/test_file_url_forms_5724.py): the three must agree.
+FILE_URL_FORMS = [
+    ("file:///var/lib/img.raw.xz", "/var/lib/img.raw.xz"),
+    ("FILE:///var/lib/img.raw.xz", "/var/lib/img.raw.xz"),
+    ("file:///var/lib/my img.raw.xz", "/var/lib/my img.raw.xz"),
+    ("file://host/var/lib/img.raw.xz", None),
+    ("file://img.raw.xz", None),
+    ("file:/var/lib/img.raw.xz", None),
+    ("file:///var/lib/my%20img.raw.xz", None),
+]
+
+
+@pytest.mark.parametrize(("src", "path"), FILE_URL_FORMS)
+def test_file_url_forms_runner(tmp_path: Path, src: str, path: str | None) -> None:
+    argv = tmp_path / "argv"
+    _run_with_trigger(tmp_path, src + "\n", f'echo "$@" >> {argv}; exit 0')
+    if path is None:
+        assert _state(tmp_path).startswith("failed ")
+    else:
+        assert _state(tmp_path).startswith("done ")
+        assert argv.read_text(encoding="utf-8").splitlines()[0] == f"apply {path}"
+
+
+def test_uppercase_file_checksum_line_is_not_dropped(tmp_path: Path) -> None:
+    argv = tmp_path / "argv"
+    _run_with_trigger(
+        tmp_path,
+        "https://h/i.raw.xz\nFILE:///var/lib/x.sha256\n",
+        f'echo "$@" >> {argv}; exit 0',
+    )
+    assert "--checksum /var/lib/x.sha256" in argv.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "body,cap,expected,absent",
+    [
+        # #6072 — killed long before the cap: not a timeout.
+        ("kill -9 $$", "60", "the apply was killed after", "timed out"),
+        # The cap expired and the apply ignored SIGTERM, so `timeout -k`
+        # reports 137 too: elapsed time says it was the timeout.
+        ("trap '' TERM; sleep 40", "2", "apply timed out after 2s", "killed"),
+    ],
+    ids=["killed", "timeout-needing-sigkill"],
+)
+def test_a_137_is_named_by_how_long_the_apply_ran(
+    tmp_path: Path, body: str, cap: str, expected: str, absent: str
+) -> None:
+    stub = _write_stub(tmp_path, f'if [ "$1" = apply ]; then {body}; fi')
+    _seed_trigger(tmp_path)
+    subprocess.run(
+        ["bash", str(RUNNER)],
+        env=_env(tmp_path, stub, SPATIUM_SLOT_APPLY_TIMEOUT=cap),
+        capture_output=True,
+        timeout=90,
+    )
+    detail = json.loads((tmp_path / "slot-upgrade.progress").read_text())["detail"]
+    assert expected in detail
+    assert absent not in detail
+    assert _state(tmp_path).startswith("failed")

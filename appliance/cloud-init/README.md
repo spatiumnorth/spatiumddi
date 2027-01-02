@@ -37,6 +37,16 @@ the preseed only replaces the wizard's question-and-answer step, then
 hands the same values to the same `do_install`. A fully-preseeded box
 presents no setup wizard afterwards (console or web).
 
+## Boot order
+
+Put the disk before the DVD / USB stick in the boot order, or remove the
+media after the install. The answer file is still there on the next boot,
+so a machine that starts the installer again finds the install it has just
+made. It stops there and writes nothing, unless the file says
+`replace_existing: true`, in which case it reinstalls every time it boots
+the media. The installer's `eject` does not stop a QEMU / Proxmox virtual
+drive (or a USB stick) from being booted again.
+
 ## Answer-file schema
 
 See the annotated examples:
@@ -53,6 +63,7 @@ Summary:
 |---|---|
 | `role` | `control-plane` (aka `first-node`) or `appliance` (aka `add-node` / `application`) |
 | `confirm_wipe` | **Must be `true`** to auto-wipe a disk unattended |
+| `replace_existing` | default `false`. **Also** needs to be `true` when a disk the file names already holds SpatiumDDI; otherwise an unattended run stops and writes nothing. Take it out after the reinstall: see [Boot order](#boot-order) |
 | `target_disk` | Prefer `/dev/disk/by-id/…` or `by-path/…` (stable). Absent / unresolvable ⇒ interactive picker |
 | `hostname` | RFC 1123 (alnum + hyphen, ≤ 63) |
 | `admin_user` | default `admin`. Must match `[a-z_][a-z0-9_-]*$?`, ≤ 32 chars, and not be an existing system account (`root`, `www-data`, …) |
@@ -62,7 +73,7 @@ Summary:
 | `timezone` | IANA name, default `UTC`. Must be a real compiled zone file — a traversal, a directory (`America`) and a non-zone file (`leapseconds`) are all refused |
 | `ntp_servers` | string or list, default `pool.ntp.org`. Written to `/etc/chrony/sources.d/spatium-install.sources`; **empty means no time source** (#1002) — the installer additionally comments out Debian's own `pool` directive and the `/run/chrony-dhcp` sourcedir in `chrony.conf`, and seeds `platform_settings.ntp_pool_servers` empty so the control plane does not push a pool back on first boot. `chronyd` runs with no sources; `chronyc tracking` reports `Not synchronised`. Superseded and removed if the control plane later manages NTP (#154) |
 | `keymap` | XKB layout code compiled by `ckbcomp` (`localectl list-x11-keymap-layouts`), default `us` — the image ships no console keymaps at all. A few console-style aliases are mapped for you (`uk`→`gb`, `br-abnt2`→`br`+`abnt2`, `jp106`, `dvorak`, `us-acentos`). Written as an XKB block to `/etc/default/keyboard`; `/etc/vconsole.conf` is a symlink to that file on this image, so it is written once, not twice. Shape-checked here; a layout `ckbcomp` cannot compile is caught on the live system, which is the only place that can know |
-| `ssh_authorized_keys` | string or list of OpenSSH public keys for the admin account. Shape-checked here, `ssh-keygen`-checked interactively. A **bootstrap**, not a permanent grant: once the control plane manages SSH keys (#157), its list replaces this file |
+| `ssh_authorized_keys` | string or list of OpenSSH public keys for the admin account. Shape-checked here, `ssh-keygen`-checked interactively. A **bootstrap**, not a permanent grant: the first time the control plane manages SSH keys (#157) these keys are added to its list once (audited), and from then on that list is the source of truth, so removing one there removes it from the host |
 | `ssh_disable_password` | default `false`. **Refused** (not warned) when no `ssh_authorized_keys` is set — an unattended install that turns off password SSH with no key produces a headless box nobody can reach |
 | `network.mode` | `dhcp`, or `static` with `interface` + `ip` + `prefix` + `gateway` all required (optional `dns`) |
 | `network.interface` | required for `static`; **optional for `dhcp`**, where it pins the lease to ONE port. Absent keeps the old behaviour — NetworkManager DHCPs every ethernet interface and the appliance answers on whichever replied first, which on a multi-NIC server is a coin toss |

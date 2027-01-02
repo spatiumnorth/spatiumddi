@@ -53,8 +53,14 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
+from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ownership._audit import write_audit
-from app.core.permissions import require_permission, require_resource_permission
+from app.core.permissions import (
+    require_permission,
+    require_resource_permission,
+    user_has_permission,
+)
+from app.core.update_nulls import resolve_update_changes
 from app.models.ipam import IPAddress, IPSpace, Subnet
 from app.models.ot import (
     OT_DEVICE_SOURCES,
@@ -514,7 +520,8 @@ async def _load_address_for_write(
     address outside its subnet.
     """
     ip = await get_live_address(db, ip_address_id)
-    if ip is None:
+    # An address the caller cannot read answers as an unknown id.
+    if ip is None or not owner_may_know_address(user, ip):
         raise HTTPException(status_code=422, detail="ip_address_id not found")
     _enforce_subnet_scope(user, ip.subnet_id)
     return ip
@@ -530,7 +537,7 @@ def _enforce_subnet_scope(user: Any, subnet_id: uuid.UUID) -> None:
     """
     from app.api.v1.ipam.router import _enforce_subnet_token_scope  # noqa: PLC0415
 
-    _enforce_subnet_token_scope(user, subnet_id)
+    _enforce_subnet_token_scope(user, subnet_id, "write")
 
 
 def _token_subnet_scope(user: Any) -> set[uuid.UUID] | None:
@@ -709,7 +716,23 @@ async def update_device(
 ) -> OTDeviceRead:
     device, ip = await _load_device_with_address(db, user, device_id)
 
-    changes = body.model_dump(exclude_unset=True)
+    changes = resolve_update_changes(
+        body,
+        clearable={"ot_role", "purdue_level", "last_seen_at"},
+        non_nullable={
+            "ot_protocol",
+            "profinet_device_name",
+            "ot_vendor",
+            "ot_product",
+            "ot_serial",
+            "firmware_rev",
+            "cell_area",
+            "seen_via",
+            "notes",
+            "tags",
+            "custom_fields",
+        },
+    )
     for key, value in changes.items():
         if key == "purdue_level":
             device.purdue_level = _purdue_decimal(value)
@@ -890,16 +913,14 @@ async def update_zone(
 ) -> OTZoneRead:
     zone, subnet = await _load_zone_with_subnet(db, user, zone_id)
 
-    changes = body.model_dump(exclude_unset=True)
+    # ``purdue_level`` is NOT NULL — a zone with no level is not a zone.
+    # Clearing it is a delete.
+    changes = resolve_update_changes(
+        body,
+        non_nullable={"purdue_level", "cell_area", "name", "description", "tags"},
+    )
     for key, value in changes.items():
         if key == "purdue_level":
-            if value is None:
-                # ``purdue_level`` is NOT NULL — a zone with no level is
-                # not a zone. Clearing it is a delete.
-                raise HTTPException(
-                    status_code=422,
-                    detail="purdue_level cannot be cleared; delete the zone instead",
-                )
             zone.purdue_level = _purdue_decimal(value)
         else:
             setattr(zone, key, value)
@@ -994,6 +1015,8 @@ async def _build_plan(db: AsyncSession, user: Any, body: OTDeviceImportRequest) 
     return await plan_import(
         db,
         parsed,
+        may_see=lambda row: owner_may_know_address(user, row),
+        keep_linked=user_has_permission(user, "read", "ot_device"),
         overwrite_existing=body.overwrite_existing,
         space_id=body.space_id,
     )

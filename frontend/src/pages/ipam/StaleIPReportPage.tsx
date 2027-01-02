@@ -1,5 +1,5 @@
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { History, RefreshCw, Trash2 } from "lucide-react";
@@ -56,11 +56,10 @@ const inputCls =
 export function StaleIPReportPage() {
   const qc = useQueryClient();
   const perms = usePermissions();
-  const deprecateGate = permissionGate(
+  const canWriteAddresses =
     perms.can("write", "subnet") ||
-      perms.hasAnyGrantFor("write", "address_set"),
-    DEPRECATE_DENIED,
-  );
+    perms.hasAnyGrantFor("write", "address_set");
+  const deprecateGate = permissionGate(canWriteAddresses, DEPRECATE_DENIED);
   const [staleDays, setStaleDays] = useState(90);
   const [includeNeverSeen, setIncludeNeverSeen] = useState(false);
   const [spaceId, setSpaceId] = useState<string>("");
@@ -111,6 +110,12 @@ export function StaleIPReportPage() {
 
   const entries = report.data?.entries ?? [];
   const total = report.data?.total ?? 0;
+  // Deprecating the last rows of the last page hides the pager and would leave
+  // the report past its end (#6551, as in components/ui/pager.tsx).
+  useEffect(() => {
+    if (report.data && !report.isFetching && offset > 0 && offset >= total)
+      setOffset(Math.max(0, Math.ceil(total / PAGE_SIZE) - 1) * PAGE_SIZE);
+  }, [report.data, report.isFetching, offset, total]);
   const selectableIds = useMemo(() => entries.map((e) => e.id), [entries]);
   const allSelected =
     selectableIds.length > 0 && selectableIds.every((id) => selected.has(id));
@@ -164,8 +169,10 @@ export function StaleIPReportPage() {
             Allocated IPs nothing has seen on the wire in {staleDays}+ days,
             drawn from the discovery last-seen signal. Deprecate marks an
             address for review; it still counts as allocated and is not offered
-            by Next available. Delete the row to free the address. Deprecating
-            is reversible from the normal IP edit path.
+            by Next available.{" "}
+            {canWriteAddresses
+              ? "Delete the row to free the address. Deprecating is reversible from the normal IP edit path."
+              : "A user with write permission on the subnet can delete the row to free the address, and can reverse a deprecation from the normal IP edit path."}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">

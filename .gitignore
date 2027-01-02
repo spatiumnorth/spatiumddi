@@ -40,6 +40,8 @@ backend/alembic/versions/__pycache__/
 # and writes a Chart.lock. CI pulls fresh on every release, so there's
 # no value to tracking either.
 charts/**/charts/
+# ...except the vendored frr-k8s chart (#2245), whose own crds subchart lives there.
+!charts/spatiumddi-metallb/vendor/**/charts/
 charts/**/Chart.lock
 
 # OS

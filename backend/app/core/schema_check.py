@@ -79,6 +79,9 @@ class SchemaCheck(NamedTuple):
       rollback onto a newer database, #1227). ``False`` at head, when
       the DB is behind, and whenever that cannot be told, so a caller
       keying on it fails closed (#2777).
+    * ``public_detail`` — set when ``detail`` quotes an exception's message:
+      the same state in fixed words and the exception's class, for a reader
+      who has not signed in (``/health/ready``). ``None`` otherwise.
     """
 
     ok: bool
@@ -86,6 +89,7 @@ class SchemaCheck(NamedTuple):
     actual: str | None
     detail: str
     ahead: bool = False
+    public_detail: str | None = None
 
 
 # ── Bundled-head cache ─────────────────────────────────────────────
@@ -202,7 +206,9 @@ async def schema_at_head(session_factory=None) -> SchemaCheck:
 
     expected, head_err = expected_alembic_head()
     if head_err is not None:
-        return SchemaCheck(False, None, None, head_err)
+        return SchemaCheck(
+            False, None, None, head_err, public_detail="could not read the bundled alembic head"
+        )
     try:
         async with session_factory() as session:
             result = await session.execute(text("SELECT version_num FROM alembic_version"))
@@ -212,14 +218,32 @@ async def schema_at_head(session_factory=None) -> SchemaCheck:
         # does not exist". Other ProgrammingError shapes are real
         # config bugs — don't lump them into the cold-boot case.
         logger.warning("schema_check_failed", error=str(exc), expected_head=expected)
-        short = str(exc).splitlines()[0][:160]
+        short = (str(exc).splitlines() or [""])[0][:160]
         if "does not exist" in short:
-            return SchemaCheck(False, expected, None, f"schema not initialised: {short}")
-        return SchemaCheck(False, expected, None, f"schema check failed: {short}")
+            return SchemaCheck(
+                False,
+                expected,
+                None,
+                f"schema not initialised: {short}",
+                public_detail="schema not initialised",
+            )
+        return SchemaCheck(
+            False,
+            expected,
+            None,
+            f"schema check failed: {short}",
+            public_detail=f"schema check failed: {type(exc).__name__}",
+        )
     except Exception as exc:  # noqa: BLE001 — surface ANY exception
         logger.warning("schema_check_failed", error=str(exc), expected_head=expected)
-        short = str(exc).splitlines()[0][:160]
-        return SchemaCheck(False, expected, None, f"schema check failed: {short}")
+        short = (str(exc).splitlines() or [""])[0][:160]
+        return SchemaCheck(
+            False,
+            expected,
+            None,
+            f"schema check failed: {short}",
+            public_detail=f"schema check failed: {type(exc).__name__}",
+        )
     if row is None:
         return SchemaCheck(
             False, expected, None, "alembic_version row missing — migrate not stamped"
@@ -335,8 +359,10 @@ UNKNOWN_REVISION_HINT = (
     "The database was migrated by a NEWER SpatiumDDI release than this one "
     "(#1227). This release's migrations stop before that revision, so it "
     "cannot run on this database and its api, worker and beat will wait for "
-    "migrate forever. Re-apply the newer release, or restore a copy of the "
-    "database taken before the upgrade. See 'Rolling back' in "
+    "migrate forever. Re-apply the newer release, or put the pre-upgrade "
+    "snapshot back (POST /api/v1/backup/pre-upgrade-snapshot/put-back); a "
+    "restore of a backup is refused while the host and the console run "
+    "different releases. See 'Rolling back' in "
     "docs/deployment/APPLIANCE.md."
 )
 

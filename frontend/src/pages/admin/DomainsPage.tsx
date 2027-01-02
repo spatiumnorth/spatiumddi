@@ -1,10 +1,9 @@
-import { armRemovalFocus } from "@/components/ui/focus-return";
+import { Field } from "@/components/ui/field";
 import { countNoun } from "@/lib/count-noun";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
 import { ListEmpty } from "@/components/ui/list-read-error";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
@@ -15,6 +14,17 @@ import {
   type DomainWhoisState,
   formatApiError,
 } from "@/lib/api";
+import {
+  ageText,
+  formatRegistryDate,
+  isManualOnlyName,
+  lookupErrorText,
+  manualRefreshText,
+  notPublished,
+  whoisNaText,
+} from "@/lib/domainWhois";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { FreshEdit } from "@/components/FreshEdit";
@@ -61,10 +71,22 @@ function parseTextareaList(raw: string): string[] {
     .filter((s) => s.length > 0);
 }
 
-function ExpiryBadge({ expiresAt }: { expiresAt: string | null }) {
+function ExpiryBadge({
+  expiresAt,
+  unpublished = false,
+  source,
+}: {
+  expiresAt: string | null;
+  source?: string | null;
+  unpublished?: boolean;
+}) {
   const days = daysUntil(expiresAt);
   if (expiresAt === null || days === null) {
-    return <span className="text-xs text-muted-foreground">—</span>;
+    return (
+      <span className="text-xs text-muted-foreground">
+        {unpublished ? "not published by the registry" : "—"}
+      </span>
+    );
   }
   let cls =
     "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-400";
@@ -78,7 +100,7 @@ function ExpiryBadge({ expiresAt }: { expiresAt: string | null }) {
     cls =
       "bg-amber-100 text-amber-700 dark:bg-amber-950/30 dark:text-amber-400";
   }
-  const date = new Date(expiresAt).toLocaleDateString();
+  const date = formatRegistryDate(expiresAt, source, false);
   return (
     <span className="inline-flex items-center gap-2">
       <span className="text-xs tabular-nums text-muted-foreground">{date}</span>
@@ -99,7 +121,13 @@ function ExpiryBadge({ expiresAt }: { expiresAt: string | null }) {
   );
 }
 
-function StateBadge({ state }: { state: DomainWhoisState }) {
+function StateBadge({
+  state,
+  title,
+}: {
+  state: DomainWhoisState;
+  title?: string;
+}) {
   const styles: Record<DomainWhoisState, string> = {
     ok: "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-400",
     drift:
@@ -110,12 +138,13 @@ function StateBadge({ state }: { state: DomainWhoisState }) {
     unreachable:
       "bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
     unknown: "bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
-    // #986 — the name is not under a delegated TLD, so RDAP is skipped
-    // rather than attempted and reported as an outage.
+    // #986 — there is nothing to ask, so the lookup is skipped rather than
+    // attempted and reported as an outage.
     "n/a": "bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300",
   };
   return (
     <span
+      title={title}
       className={cn(
         "inline-flex items-center rounded px-2 py-0.5 text-[11px] font-medium uppercase tracking-wider",
         styles[state],
@@ -229,6 +258,13 @@ function DomainEditorModal({
           <p className="text-[11px] text-muted-foreground/80">
             Lowercased + trailing dot stripped on save.
           </p>
+          {isManualOnlyName(name) && (
+            <p className="text-[11px] text-muted-foreground">
+              The .edu registry does not allow automated lookups. Nothing is
+              looked up when you save, or later: press Refresh WHOIS on the
+              domain to read its registration data.
+            </p>
+          )}
         </div>
         <div className="space-y-1">
           <label
@@ -251,22 +287,16 @@ function DomainEditorModal({
         </div>
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           {own.customer && (
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground">
-                Customer
-              </label>
+            <Field label="Customer">
               <CustomerPicker
                 className={inputCls}
                 value={customerId}
                 onChange={setCustomerId}
               />
-            </div>
+            </Field>
           )}
           {own.provider && (
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground">
-                Registrar (Provider)
-              </label>
+            <Field label="Registrar (Provider)">
               <ProviderPicker
                 className={inputCls}
                 value={registrarProviderId}
@@ -277,7 +307,7 @@ function DomainEditorModal({
                 FK successor to the freeform registrar text. Pick a Provider of
                 kind "registrar".
               </p>
-            </div>
+            </Field>
           )}
         </div>
         <div className="space-y-1">
@@ -385,7 +415,12 @@ export function DomainsPage() {
     // once they've all reported — no manual Refresh needed.
     refetchInterval: (query) => {
       const rows = query.state.data?.items ?? [];
-      return rows.some((d) => d.whois_last_checked_at == null) ? 3000 : false;
+      // A manual-only row stays un-checked until someone presses Refresh.
+      return rows.some(
+        (d) => d.whois_last_checked_at == null && !d.manual_refresh_only,
+      )
+        ? 3000
+        : false;
     },
   });
 
@@ -403,6 +438,12 @@ export function DomainsPage() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["domains"] }),
   });
 
+  const confirmDelete = useConfirmAction<{ id: string; name: string }>();
+  const confirmBulk = useConfirmAction<string[]>();
+  // The selection bar, and the button that asked, go when a bulk delete
+  // succeeds: focus then lands on the select-all box (#5121, #5208).
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  const focusSelectAll = useRef(false);
   const del = useMutation({
     mutationFn: (id: string) => domainsApi.delete(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["domains"] }),
@@ -420,6 +461,7 @@ export function DomainsPage() {
   // ``whois_data`` updates independently. Sequential keeps us
   // gentle on the upstream RDAP service; the deferred scheduled
   // task will own real rate-limiting.
+  const [skippedManual, setSkippedManual] = useState(0);
   const bulkRefresh = useMutation({
     mutationFn: async (ids: string[]) => {
       // One refused row does not abort the batch, but the batch then says
@@ -427,15 +469,21 @@ export function DomainsPage() {
       // not a refusal: the endpoint answers 200 with the row marked
       // unreachable, so what lands here is the request itself refused.
       let failed = 0;
+      let skipped = 0;
       let first: unknown = null;
+      setSkippedManual(0);
       for (const id of ids) {
         try {
-          await domainsApi.refreshWhois(id);
+          // ``bulk`` leaves a manual-only registry (.edu) unasked; the server
+          // decides, since a selection can hold rows the list no longer shows.
+          const row = await domainsApi.refreshWhois(id, { bulk: true });
+          if (row?.manual_refresh_only) skipped += 1;
         } catch (e) {
           failed += 1;
           if (first === null) first = e;
         }
       }
+      setSkippedManual(skipped);
       if (failed > 0) {
         throw new Error(
           `${failed} of ${countNoun(ids.length, "domain")} not refreshed: ${formatApiError(first, "request failed")}`,
@@ -446,12 +494,18 @@ export function DomainsPage() {
     onSettled: () => qc.invalidateQueries({ queryKey: ["domains"] }),
   });
 
+  useEffect(() => {
+    if (confirmBulk.open || !focusSelectAll.current) return;
+    focusSelectAll.current = false;
+    selectAllRef.current?.focus();
+  }, [confirmBulk.open]);
+
   // A bulk action's message is about the selection it ran on; changing the
   // selection clears it (#5274). Only a settled error is cleared, so an
   // in-flight request keeps its pending state.
   function clearBulkErrors() {
-    if (bulkDel.isError) bulkDel.reset();
     if (bulkRefresh.isError) bulkRefresh.reset();
+    setSkippedManual(0);
   }
 
   function toggleSelect(id: string) {
@@ -480,9 +534,9 @@ export function DomainsPage() {
           <div className="min-w-0 flex-1">
             <h1 className="text-2xl font-bold tracking-tight">Domains</h1>
             <p className="mt-1 text-xs text-muted-foreground">
-              Track registered domains via RDAP — registrar, expiry, nameserver
-              drift, DNSSEC. Distinct from DNS zones (which SpatiumDDI serves
-              authoritatively).
+              Track registered domains via RDAP or WHOIS — registrar, expiry,
+              nameserver drift, DNSSEC. Distinct from DNS zones (which
+              SpatiumDDI serves authoritatively).
             </p>
           </div>
           <div className="flex shrink-0 gap-2">
@@ -532,7 +586,7 @@ export function DomainsPage() {
             <option value="expiring">expiring</option>
             <option value="expired">expired</option>
             <option value="unreachable">unreachable</option>
-            <option value="n/a">n/a (no registry)</option>
+            <option value="n/a">n/a (nothing to look up)</option>
             <option value="unknown">unknown</option>
           </select>
           <span className="ml-auto text-xs text-muted-foreground">
@@ -572,25 +626,8 @@ export function DomainsPage() {
                 {bulkRefresh.isPending ? "Refreshing…" : "Bulk refresh WHOIS"}
               </button>
               <button
-                onClick={(e) => {
-                  // aria-disabled, not disabled: the button keeps focus
-                  // until the bar goes and the hand-off moves it (#5208).
-                  if (bulkDel.isPending) return;
-                  if (
-                    confirm(
-                      `Delete ${selected.size} selected domain(s)? This cannot be undone.`,
-                    )
-                  ) {
-                    // The bar goes when the selection clears (#5121), once
-                    // the request answers, however long that takes (#5208).
-                    const settled = bulkDel
-                      .mutateAsync(Array.from(selected))
-                      .catch(() => {});
-                    handOffFocusOnRemove(e.currentTarget, undefined, settled);
-                  }
-                }}
-                aria-disabled={bulkDel.isPending}
-                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 dark:hover:bg-red-950/30"
+                onClick={() => confirmBulk.ask(Array.from(selected))}
+                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-red-950/30"
                 {...deleteGate}
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -599,28 +636,31 @@ export function DomainsPage() {
             </div>
           </div>
         )}
-        {/* A refused or failed bulk action says why (#5274). Each message
-            clears when its button is pressed again, on success, or when the
-            selection changes. */}
-        <FormError>
-          {bulkDel.error != null
-            ? formatApiError(bulkDel.error, "Bulk delete failed")
-            : null}
-        </FormError>
+        {/* A refused or failed bulk refresh says why (#5274); the message
+            clears when the button is pressed again, on success, or when the
+            selection changes. A bulk delete says it in its dialog. */}
         <FormError>
           {bulkRefresh.error != null
             ? formatApiError(bulkRefresh.error, "Bulk refresh WHOIS failed")
             : null}
         </FormError>
 
-        {/* Table */}
-        <div className="rounded-lg border bg-card">
+        <p role="status" className="text-sm text-muted-foreground empty:hidden">
+          {skippedManual > 0
+            ? `${countNoun(skippedManual, "domain")} skipped: the .edu registry does not allow batch lookups. Use Refresh WHOIS on each one.`
+            : ""}
+        </p>
+
+        {/* Table. On a narrow screen it scrolls in its own box, not the
+            page; wider, the box stays unclipped so the header can stick. */}
+        <div className="rounded-lg border bg-card max-lg:overflow-x-auto">
           <table className="w-full text-sm">
             <thead className="sticky top-0 z-10 bg-card text-xs uppercase tracking-wider text-muted-foreground">
               <tr className="border-b">
                 <th className="px-3 py-2 text-left">
                   <input
                     type="checkbox"
+                    ref={selectAllRef}
                     aria-label="Select all"
                     checked={items.length > 0 && selected.size === items.length}
                     onChange={toggleSelectAll}
@@ -682,14 +722,7 @@ export function DomainsPage() {
                   onToggleSelect={() => toggleSelect(d.id)}
                   onEdit={() => setEditing(d)}
                   onDelete={() => {
-                    if (
-                      confirm(
-                        `Delete domain "${d.name}"? This cannot be undone.`,
-                      )
-                    ) {
-                      armRemovalFocus();
-                      del.mutate(d.id);
-                    }
+                    confirmDelete.ask(d);
                   }}
                   onRefresh={() => refresh.mutate(d.id)}
                   refreshing={refreshingId === d.id && refresh.isPending}
@@ -721,6 +754,43 @@ export function DomainsPage() {
           )}
         </FreshEdit>
       )}
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete domain"
+        message={`Delete domain "${confirmDelete.target?.name}"? This cannot be undone.`}
+        confirmLabel={"Delete domain"}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "Delete failed")
+            : null
+        }
+        onConfirm={() => confirmDelete.run((d) => del.mutateAsync(d.id))}
+        onClose={confirmDelete.close}
+      />
+      <ConfirmModal
+        open={confirmBulk.open}
+        title="Delete selected domains"
+        message={`Delete ${confirmBulk.target?.length} selected domain(s)? This cannot be undone.`}
+        confirmLabel={`Delete ${countNoun(confirmBulk.target?.length ?? 0, "domain")}`}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmBulk.loading}
+        error={
+          confirmBulk.error
+            ? formatApiError(confirmBulk.error, "Bulk delete failed")
+            : null
+        }
+        onConfirm={() =>
+          confirmBulk.run(async (ids) => {
+            await bulkDel.mutateAsync(ids);
+            focusSelectAll.current = true;
+          })
+        }
+        onClose={confirmBulk.close}
+      />
     </div>
   );
 }
@@ -770,18 +840,25 @@ function DomainRow({
         >
           {domain.name}
         </Link>
-        {/* #986 — a domain under a non-public TLD can never have RDAP
-            data, which is why its state sits at "n/a". */}
+        {/* #986 — a domain under a non-public TLD can never have registry
+            data; the state badge's tooltip says why a row is "n/a". */}
         <ZoneScopePill scope={domain.name_scope} className="ml-2" />
       </td>
       <td className="px-3 py-2 text-muted-foreground">
         {domain.registrar ?? "—"}
       </td>
       <td className="px-3 py-2">
-        <ExpiryBadge expiresAt={domain.expires_at} />
+        <ExpiryBadge
+          expiresAt={domain.expires_at}
+          unpublished={notPublished(domain, "expires_at")}
+          source={domain.data_source}
+        />
       </td>
       <td className="px-3 py-2">
-        <StateBadge state={domain.whois_state} />
+        <StateBadge
+          state={domain.whois_state}
+          title={whoisNaText(domain) ?? lookupErrorText(domain) ?? undefined}
+        />
       </td>
       <td className="px-3 py-2">
         {domain.nameserver_drift ? (
@@ -793,21 +870,37 @@ function DomainRow({
         )}
       </td>
       <td className="px-3 py-2">
-        {domain.dnssec_signed ? (
-          <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+        {domain.dnssec_status === "signed" ? (
+          <CheckCircle2
+            aria-label="Signed"
+            className="h-4 w-4 text-emerald-600 dark:text-emerald-400"
+          />
         ) : (
-          <span className="text-xs text-muted-foreground">—</span>
+          <span className="whitespace-nowrap text-xs text-muted-foreground">
+            {domain.dnssec_status === "unsigned" ? "Unsigned" : "Not checked"}
+          </span>
         )}
       </td>
       <td className="px-3 py-2 text-xs text-muted-foreground tabular-nums whitespace-nowrap">
         {relativeFromNow(domain.whois_last_checked_at)}
+        {domain.manual_refresh_only && (
+          <span
+            className="block text-[11px]"
+            title={manualRefreshText(domain) ?? undefined}
+          >
+            {domain.data_fetched_at
+              ? `read ${ageText(domain.data_fetched_at)}, `
+              : ""}
+            Refresh only
+          </span>
+        )}
       </td>
       <td className="px-3 py-2">
         <div className="flex justify-end gap-1">
           <button
             onClick={onRefresh}
             disabled={refreshing}
-            title="Refresh WHOIS"
+            title="Looks up this domain now at its public registry (RDAP or WHOIS), which learns what you asked about."
             aria-label="Refresh WHOIS"
             className="rounded p-1.5 hover:bg-accent disabled:opacity-50"
             {...writeGate}

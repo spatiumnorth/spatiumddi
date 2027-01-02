@@ -82,6 +82,9 @@ class _Heartbeat:
         self.failed_ops_count = 0
         self.config_apply = ApplyStatus()
 
+    def queue_ack(self, ack: dict[str, Any]) -> None:
+        self.pending_acks.append(ack)
+
 
 class _Cfg:
     def __init__(self, state_dir: Path):

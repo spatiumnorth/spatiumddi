@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ShieldCheck, Heart, Globe2, Loader2 } from "lucide-react";
 import { ipamApi, type Subnet, type IPSpace } from "@/lib/api";
 import { ListEmpty } from "@/components/ui/list-read-error";
+import { usePermissions } from "@/hooks/usePermissions";
 
 /**
  * Compliance dashboard. Three independent buckets keyed off the
@@ -18,6 +19,9 @@ import { ListEmpty } from "@/components/ui/list-read-error";
  * subnets the dashboard stays snappy.
  */
 export function CompliancePage() {
+  // The subnet's own Edit takes write on subnets (#5771), so the sentence
+  // pointing at it is worded by that gate.
+  const canWriteSubnets = usePermissions().can("write", "subnet");
   const {
     data: pci = [],
     isLoading: pciLoading,
@@ -62,8 +66,10 @@ export function CompliancePage() {
               <h1 className="text-lg font-semibold">Compliance</h1>
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              Subnets tagged with regulatory or exposure scope. Flip flags on a
-              subnet via the Edit Subnet modal.
+              Subnets tagged with regulatory or exposure scope.{" "}
+              {canWriteSubnets
+                ? "Flip flags on a subnet with its Edit button in IPAM."
+                : "Setting these flags needs write permission on subnets."}
             </p>
           </div>
         </div>

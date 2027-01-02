@@ -1,7 +1,4 @@
-import {
-  armRemovalFocus,
-  handOffFocusOnRemove,
-} from "@/components/ui/focus-return";
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { pluralize } from "@/lib/count-noun";
 import { useState } from "react";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
@@ -29,6 +26,8 @@ import {
   type AITestConnectionResult,
   formatApiError,
 } from "@/lib/api";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import {
@@ -38,6 +37,7 @@ import {
 } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
 import { changedFields, refetchRow } from "@/hooks/useFreshRow";
+import { sameSettings } from "@/lib/testResult";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -46,8 +46,9 @@ interface ProviderForm {
   name: string;
   kind: AIProviderKind;
   base_url: string;
-  // null = leave existing key untouched on update; "" = explicitly clear;
-  // any other value = set / replace.
+  // null = nothing typed: no key on create, keep the stored one on update;
+  // "" = explicitly clear (update only, the field is greyed out then); any
+  // other value = set / replace.
   api_key: string | null;
   // Whether the stored provider has a key (always false on create).
   has_api_key: boolean;
@@ -66,7 +67,7 @@ const EMPTY: ProviderForm = {
   name: "",
   kind: "openai_compat",
   base_url: "http://host.docker.internal:11434/v1",
-  api_key: "",
+  api_key: null,
   has_api_key: false,
   default_model: "",
   is_enabled: true,
@@ -186,7 +187,8 @@ function ProviderEditor({
   onSave,
   saving,
   error,
-  testResult,
+  testResult: lastTestResult,
+  testedForm,
   testing,
   onTest,
 }: {
@@ -197,6 +199,7 @@ function ProviderEditor({
   saving: boolean;
   error?: string;
   testResult?: AITestConnectionResult | null;
+  testedForm?: ProviderForm;
   testing: boolean;
   onTest: (form: ProviderForm) => void;
 }) {
@@ -213,6 +216,19 @@ function ProviderEditor({
   function set<K extends keyof ProviderForm>(key: K, v: ProviderForm[K]) {
     setForm((p) => ({ ...p, [key]: v }));
   }
+
+  // The answer stands only while the form holds what was tested (#6390). The
+  // probe lists models, so the chosen default model is not part of it.
+  const probed = (f: ProviderForm) => [
+    f.kind,
+    f.base_url,
+    f.api_key,
+    f.optionsJson,
+  ];
+  const testResult =
+    testedForm && sameSettings(probed(form), probed(testedForm))
+      ? lastTestResult
+      : null;
 
   // #4135 — a moved base URL needs the stored key typed again (or removed).
   const reask = useCredentialReask(
@@ -341,6 +357,7 @@ function ProviderEditor({
               </label>
               <input
                 id="aiproviders-api-key"
+                autoComplete="new-password"
                 type="password"
                 value={form.api_key ?? ""}
                 // Blank = leave the stored key alone; removing it is the
@@ -513,11 +530,10 @@ function ProviderEditor({
             </div>
 
             <div>
-              <label
-                htmlFor="aiproviders-field"
-                className="mb-1 flex items-center justify-between text-xs font-medium text-muted-foreground"
-              >
-                <span>Override (leave blank to use default)</span>
+              <div className="mb-1 flex items-center justify-between text-xs font-medium text-muted-foreground">
+                <label htmlFor="aiproviders-field">
+                  Override (leave blank to use default)
+                </label>
                 {form.system_prompt_override &&
                   form.system_prompt_override.length > 0 && (
                     <button
@@ -529,7 +545,7 @@ function ProviderEditor({
                       Reset to default
                     </button>
                   )}
-              </label>
+              </div>
               <textarea
                 id="aiproviders-field"
                 value={form.system_prompt_override ?? ""}
@@ -738,10 +754,24 @@ export function AIProvidersPage() {
     },
   });
 
+  const confirmDelete = useConfirmAction<{ id: string; name: string }>();
   const deleteMut = useMutation({
-    mutationFn: (id: string) => aiApi.deleteProvider(id),
+    mutationFn: ({ id }: { id: string; name: string }) =>
+      aiApi.deleteProvider(id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["ai-providers"] }),
+    // The list is read again so a row that is already gone goes too.
+    onError: () => qc.invalidateQueries({ queryKey: ["ai-providers"] }),
   });
+  // A refused delete says why in the dialog that asked (#5407).
+  const deleteStatus = (
+    confirmDelete.error as { response?: { status?: number } } | null
+  )?.response?.status;
+  const deleteErr = confirmDelete.error
+    ? `Couldn't delete ${confirmDelete.target?.name}: ` +
+      (deleteStatus === 404
+        ? "it was not found, and may have been deleted"
+        : formatApiError(confirmDelete.error, "the request failed"))
+    : null;
 
   const testEditorMut = useMutation({
     mutationFn: async (form: ProviderForm) => {
@@ -927,7 +957,8 @@ export function AIProvidersPage() {
                       onClick={() => testRowMut.mutate(p.id)}
                       disabled={rowTestId === p.id}
                       className="mr-1 inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent disabled:opacity-50"
-                      title="Test connection"
+                      title="Calls this provider's API with its saved key to check it answers. Sends no chat prompt."
+                      aria-label="Test connection"
                     >
                       {rowTestId === p.id ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -938,7 +969,8 @@ export function AIProvidersPage() {
                     <button
                       onClick={() => setModelPickerFor(p)}
                       className="mr-1 inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent"
-                      title="List models"
+                      title="Fetches the provider's current model list and opens a picker. It does not change the provider."
+                      aria-label="List models"
                     >
                       <RefreshCw className="h-3 w-3" />
                     </button>
@@ -980,10 +1012,7 @@ export function AIProvidersPage() {
                       aria-label="Delete provider"
                       title="Delete provider"
                       onClick={() => {
-                        if (confirm(`Delete provider "${p.name}"?`)) {
-                          armRemovalFocus();
-                          deleteMut.mutate(p.id);
-                        }
+                        confirmDelete.ask({ id: p.id, name: p.name });
                       }}
                       className="rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-destructive"
                     >
@@ -1057,6 +1086,7 @@ export function AIProvidersPage() {
             }}
             onSave={handleSave}
             testResult={testResult}
+            testedForm={testEditorMut.variables}
             testing={testEditorMut.isPending}
             onTest={handleTest}
           />
@@ -1075,6 +1105,18 @@ export function AIProvidersPage() {
             }}
           />
         )}
+        <ConfirmModal
+          open={confirmDelete.open}
+          title="Delete AI provider"
+          message={`Delete provider "${confirmDelete.target?.name}"?`}
+          confirmLabel="Delete provider"
+          tone="destructive"
+          autoFocusCancel
+          loading={confirmDelete.loading}
+          error={deleteErr}
+          onConfirm={() => confirmDelete.run((p) => deleteMut.mutateAsync(p))}
+          onClose={confirmDelete.close}
+        />
       </div>
     </div>
   );

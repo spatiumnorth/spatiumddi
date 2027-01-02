@@ -20,8 +20,23 @@ from typing import Any
 # Advertised on register + heartbeat; the control plane renders the
 # credential only when every Kea peer in the group sends it.
 CAPABILITY = "ha_peer_tls"
+# #7209 — no peer name ever reaches Kea's file (``ha_peers``), so the control
+# plane may have this agent re-render while its partner is gone.
+HA_PEER_STAND_IN = "ha_peer_stand_in"
 # Everything this agent advertises on register + heartbeat.
-AGENT_CAPABILITIES: tuple[str, ...] = (CAPABILITY,)
+AGENT_CAPABILITIES: tuple[str, ...] = (CAPABILITY, HA_PEER_STAND_IN)
+
+
+def current_capabilities() -> list[str]:
+    """What this agent advertises right now: the static set plus
+    ``kea-incremental-subnets`` when the image carries the subnet_cmds and
+    host_cmds hooks (#3790), so an older image keeps reloading."""
+    from .incremental import CAPABILITY as INCREMENTAL, hooks_installed
+
+    caps = list(AGENT_CAPABILITIES)
+    if hooks_installed():
+        caps.append(INCREMENTAL)
+    return caps
 
 CA_FILE = "ca.pem"
 CERT_FILE = "cert.pem"

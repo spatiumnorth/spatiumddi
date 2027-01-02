@@ -32,6 +32,7 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.docker import DockerHost
@@ -48,6 +49,20 @@ router = APIRouter(
 
 
 _CONNECTION_TYPES = {"unix", "tcp"}
+
+
+def _clean_connection_type(v: str) -> str:
+    v = v.strip().lower()
+    if v not in _CONNECTION_TYPES:
+        raise ValueError(f"connection_type must be one of {sorted(_CONNECTION_TYPES)}")
+    return v
+
+
+def _clean_endpoint(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("endpoint is required")
+    return v
 
 
 class HostBase(BaseModel):
@@ -68,18 +83,12 @@ class HostBase(BaseModel):
     @field_validator("connection_type")
     @classmethod
     def _valid_conn(cls, v: str) -> str:
-        v = v.strip().lower()
-        if v not in _CONNECTION_TYPES:
-            raise ValueError(f"connection_type must be one of {sorted(_CONNECTION_TYPES)}")
-        return v
+        return _clean_connection_type(v)
 
     @field_validator("endpoint")
     @classmethod
     def _strip_endpoint(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("endpoint is required")
-        return v
+        return _clean_endpoint(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -115,6 +124,27 @@ class HostUpdate(BaseModel):
     include_default_networks: bool | None = None
     include_stopped_containers: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(DockerHost)
+
+    @field_validator("connection_type")
+    @classmethod
+    def _valid_conn_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_connection_type(v)
+
+    @field_validator("endpoint")
+    @classmethod
+    def _strip_endpoint_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_endpoint(v)
+
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _floor_interval(cls, v: int | None) -> int | None:
+        # Same floor as Create (#5384): an edit must not store an interval
+        # the create would refuse.
+        if v is not None and v < 30:
+            raise ValueError("sync_interval_seconds must be ≥ 30")
+        return v
 
 
 class HostResponse(BaseModel):
@@ -481,6 +511,7 @@ async def test_connection(
                 "connection_type": body.connection_type,
                 "endpoint": body.endpoint,
                 "client_key_pem": body.client_key_pem,
+                "ca_bundle_pem": body.ca_bundle_pem,
             },
             destination=("connection_type", "endpoint"),
             secrets={"client_key_pem": stored.client_key_encrypted},

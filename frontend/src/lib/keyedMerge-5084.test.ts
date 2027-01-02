@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  StaleInheritError,
   StaleKeysError,
   mergeKeyedMap,
   mergeMapsIntoDiff,
@@ -103,5 +104,49 @@ describe("mergeMemberList (#5084)", () => {
       "b",
       "c",
     ]);
+  });
+});
+
+describe("mergeMemberList on numbers (#5387)", () => {
+  it("applies an added and a removed status code onto a fresh list", () => {
+    expect(mergeMemberList([200, 301], [200, 204], [200, 301, 302])).toEqual([
+      200, 302, 204,
+    ]);
+  });
+});
+
+describe("mergeMapsIntoDiff: a null zone list on a row with its own DNS settings (#5693)", () => {
+  const was = { dns_additional_zone_ids: [] as string[] };
+  const mine = { dns_additional_zone_ids: ["z1"] };
+
+  it("stores the first additional zone when the stored list is null", async () => {
+    const diff: Record<string, unknown> = { dns_additional_zone_ids: ["z1"] };
+    await mergeMapsIntoDiff(
+      diff,
+      was,
+      mine,
+      async () => ({
+        dns_inherit_settings: false,
+        dns_additional_zone_ids: null,
+      }),
+      ["dns_additional_zone_ids"],
+    );
+    expect(diff).toEqual({ dns_additional_zone_ids: ["z1"] });
+  });
+
+  it("still refuses when the stored row was switched to inherit", async () => {
+    const diff: Record<string, unknown> = { dns_additional_zone_ids: ["z1"] };
+    await expect(
+      mergeMapsIntoDiff(
+        diff,
+        was,
+        mine,
+        async () => ({
+          dns_inherit_settings: true,
+          dns_additional_zone_ids: null,
+        }),
+        ["dns_additional_zone_ids"],
+      ),
+    ).rejects.toBeInstanceOf(StaleInheritError);
   });
 });

@@ -173,15 +173,11 @@ describe("CreateScopeModal pre-fill (#1154)", () => {
       name: "domain-name",
       value: "corp.example.test",
     });
-    await waitFor(() =>
-      expect(createPool).toHaveBeenCalledWith(
-        "scope-1",
-        expect.objectContaining({
-          start_ip: "10.78.21.10",
-          end_ip: "10.78.21.254",
-        }),
-      ),
-    );
+    // #6758 — the pool travels with the scope, in the one request.
+    expect(body).toMatchObject({
+      initial_pool: { start_ip: "10.78.21.10", end_ip: "10.78.21.254" },
+    });
+    expect(createPool).not.toHaveBeenCalled();
   });
 
   it("keeps the platform defaults when the subnet answers first", async () => {

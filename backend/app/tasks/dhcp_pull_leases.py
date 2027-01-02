@@ -74,6 +74,7 @@ async def _run_pull() -> dict[str, Any]:
         read_wire_bounded,
         release_scan,
     )
+    from app.services.dhcp.windows_write_mark import read_write_mark  # noqa: PLC0415
     from app.services.ipam.utilization import (  # noqa: PLC0415
         recount_subnets_and_blocks,
     )
@@ -141,7 +142,10 @@ async def _run_pull() -> dict[str, Any]:
                 return {"status": "skipped", "reason": "already_claimed"}
             await db.commit()
 
-            servers = list((await db.execute(select(DHCPServer))).scalars().all())
+            # Not one that is being removed (#6977): its leases are on their way out.
+            servers = list(
+                await db.scalars(select(DHCPServer).where(DHCPServer.removing_at.is_(None)))
+            )
 
             servers_busy = 0
             total_server_leases = 0
@@ -160,6 +164,7 @@ async def _run_pull() -> dict[str, Any]:
             total_pools_removed = 0
             total_statics_removed = 0
             total_scopes_deferred = 0
+            addresses_kept: list[str] = []  # #6025 — named in the audit row
             errors: list[str] = []
             # #1110 — persistent conditions (uncoordinated scopes, drifted
             # failover partners, denied failover reads). Carried in the audit
@@ -178,11 +183,15 @@ async def _run_pull() -> dict[str, Any]:
             # transactions, the recount and the DDNS wake stay serial. The
             # clock is the database's, taken before any read (#620).
             snapshot_at = (await db.execute(select(func.clock_timestamp()))).scalar_one()
+            # #7443 — what a write-through has done to each, before any read.
+            marks = {srv.id: await read_write_mark(db, srv.id) for srv in agentless_servers}
             await db.commit()  # #4776 — no transaction open across the reads
             sem = asyncio.Semaphore(_READ_CONCURRENCY)
             reads = await asyncio.gather(
                 *(
-                    read_wire_bounded(srv, snapshot_at, sem, claim_tokens, _READ_TIMEOUT_S)
+                    read_wire_bounded(
+                        srv, snapshot_at, sem, claim_tokens, _READ_TIMEOUT_S, marks[srv.id]
+                    )
                     for srv in agentless_servers
                 ),
                 return_exceptions=True,
@@ -224,7 +233,8 @@ async def _run_pull() -> dict[str, Any]:
                     continue
 
                 if result.busy:
-                    # The server was deleted or re-pointed while its reads ran.
+                    # The server was deleted or re-pointed while its reads ran,
+                    # or SpatiumDDI wrote to it meanwhile (#7443).
                     servers_busy += 1
                     await db.commit()
                     continue
@@ -245,6 +255,7 @@ async def _run_pull() -> dict[str, Any]:
                 total_pools_removed += result.pools_removed
                 total_statics_removed += result.statics_removed
                 total_scopes_deferred += result.scopes_deferred
+                addresses_kept.extend(result.addresses_kept)
                 wake_group_ids.update(result.dns_wake_group_ids)
                 touched_subnet_ids.update(result.touched_subnet_ids)
                 errors.extend(f"{server.name}: {e}" for e in result.errors)
@@ -297,6 +308,7 @@ async def _run_pull() -> dict[str, Any]:
                             "pools_removed": total_pools_removed,
                             "statics_removed": total_statics_removed,
                             "scopes_deferred": total_scopes_deferred,
+                            "addresses_kept": addresses_kept[:100],
                             "errors": errors[:20],
                             "warnings": warnings[:20],
                         },

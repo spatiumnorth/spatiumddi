@@ -75,7 +75,7 @@ def test_sync_re_registers_and_keeps_the_thread_and_daemon(
     token_ref = ["old-token"]
     loop = SyncLoop(agent_cfg, token_ref, driver, hb)
     loop._current_etag = "e1"
-    monkeypatch.setattr(loop, "_client", lambda: _Client(status))
+    monkeypatch.setattr(loop, "_client", lambda timeout=15.0: _Client(status))
     monkeypatch.setattr(sync_mod, "get_config", lambda c, h, d: c.get())
 
     loop._poll_once()
@@ -121,7 +121,7 @@ def test_heartbeat_404_re_registers_without_stopping(
     ensure_layout(agent_cfg.state_dir)
     token_ref = ["old-token"]
     hb = HeartbeatClient(agent_cfg, token_ref)
-    monkeypatch.setattr(hb, "_client", lambda: _Client(404))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _Client(404))
     hb.send_once()
     assert registered == [1]
     assert token_ref[0] == "new-token"
@@ -226,7 +226,7 @@ def test_reregistration_resends_the_startup_reports_to_the_new_row(
         return c.get()
 
     monkeypatch.setattr(sync_mod, "get_config", get_config)
-    monkeypatch.setattr(loop, "_client", lambda: _Client(304))
+    monkeypatch.setattr(loop, "_client", lambda timeout=15.0: _Client(304))
 
     # The heartbeat met the 404 first and registered.
     bootstrap_mod.reauthenticate(agent_cfg, token_ref, "old-token")

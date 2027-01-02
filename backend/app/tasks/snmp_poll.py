@@ -25,6 +25,7 @@ from typing import Any
 
 import structlog
 from sqlalchemy import delete, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.celery_app import celery_app
@@ -73,6 +74,27 @@ def _classify_error(exc: Exception) -> str:
     if isinstance(exc, (SNMPAuthError, SNMPTransportError, SNMPProtocolError)):
         return "failed"
     return "failed"
+
+
+def _section_error(exc: Exception) -> str:
+    """One poll step's failure, short enough that it does not push the other
+    steps out of ``last_poll_error``."""
+    if isinstance(exc, SQLAlchemyError):
+        # The full text carries the statement and its parameters.
+        cause = str(getattr(exc, "orig", None) or exc).split("\n", 1)[0]
+        cause = cause.split(">: ", 1)[-1]
+        return f"could not be stored: {cause}".replace("\x00", "")[:200]
+    return str(exc).replace("\x00", "")[:200]
+
+
+async def _stored_if_index_map(db: AsyncSession, device_id: uuid.UUID) -> dict[int, uuid.UUID]:
+    """``if_index`` → ``interface.id`` for the interfaces already on file."""
+    rows = await db.execute(
+        select(NetworkInterface.if_index, NetworkInterface.id).where(
+            NetworkInterface.device_id == device_id
+        )
+    )
+    return {if_index: iface_id for if_index, iface_id in rows}
 
 
 async def _upsert_interfaces(
@@ -239,16 +261,25 @@ async def _upsert_neighbours(
 ) -> int:
     """Replace LLDP neighbours for the device — absence-delete on poll.
 
+    A switch may list one neighbour of a port more than once (under several
+    time marks or running numbers). ``rows`` comes oldest first and the
+    newest of them is stored (#7000). Returns the number stored.
+
     Like FDB, neighbours that disappear from the wire's lldpRemTable
     should disappear from the DB. The wire is the source of truth;
     operators looking for forensic "what used to be plugged here"
     history should use the audit log + cycled poll snapshots.
     """
-    rows_list = list(rows)
+    # Keyed like the unique constraint. The local port number stands in
+    # where there is no interface, so that two ports stay two rows.
+    newest: dict[tuple[uuid.UUID | int, str, str], NeighbourData] = {}
+    for r in rows:
+        port = if_index_to_id.get(r.if_index, r.if_index)
+        newest[(port, r.chassis_id, r.port_id)] = r
 
     await db.execute(delete(NetworkNeighbour).where(NetworkNeighbour.device_id == device.id))
 
-    for r in rows_list:
+    for r in newest.values():
         # interface_id is nullable — when the local-port-num doesn't
         # map to a known ifIndex (rare; usually a poll race where LLDP
         # was walked before ifTable) we keep the row with the FK
@@ -269,7 +300,7 @@ async def _upsert_neighbours(
                 remote_sys_cap_enabled=r.sys_cap_enabled,
             )
         )
-    return len(rows_list)
+    return len(newest)
 
 
 # ── Single-device poll ──────────────────────────────────────────────
@@ -350,54 +381,66 @@ async def _poll_device_async(device_id: str) -> dict[str, Any]:
                 )
                 return summary
 
+            # Each step below stores inside its own savepoint, so a row the
+            # database refuses costs that step and not the whole poll
+            # (#6988). The savepoint flushes on the way out, which is why
+            # the counts are taken after it.
+            def step_failed(step: str, exc: Exception) -> None:
+                errors.append(f"{step}: {_section_error(exc)}")
+                logger.warning(
+                    "snmp_poll_step_failed",
+                    device_id=device_id,
+                    step=step,
+                    error=_section_error(exc),
+                )
+
             # ── 2. ifTable ───────────────────────────────────────────
-            if_index_to_id: dict[int, uuid.UUID] = {}
+            if_index_to_id: dict[int, uuid.UUID] | None = None
             if row.poll_interfaces:
                 try:
                     ifaces = await walk_interfaces(row)
-                    if_index_to_id = await _upsert_interfaces(db, row.id, ifaces)
+                    async with db.begin_nested():
+                        stored = await _upsert_interfaces(db, row.id, ifaces)
+                    if_index_to_id = stored
                     interface_count = len(ifaces)
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(f"interfaces: {exc}")
-            else:
-                # We still need the if_index → id map for ARP / FDB
-                # joins; pull whatever we already have on file.
-                existing = list(
-                    (
-                        await db.execute(
-                            select(NetworkInterface).where(NetworkInterface.device_id == row.id)
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                if_index_to_id = {i.if_index: i.id for i in existing}
+                    step_failed("interfaces", exc)
+            if if_index_to_id is None:
+                # Not polled, or not stored: ARP / FDB / LLDP still need the
+                # if_index → id map, so take what is on file.
+                if_index_to_id = await _stored_if_index_map(db, row.id)
 
             # ── 3. ARP ───────────────────────────────────────────────
             if row.poll_arp:
                 try:
                     arp_rows = await walk_arp(row)
-                    arp_count = await _upsert_arp(db, row, arp_rows, if_index_to_id)
-                    xref = await cross_reference_arp(db, row, arp_rows)
+                    async with db.begin_nested():
+                        stored_arp = await _upsert_arp(db, row, arp_rows, if_index_to_id)
+                        xref = await cross_reference_arp(db, row, arp_rows)
+                    arp_count = stored_arp
                     summary["xref"] = xref
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(f"arp: {exc}")
+                    step_failed("arp", exc)
 
             # ── 4. FDB ───────────────────────────────────────────────
             if row.poll_fdb:
                 try:
                     fdb_rows = await walk_fdb(row)
-                    fdb_count = await _upsert_fdb(db, row, fdb_rows, if_index_to_id)
+                    async with db.begin_nested():
+                        stored_fdb = await _upsert_fdb(db, row, fdb_rows, if_index_to_id)
+                    fdb_count = stored_fdb
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(f"fdb: {exc}")
+                    step_failed("fdb", exc)
 
             # ── 5. LLDP neighbours ───────────────────────────────────
             if row.poll_lldp:
                 try:
                     nbr_rows = await walk_lldp_neighbours(row)
-                    neighbour_count = await _upsert_neighbours(db, row, nbr_rows, if_index_to_id)
+                    async with db.begin_nested():
+                        stored_nbr = await _upsert_neighbours(db, row, nbr_rows, if_index_to_id)
+                    neighbour_count = stored_nbr
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(f"lldp: {exc}")
+                    step_failed("lldp", exc)
 
             # ── 6. IGMP-snooping (issue #126 Phase 3) ────────────────
             # Default-off; opt-in per device. Failures here don't
@@ -413,11 +456,12 @@ async def _poll_device_async(device_id: str) -> dict[str, Any]:
                     )
 
                     igmp_rows = await walk_igmp_cache(row)
-                    counts = await cross_reference_igmp_memberships(db, row, igmp_rows)
+                    async with db.begin_nested():
+                        counts = await cross_reference_igmp_memberships(db, row, igmp_rows)
                     igmp_count = counts["created"] + counts["updated"]
                     summary["igmp_xref"] = counts
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(f"igmp: {exc}")
+                    step_failed("igmp", exc)
 
             # ── 7. Status roll-up ────────────────────────────────────
             requested = sum(

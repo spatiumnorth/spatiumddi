@@ -31,6 +31,14 @@ from app.models.overlay import (
 from app.models.ownership import Site
 from app.models.vrf import VRF
 from app.services.ai.tools.base import register_tool
+from app.services.dns.name_scope import classify_zone_name
+from app.services.dns.tld_registry import effective_registry
+from app.services.domain_refresh import (
+    dnssec_status,
+    manual_refresh_only,
+    unpublished_fields,
+    whois_na_reason,
+)
 
 
 def _try_uuid(value: str) -> uuid.UUID | None:
@@ -38,6 +46,13 @@ def _try_uuid(value: str) -> uuid.UUID | None:
         return uuid.UUID(value)
     except (ValueError, AttributeError):
         return None
+
+
+async def _asn_by_number(db: AsyncSession, number: int) -> ASN | None:
+    # AS numbers are 32-bit; a larger one overflows the column's parameter.
+    if not 0 <= number <= 0xFFFFFFFF:
+        return None
+    return (await db.execute(select(ASN).where(ASN.number == number))).scalar_one_or_none()
 
 
 # ── list_asns ─────────────────────────────────────────────────────────
@@ -139,8 +154,7 @@ async def get_asn(db: AsyncSession, user: User, args: GetASNArgs) -> dict[str, A
     row: ASN | None = None
     # Try numeric AS number first; fall back to UUID.
     try:
-        n = int(ref)
-        row = (await db.execute(select(ASN).where(ASN.number == n))).scalar_one_or_none()
+        row = await _asn_by_number(db, int(ref))
     except ValueError:
         pass
     if row is None:
@@ -209,7 +223,16 @@ class ListDomainsArgs(BaseModel):
         "List domain-registration rows. Distinct from DNS zones — "
         "this is the *registry* side of a name (registrar, expiry, "
         "DNSSEC, nameserver drift). Filterable by name / registrant "
-        "substring, expiring-soon window, or nameserver drift. Use "
+        "substring, expiring-soon window, or nameserver drift. "
+        "data_source (rdap | whois) and data_fetched_at say where the "
+        "registration facts came from and when; whois_na_reason, "
+        "lookup_error and unpublished_fields say why some are missing. "
+        "whois_state 'n/a' means no lookup is possible; whois_na_reason "
+        "says why. dnssec_status 'unknown' (dnssec_signed null) means no "
+        "registry has answered for the domain, so never report it as unsigned; "
+        "its null registrar / expiry mean not looked up, not absent. "
+        "manual_refresh_only rows (.edu) are never looked up on a schedule, "
+        "so quote data_fetched_at as the age of their facts. Use "
         "for questions about who registered example.com, when it "
         "expires, or which domains are about to lapse."
     ),
@@ -237,6 +260,7 @@ async def list_domains(db: AsyncSession, user: User, args: ListDomainsArgs) -> l
         stmt = stmt.where(Domain.nameserver_drift.is_(True))
     stmt = stmt.order_by(Domain.expires_at.asc().nullslast()).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().all()
+    tlds = (await effective_registry(db)).tlds
     return [
         {
             "id": str(r.id),
@@ -246,11 +270,25 @@ async def list_domains(db: AsyncSession, user: User, args: ListDomainsArgs) -> l
             "registered_at": r.registered_at.isoformat() if r.registered_at else None,
             "expires_at": r.expires_at.isoformat() if r.expires_at else None,
             "last_renewed_at": r.last_renewed_at.isoformat() if r.last_renewed_at else None,
+            # null, not false, until a registry has answered (#6255).
             "dnssec_signed": r.dnssec_signed,
+            "dnssec_status": dnssec_status(r.dnssec_signed),
             "nameserver_drift": r.nameserver_drift,
             "expected_nameservers": list(r.expected_nameservers or []),
             "actual_nameservers": list(r.actual_nameservers or []),
             "whois_state": r.whois_state,
+            "whois_na_reason": whois_na_reason(
+                r.name,
+                r.whois_state,
+                classify_zone_name(r.name, tlds=tlds).scope,
+                r.lookup_error,
+            ),
+            "manual_refresh_only": manual_refresh_only(r.name, r.data_source),
+            "data_source": r.data_source,
+            "data_fetched_at": r.data_fetched_at.isoformat() if r.data_fetched_at else None,
+            "lookup_error": r.lookup_error,
+            "lookup_server": r.lookup_server,
+            "unpublished_fields": unpublished_fields(r.data_source, r.whois_data),
             "customer_id": str(r.customer_id) if r.customer_id else None,
             "registrar_provider_id": (
                 str(r.registrar_provider_id) if r.registrar_provider_id else None
@@ -284,7 +322,7 @@ class ListVRFsArgs(BaseModel):
         "carries name, description, route_distinguisher, import / "
         "export route-targets, and optional ASN + customer linkage. "
         "Use for questions about RDs, RT lists, or which VRF a "
-        "subnet belongs to."
+        "subnet belongs to. Filtering by AS number needs read on ASNs."
     ),
     args_model=ListVRFsArgs,
     category="network",
@@ -292,6 +330,8 @@ class ListVRFsArgs(BaseModel):
 async def list_vrfs(
     db: AsyncSession, user: User, args: ListVRFsArgs
 ) -> list[dict[str, Any]] | dict[str, Any]:
+    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+
     stmt = select(VRF)
     if args.search:
         like = f"%{args.search.lower()}%"
@@ -306,15 +346,20 @@ async def list_vrfs(
         if u is None:
             # Allow passing an AS number: resolve to UUID first.
             try:
-                n = int(args.asn_id)
-                row = (await db.execute(select(ASN).where(ASN.number == n))).scalar_one_or_none()
-                u = row.id if row else None
+                row = await _asn_by_number(db, int(args.asn_id))
+                # The gate is read on VRFs; which ASN a number is needs read
+                # on ASNs, as their routes. A refused one answers like an unknown one.
+                if row and user_has_permission(user, "read", "manage_asns"):
+                    u = row.id
             except ValueError:
                 pass
         if u is None:
             return {
                 "error": f"No ASN matched {args.asn_id!r}.",
-                "hint": "Call list_asns or pass a valid AS number / UUID.",
+                "hint": (
+                    "Call list_asns or pass a valid AS number / UUID. An AS "
+                    "number is matched only for a caller who may read ASNs."
+                ),
             }
         stmt = stmt.where(VRF.asn_id == u)
     stmt = stmt.order_by(VRF.name.asc()).limit(args.limit)
@@ -818,16 +863,20 @@ class TraceCircuitImpactArgs(BaseModel):
         "the given circuit, and report which sites would be primary / "
         "demoted / blackholed if it went down. This is the 'what's at "
         "stake?' query operators run mentally on incident calls — "
-        "answers it without running the full /simulate engine."
+        "answers it without running the full /simulate engine. Overlay and "
+        "site names need read on those types; ``withheld`` lists what was "
+        "left out, and the counts stay complete."
     ),
     args_model=TraceCircuitImpactArgs,
     category="network",
 )
 async def trace_circuit_impact(
     db: AsyncSession,
-    user: User,  # noqa: ARG001
+    user: User,
     args: TraceCircuitImpactArgs,
 ) -> dict[str, Any]:
+    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+
     target_uuid = _try_uuid(args.circuit)
     circuit_q = select(Circuit).where(Circuit.deleted_at.is_(None))
     if target_uuid is not None:
@@ -861,6 +910,11 @@ async def trace_circuit_impact(
         )
     ).all()
 
+    # The gate is read on circuits. Overlays and sites are types of their own,
+    # so their names need their own read; the impact counts do not.
+    names_overlays = user_has_permission(user, "read", "overlay_network")
+    withheld: set[str] = set()
+
     impacted: list[dict[str, Any]] = []
     overlays_seen: set[uuid.UUID] = set()
     for os_, overlay, site in overlay_sites:
@@ -870,17 +924,23 @@ async def trace_circuit_impact(
         position = chain.index(str(circuit.id))
         survivors = [c for c in chain if c != str(circuit.id)]
         new_primary = survivors[0] if survivors else None
-        impacted.append(
-            {
-                "overlay_id": str(overlay.id),
-                "overlay_name": overlay.name,
-                "site_name": site.name if site else "<deleted>",
-                "circuit_position": position,
-                "is_currently_primary": position == 0,
-                "fallback_circuit_id": new_primary,
-                "blackholed": new_primary is None,
-            }
+        row: dict[str, Any] = {}
+        if names_overlays:
+            row["overlay_id"] = str(overlay.id)
+            row["overlay_name"] = overlay.name
+        else:
+            withheld.add("overlay_network")
+        if user_has_permission(user, "read", "site", os_.site_id):
+            row["site_name"] = site.name if site else "<deleted>"
+        else:
+            withheld.add("site")
+        row.update(
+            circuit_position=position,
+            is_currently_primary=position == 0,
+            fallback_circuit_id=new_primary,
+            blackholed=new_primary is None,
         )
+        impacted.append(row)
         overlays_seen.add(overlay.id)
 
     return {
@@ -893,6 +953,7 @@ async def trace_circuit_impact(
         "sites_blackholed_if_down": sum(1 for r in impacted if r["blackholed"]),
         "sites_currently_primary": sum(1 for r in impacted if r["is_currently_primary"]),
         "details": impacted,
+        "withheld": sorted(withheld),
     }
 
 

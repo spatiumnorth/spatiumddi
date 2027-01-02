@@ -1,0 +1,3 @@
+### Fixed
+
+- **DHCPv6: a newly started DHCP container could answer no directly attached client** ([#6330](https://github.com/spatiumnorth/spatiumddi/issues/6330)). The kernel refuses a link-local address while it is still checking it for duplicates, for a second or two after an interface comes up. Kea tried its socket once, so on a Docker bridge network a recreated container could be left without one until its DHCPv6 configuration changed. kea-dhcp6 now tries up to 5 more times, 2 seconds apart. An interface that cannot be opened at all draws up to 6 warnings in the Kea log per configuration load instead of 1. Relayed clients and DHCPv4 were not affected.

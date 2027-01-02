@@ -12,12 +12,17 @@ LDAP / RADIUS / TACACS+   the password, re-verified against THAT account's own
 OIDC / SAML               a fresh re-authentication at its own IdP, forced
                           (``prompt=login`` + ``max_age=0`` / ``ForceAuthn``),
                           arriving as a single-use proof bound to this session
+provider turned off       nothing is enough: refused until it is on again
 anything else             a sign-in within :data:`MFA_ENROL_SIGN_IN_WINDOW`
 ========================  ====================================================
 
+An account whose own provider is turned off cannot be checked against it, and
+an authenticator set up then would go on to count as proof of who the user is.
+So it gets none until the provider is on again; one set up earlier stays.
+
 "Anything else" is the one place the time window survives: an external account
-whose provider is gone, disabled, or of a type that can do neither check. Such
-an account cannot sign in again either, so there is nothing stronger to ask.
+whose provider is gone, or of a type that can do neither check. Such an
+account cannot sign in again either, so there is nothing stronger to ask.
 
 Never raises on a bad credential; the caller keeps its own budget and audit.
 """
@@ -32,6 +37,7 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.auth.ldap import LDAPServiceError, authenticate_ldap
+from app.core.auth.name_fold import same_external_id
 from app.core.auth.radius import RADIUSServiceError, authenticate_radius
 from app.core.auth.tacacs import TACACSServiceError, authenticate_tacacs
 from app.core.mfa_enrol_proof import consume_proof, session_key
@@ -61,6 +67,7 @@ class EnrolStepup(StrEnum):
     PROVIDER_PASSWORD = "provider_password"
     PROVIDER_REAUTH = "provider_reauth"
     RECENT_SIGN_IN = "recent_sign_in"
+    PROVIDER_DISABLED = "provider_disabled"
 
 
 async def resolve_enrol_stepup(
@@ -74,9 +81,11 @@ async def resolve_enrol_stepup(
         if user.auth_provider_id is not None
         else None
     )
-    # The provider must still be on, and still be the kind of authority the
-    # account was created by. Anything less falls back to the window.
-    if provider is None or not provider.is_enabled or provider.type != user.auth_source:
+    if provider is not None and not provider.is_enabled:
+        return EnrolStepup.PROVIDER_DISABLED, provider
+    # The provider must still be the kind of authority the account was created
+    # by. Anything less falls back to the window.
+    if provider is None or provider.type != user.auth_source:
         return EnrolStepup.RECENT_SIGN_IN, None
     if provider.type in PASSWORD_PROVIDER_TYPES and provider.type in _PASSWORD_AUTH:
         return EnrolStepup.PROVIDER_PASSWORD, provider
@@ -109,7 +118,9 @@ async def _verify_provider_password(
     except TimeoutError:
         logger.warning("mfa_enrol_provider_timeout", provider=provider.name)
         return ReauthOutcome.PROVIDER_UNAVAILABLE
-    if result is None or (result.external_id or "").strip() != user.external_id:
+    if result is None or not same_external_id(
+        provider.type, (result.external_id or "").strip(), user.external_id
+    ):
         return ReauthOutcome.BAD_CREDENTIAL
     return ReauthOutcome.OK
 
@@ -125,6 +136,8 @@ async def verify_enrol_stepup(
     :class:`app.core.mfa_enrol_proof.ProofUnavailable` when a proof could not
     be read (the caller answers 503)."""
     kind, provider = await resolve_enrol_stepup(db, user)
+    if kind is EnrolStepup.PROVIDER_DISABLED:
+        return kind, ReauthOutcome.PROVIDER_DISABLED
     if kind is EnrolStepup.PROVIDER_PASSWORD:
         assert provider is not None
         return kind, await _verify_provider_password(user, provider, password)

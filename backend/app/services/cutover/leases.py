@@ -10,21 +10,27 @@ still using, and still answering on, the one Windows gave it. On a busy
 subnet that is a wave of duplicate-address complaints during the exact window
 an operator is least able to absorb them.
 
-This module closes that gap: it reads the live Windows lease set and turns
-each one into a :class:`DHCPStaticAssignment` on the managed scope, so a
-renewing client gets **the address it already holds**. The reservations are
-stamped ``import_source="windows_cutover"`` so they are trivially identifiable
-afterwards — an operator who wants the addresses back in the dynamic pool can
-find and drop exactly this set once leases have naturally churned.
+This module closes that gap: it reads the live leases of the item's Windows
+scope and turns each one into a :class:`DHCPStaticAssignment` on the managed
+scope, so a renewing client gets **the address it already holds**. The
+reservations are stamped ``import_source="windows_cutover"`` so they are
+trivially identifiable afterwards — an operator who wants the addresses back in
+the dynamic pool can find and drop exactly this set once leases have naturally
+churned.
+
+A Windows or FortiGate member of the managed scope's group has no agent, so
+the reservations are written to it here, with the rest of the scope (#7574).
+The state the scope has there is left alone, and a server that did not have it
+gets it switched off: the Windows source is still serving.
 
 Three things are load-bearing here:
 
-* **Scope selection is by subnet CIDR.** The driver's neutral lease dict
-  (``WindowsDHCPReadOnlyDriver.get_leases``) carries no scope id, so
-  containment in the managed scope's subnet is what decides whether a lease
-  belongs to this item. Every lease the server reported still gets an explicit
-  disposition in the plan rather than silently vanishing — an operator
-  reviewing a handover should be able to account for the whole lease table.
+* **Only the item's own scope is read** (#6193): Windows is asked for the
+  leases of the scope id on the item, never the whole server's. Every lease the
+  driver reports for that scope gets an explicit disposition in the plan (it
+  reports none whose client id is not a MAC, #6194). One that lies outside
+  the managed scope's subnet (the Windows scope is wider than the subnet) gets
+  no reservation and is named in a warning, on the preview and on the commit.
 * **Nothing is created that would contradict an existing reservation.** The
   ``uq_dhcp_static_scope_mac`` / ``uq_dhcp_static_scope_ip`` partial unique
   indexes are on *live* rows, so a duplicate is an ``IntegrityError`` at flush
@@ -53,7 +59,9 @@ from app.models.cutover import CutoverItem
 from app.models.dhcp import DHCPScope, DHCPServer, DHCPStaticAssignment
 from app.models.ipam import Subnet
 from app.services.cutover.canonical import LeaseHandoverEntry, LeaseHandoverPlan
+from app.services.dhcp.server_write import direct_servers, write_scope
 from app.services.dhcp.static_ipam import upsert_ipam_for_static
+from app.services.dhcp.windows_writethrough import push_static_change
 from app.services.dhcp_import.options import normalise_mac
 
 logger = structlog.get_logger(__name__)
@@ -107,6 +115,8 @@ async def _live_reservation_maps(
     mac_to_ip: dict[str, str] = {}
     ip_to_mac: dict[str, str] = {}
     for mac, ip in rows:
+        if mac is None:  # DUID-only DHCPv6 reservation (#3900): not a MAC-keyed v4 handover
+            continue
         mac_s = str(mac).lower()
         ip_s = str(ip)
         mac_to_ip[mac_s] = ip_s
@@ -119,6 +129,14 @@ def _in_network(ip: str, network: _IPNetwork) -> bool:
         return ipaddress.ip_address(ip) in network
     except ValueError:
         return False
+
+
+def _outside_warning(count: int, network: _IPNetwork) -> str:
+    return (
+        f"{count} lease(s) are outside the managed scope's subnet {network} and get no "
+        "reservation, so those clients will not keep their address. Make sure the managed "
+        "subnet covers the whole Windows scope before cutting over."
+    )
 
 
 def _classify(
@@ -137,7 +155,7 @@ def _classify(
     against the database.
     """
     if not _in_network(ip, network):
-        return "skip", f"{ip} is outside the managed scope's subnet {network} — another scope"
+        return "skip", f"{ip} is outside the managed scope's subnet {network}: no reservation"
 
     reserved_ip = mac_to_ip.get(mac)
     reserved_mac = ip_to_mac.get(ip)
@@ -168,34 +186,47 @@ async def preview_lease_handover(
 ) -> LeaseHandoverPlan:
     """Build the handover plan without writing anything.
 
-    Pulls the live lease table off the Windows server (``get_leases`` already
-    filters to the states Windows considers live) and classifies every lease
-    against the managed scope: ``create`` for one that will become a
-    reservation, ``skip`` for one that belongs to a different scope / is
-    already reserved / has no usable MAC, ``conflict`` for one whose MAC or
-    address is already spoken for by a *different* reservation.
+    Pulls the live leases of the Windows scope ``source_scope_id``
+    (``get_scope_leases`` already filters to the states Windows considers
+    live) and classifies every one against the managed scope: ``create`` for
+    one that will become a reservation, ``skip`` for one that lies outside the
+    managed subnet / is already reserved / has no usable MAC, ``conflict`` for
+    one whose MAC or address is already spoken for by a *different*
+    reservation.
 
-    ``source_scope_id`` is only used for reporting and a sanity warning — the
-    driver's neutral lease dict has no scope id, so subnet containment is what
-    actually selects this scope's leases.
+    Raises ``ValueError`` when the item's scope id is not an IPv4 address or
+    the leases cannot be read.
     """
     _subnet, network = await _scope_network(db, scope)
     plan = LeaseHandoverPlan(scope_cidr=str(network), source_scope_id=source_scope_id)
 
     declared = (source_scope_id or "").strip()
-    if declared and declared != str(network.network_address):
+    try:
+        ipaddress.IPv4Address(declared)
+    except ValueError as exc:
+        raise ValueError(
+            f"The item's Windows scope id {declared!r} is not an IPv4 network address, so there "
+            "is no scope to read leases from. Remove the item and add it again from Discover."
+        ) from exc
+    if declared != str(network.network_address):
         plan.warnings.append(
             f"The Windows scope id on this item is {declared}, but the managed scope's subnet is "
-            f"{network}. Leases are selected by subnet containment, so double-check the item is "
-            "pointing at the right scope."
+            f"{network}. Leases are read from Windows scope {declared}, so double-check the item "
+            "is pointing at the right scope."
         )
 
     driver = WindowsDHCPReadOnlyDriver()
-    leases = await driver.get_leases(source_server)
+    try:
+        leases = await driver.get_scope_leases(source_server, declared)
+    except Exception as exc:  # noqa: BLE001 — WinRM / auth / PowerShell errors go to the operator
+        raise ValueError(
+            f"Could not read the leases of scope {declared} on {source_server.name}: {exc}"
+        ) from exc
     if not leases:
         plan.warnings.append(
-            f"{source_server.name} reported no active leases. If the scope is busy, check the "
-            "service account can read leases before treating this as a clean handover."
+            f"{source_server.name} reported no active leases in scope {declared}. If the scope "
+            "is busy, check the service account can read leases before treating this as a clean "
+            "handover."
         )
 
     mac_to_ip, ip_to_mac = await _live_reservation_maps(db, scope.id)
@@ -204,7 +235,7 @@ async def preview_lease_handover(
     planned_mac_to_ip: dict[str, str] = dict(mac_to_ip)
     planned_ip_to_mac: dict[str, str] = dict(ip_to_mac)
 
-    foreign = 0
+    outside = 0
     unusable_mac = 0
     for lease in leases:
         ip = str(lease.get("ip_address") or "").strip()
@@ -233,7 +264,7 @@ async def preview_lease_handover(
             ip_to_mac=planned_ip_to_mac,
         )
         if action == "skip" and not _in_network(ip, network):
-            foreign += 1
+            outside += 1
         if action == "create":
             planned_mac_to_ip[mac] = ip
             planned_ip_to_mac[ip] = mac
@@ -247,11 +278,8 @@ async def preview_lease_handover(
             )
         )
 
-    if foreign:
-        plan.warnings.append(
-            f"{foreign} lease(s) belong to other scopes on {source_server.name} and are listed "
-            "as skipped. Hand those over from their own cutover items."
-        )
+    if outside:
+        plan.warnings.append(_outside_warning(outside, network))
     if unusable_mac:
         plan.warnings.append(
             f"{unusable_mac} lease(s) carry a client id that is not a MAC address and cannot "
@@ -263,6 +291,18 @@ async def preview_lease_handover(
             "managed scope. Resolve those by hand — the handover will not overwrite them."
         )
     return plan
+
+
+def _row_failed(scope: DHCPScope, entry: LeaseHandoverEntry, error: object) -> None:
+    entry.result = "failed"
+    entry.error = str(error)
+    logger.warning(
+        "cutover_lease_handover_row_failed",
+        scope_id=str(scope.id),
+        ip=entry.ip_address,
+        mac=entry.mac_address,
+        error=str(error),
+    )
 
 
 async def commit_lease_handover(
@@ -287,6 +327,10 @@ async def commit_lease_handover(
     the commit, and the unique indexes would turn that into an
     ``IntegrityError`` at flush.
 
+    On a group with a server SpatiumDDI writes itself, the scope is then written
+    there. A reservation the server refuses is reported ``failed`` and not
+    stored, so the next lease sync has nothing to delete.
+
     Does not commit — the calling router owns the transaction (and the audit
     row, and the timeline event).
     """
@@ -296,6 +340,9 @@ async def commit_lease_handover(
     now = datetime.now(UTC)
     description = f"Carried over from {source_server.name} at cutover"
     created = skipped = failed = 0
+    servers = await direct_servers(db, scope.group_id)
+    # Added here, and mirrored into IPAM only once the servers took them.
+    unwritten: list[tuple[LeaseHandoverEntry, DHCPStaticAssignment]] = []
 
     for entry in plan.entries:
         if entry.action != "create":
@@ -324,13 +371,9 @@ async def commit_lease_handover(
             mac_address=entry.mac_address,
             hostname=entry.hostname or "",
             description=description,
-            # ``client_id`` deliberately left NULL. The Kea driver renders it as
-            # the DHCP option-61 client-identifier a client must present for the
-            # reservation to match; Windows' ClientId is just the hardware
-            # address in dash form, so copying it across would narrow the match
-            # to clients sending an option 61 they mostly do not send — the
-            # precise failure this handover exists to prevent. hw-address alone
-            # is the reliable key.
+            # ``client_id`` deliberately left NULL. Windows' ClientId is just
+            # the hardware address in dash form, which says nothing the MAC
+            # does not, and Kea takes one identifier per reservation (#6199).
             import_source=CUTOVER_IMPORT_SOURCE,
             imported_at=now,
             created_by_user_id=current_user.id,
@@ -339,24 +382,79 @@ async def commit_lease_handover(
             async with db.begin_nested():
                 db.add(st)
                 await db.flush()
-                await upsert_ipam_for_static(db, scope, st, action="create")
+                if not servers:
+                    await upsert_ipam_for_static(db, scope, st, action="create")
         except Exception as exc:  # noqa: BLE001 — one bad row must not sink the batch
-            entry.result = "failed"
-            entry.error = str(exc)
+            _row_failed(scope, entry, exc)
             failed += 1
-            logger.warning(
-                "cutover_lease_handover_row_failed",
-                scope_id=str(scope.id),
-                ip=entry.ip_address,
-                mac=entry.mac_address,
-                error=str(exc),
-            )
             continue
 
-        entry.result = "created"
-        created += 1
+        if servers:
+            unwritten.append((entry, st))
+        else:
+            entry.result = "created"
+            created += 1
         mac_to_ip[entry.mac_address] = entry.ip_address
         ip_to_mac[entry.ip_address] = entry.mac_address
+
+    written_error: str | None = None
+    if servers:
+        refused: dict[str, str] = {}
+        try:
+            await write_scope(
+                db,
+                scope,
+                refused=refused,
+                # Before the switch the scope stays as the server has it.
+                keep_state=item.cut_over_at is None,
+            )
+        except Exception as exc:  # noqa: BLE001 — reported per entry, nothing stored
+            written_error = str(getattr(exc, "detail", None) or exc)
+            plan.warnings.append(
+                f"The scope could not be written to {', '.join(s.name for s in servers)}, so "
+                f"no reservation was created: {written_error}"
+            )
+            logger.warning("cutover_lease_handover_write_failed", error=written_error)
+        new_ips = {entry.ip_address for entry, _ in unwritten}
+        for entry, st in unwritten:
+            error = written_error or refused.get(entry.ip_address)
+            if error is None:
+                try:
+                    async with db.begin_nested():
+                        await upsert_ipam_for_static(db, scope, st, action="create")
+                except Exception as exc:  # noqa: BLE001 — as above
+                    error = str(exc)
+            if error is None:
+                entry.result = "created"
+                created += 1
+                continue
+            _row_failed(scope, entry, error)
+            failed += 1
+            if written_error is None:
+                # Another member of the group may have taken it.
+                try:
+                    await push_static_change(db, st, action="delete")
+                except Exception as exc:  # noqa: BLE001 — the entry says failed already
+                    plan.warnings.append(
+                        f"{entry.ip_address} could not be removed from the server again: "
+                        f"{getattr(exc, 'detail', None) or exc}"
+                    )
+            await db.delete(st)
+        await db.flush()
+        for ip, error in sorted(refused.items()):
+            if ip not in new_ips:
+                plan.warnings.append(
+                    f"The reservation {ip}, stored here already, was refused by {error}. A "
+                    "lease sync of that server would delete it here."
+                )
+
+    # The commit's plan is rebuilt from the request body, so it has neither the
+    # CIDR nor the preview's warnings; a lease left without a reservation has to
+    # be said here too.
+    plan.scope_cidr = str(network)
+    outside = sum(1 for e in plan.entries if not _in_network(e.ip_address, network))
+    if outside:
+        plan.warnings.append(_outside_warning(outside, network))
 
     plan.created = created
     plan.skipped = skipped
@@ -370,7 +468,7 @@ async def commit_lease_handover(
     # A clean run is the DHCP half of "pre-flight done" — the managed scope now
     # knows every address currently in use. A run with failures leaves the stage
     # alone so the operator is not told the pre-flight finished.
-    if failed == 0 and item.stage in {"pending", "parity_checked"}:
+    if failed == 0 and written_error is None and item.stage in {"pending", "parity_checked"}:
         item.stage = "preflight_done"
 
     if created:

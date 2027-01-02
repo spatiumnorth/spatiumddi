@@ -59,6 +59,7 @@ from app.services.dhcp.windows_failover import (
     record_failover_observation,
     record_scope_observation,
 )
+from app.services.dhcp.windows_write_mark import note_writing
 from app.services.dhcp.windows_writethrough import (
     WindowsPushError,
     WindowsServingRefused,
@@ -180,7 +181,17 @@ def _pick_side(
     return server, rows[list(sides).index(server)]
 
 
-async def _run(server: DHCPServer, method: str, **kwargs: Any) -> dict[str, Any]:
+async def _run(
+    db: AsyncSession,
+    server: DHCPServer,
+    method: str,
+    *,
+    others: Sequence[DHCPServer],
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Run a relationship cmdlet on ``server``. It changes ``others`` too."""
+    # #7443 — a lease pull of either side drops what it reads meanwhile.
+    await note_writing(db, [server, *others])
     driver = get_driver(server.driver)
     try:
         return await getattr(driver, method)(server, **kwargs)  # type: ignore[no-any-return]
@@ -353,8 +364,10 @@ async def create_relationship(
                 )
 
     result = await _run(
+        db,
         server,
         "create_failover_relationship",
+        others=[partner],
         name=name,
         partner_server=partner.host,
         scope_ids=sids,
@@ -381,38 +394,51 @@ async def update_relationship(
 ) -> FailoverActionResult:
     """``Set-DhcpServerv4Failover`` on one side.
 
-    Windows applies ``load_balance_percent`` and ``server_role`` to the server
-    the cmdlet runs on (the partner gets the complement), so a change carrying
-    either must say which side it means — ``server_id`` — or the same request
-    could make both partners Active depending on which side SpatiumDDI happened
-    to pick. Without those fields any drivable side will do.
+    Windows applies ``load_balance_percent`` to the server the cmdlet runs on
+    (the partner gets the complement), so it must say which side it means —
+    ``server_id`` — or the outcome would depend on which side SpatiumDDI
+    happened to pick. Otherwise any drivable side will do.
+
+    The cmdlet has no ``-ServerRole`` (#6175), and a change into hot standby
+    does NOT make the server it runs on Active: Windows gives each side the
+    role fixed when the relationship was created, whichever side runs it
+    (checked on Server 2025). So ``server_role`` is accepted only when it names
+    the role the side already has, and is never sent.
     """
     sides, rows = await _relationship_sides(db, group, name)
     if not any(v is not None for v in changes.values()):
         raise WindowsServingRefused("Nothing to change.")
     new_mode = changes.get("mode")
+    switching = new_mode == "HotStandby" and new_mode != rows[0].mode
+    changes = dict(changes)
+    # Windows refuses the mode a relationship already has ("already in ... mode").
+    if new_mode == rows[0].mode:
+        changes["mode"] = None
+    role = changes.pop("server_role", None)
     _validate_tuning(
         mode=new_mode,
-        server_role=changes.get("server_role"),
+        server_role=role,
         load_balance_percent=changes.get("load_balance_percent"),
         reserve_percent=changes.get("reserve_percent"),
         auto_state_transition=changes.get("auto_state_transition"),
         state_switch_interval_seconds=changes.get("state_switch_interval_seconds"),
-        # A role is needed when switching INTO hot standby; while already
-        # there, leaving it out leaves it as it is.
-        require_role=new_mode == "HotStandby" and new_mode != rows[0].mode,
+        require_role=False,
     )
-    per_side = (
-        changes.get("server_role") is not None or changes.get("load_balance_percent") is not None
-    )
+    per_side = role is not None or changes.get("load_balance_percent") is not None
     if per_side and server_id is None:
         raise WindowsServingRefused(
             "load_balance_percent and server_role are one side's values — say which side "
             "with server_id."
         )
     if server_id is not None:
-        server, _rel = _pick_side(sides, rows, server_id, "server the change runs on")
+        server, rel = _pick_side(sides, rows, server_id, "server the change runs on")
         _assert_manageable(server)
+        if role is not None and (switching or role != rel.server_role):
+            raise WindowsServingRefused(
+                f"server_role '{role}' cannot be set on {server.name}. Windows gives each side "
+                f"the role fixed when the relationship was created, also after a change of "
+                f"mode. Leave server_role out, or delete the relationship and create it again."
+            )
     else:
         runnable = [s for s in sides if failover_management_blocker(s) is None]
         if not runnable:
@@ -421,8 +447,12 @@ async def update_relationship(
                 or "No side of the relationship is manageable."
             )
         server = runnable[0]
-    result = await _run(server, "update_failover_relationship", name=name, **changes)
+    if not any(v is not None for v in changes.values()):
+        raise WindowsServingRefused("Nothing to change.")
     others = [s for s in sides if s.id != server.id]
+    result = await _run(
+        db, server, "update_failover_relationship", others=others, name=name, **changes
+    )
     warnings = await _refresh(db, server, result, others)
     partner = others[0] if others else None
     return FailoverActionResult("update", name, server, partner, [], warnings)
@@ -444,8 +474,8 @@ async def delete_relationship(
     sides, rows = await _relationship_sides(db, group, name)
     server, rel = _pick_side(sides, rows, keep_server_id, "server that keeps the scopes")
     _assert_manageable(server)
-    result = await _run(server, "delete_failover_relationship", name=name)
     others = [s for s in sides if s.id != server.id]
+    result = await _run(db, server, "delete_failover_relationship", others=others, name=name)
     warnings = await _refresh(db, server, result, others)
     return FailoverActionResult(
         "delete",
@@ -501,8 +531,8 @@ async def add_scopes(
                 )
     assert source is not None
     _assert_manageable(source)
-    result = await _run(source, "add_failover_scopes", name=name, scope_ids=sids)
     others = [s for s in sides if s.id != source.id]
+    result = await _run(db, source, "add_failover_scopes", others=others, name=name, scope_ids=sids)
     warnings = await _refresh(db, source, result, others)
     return FailoverActionResult("add_scopes", name, source, others[0], sids, warnings)
 
@@ -528,8 +558,10 @@ async def remove_scopes(
             f"Scope {', '.join(missing)} is not in relationship '{name}'.", status_code=409
         )
     _assert_manageable(server)
-    result = await _run(server, "remove_failover_scopes", name=name, scope_ids=sids)
     others = [s for s in sides if s.id != server.id]
+    result = await _run(
+        db, server, "remove_failover_scopes", others=others, name=name, scope_ids=sids
+    )
     warnings = await _refresh(db, server, result, others)
     return FailoverActionResult(
         "remove_scopes", name, server, others[0] if others else None, sids, warnings
@@ -555,8 +587,8 @@ async def replicate(
             f"Scope {', '.join(missing)} is not in relationship '{name}'.", status_code=409
         )
     _assert_manageable(server)
-    result = await _run(server, "replicate_failover", name=name, scope_ids=sids)
     others = [s for s in sides if s.id != server.id]
+    result = await _run(db, server, "replicate_failover", others=others, name=name, scope_ids=sids)
     warnings = await _refresh(db, server, result, others)
     return FailoverActionResult(
         "replicate",

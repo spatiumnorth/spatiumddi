@@ -41,9 +41,8 @@ from typing import Any
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
 
-from app.models.auth import Group, User
+from app.models.auth import User
 from app.models.wol_schedule import (
     VERIFY_STATE_DONE,
     WolCalendar,
@@ -58,6 +57,7 @@ from app.services.ai.operations import (
 )
 from app.services.ai.tools.base import register_tool
 from app.services.ai.tools.proposals import _propose_via
+from app.services.time_bound_grants import load_user_with_grants
 
 _MODULE = "tools.wake_scheduler"
 
@@ -79,7 +79,7 @@ def _schedule_summary(row: WolSchedule) -> dict[str, Any]:
         "schedule_cron": row.schedule_cron,
         "timezone": row.timezone,
         "manual_only": not row.schedule_cron,
-        "next_run_at": row.next_run_at.isoformat() if row.next_run_at else None,
+        "next_run_at": (row.next_run_at.isoformat() if row.enabled and row.next_run_at else None),
         "last_run_at": row.last_run_at.isoformat() if row.last_run_at else None,
         "last_run_status": row.last_run_status,
         "last_run_skip_reason": row.last_run_skip_reason,
@@ -146,16 +146,21 @@ def _run_summary(row: WolRun) -> dict[str, Any]:
     }
 
 
-async def _load_scoped_user(db: AsyncSession, user_id: uuid.UUID) -> User | None:
-    """Eager-load groups → roles for the resolver's synchronous RBAC walk
-    (mirrors the REST router's ``_load_scoped_user``)."""
-    return (
-        await db.execute(
-            select(User)
-            .options(selectinload(User.groups).selectinload(Group.roles))
-            .where(User.id == user_id)
-        )
-    ).scalar_one_or_none()
+async def _owner_missing_grants(
+    db: AsyncSession, rows: list[WolSchedule]
+) -> dict[uuid.UUID | None, str | None]:
+    """Per owner, the grant their scheduled runs lack (#6868). ``None`` for an
+    owner who holds it, and for one who is gone or disabled."""
+    from app.services.wol_scheduler import missing_wake_permission  # noqa: PLC0415
+
+    out: dict[uuid.UUID | None, str | None] = {}
+    for row in rows:
+        owner_id = row.created_by_user_id
+        if owner_id is None or owner_id in out:
+            continue
+        owner = await load_user_with_grants(db, owner_id)
+        out[owner_id] = missing_wake_permission(owner) if owner is not None else None
+    return out
 
 
 # ── Read tools ───────────────────────────────────────────────────────
@@ -181,9 +186,10 @@ class FindWolSchedulesArgs(BaseModel):
     permission=("read", ("wol_schedule", "use_network_tools")),
     description=(
         "List scheduled Wake-on-LAN jobs. Each row carries the target mode, "
-        "cron + timezone (or manual-only), next/last fire and last run status. "
-        "Answers 'which wake schedules do we have?', 'list disabled wake "
-        "schedules', 'what wakes on a cron?'. Read-only."
+        "cron + timezone (or manual-only), next/last fire, last run status and "
+        "owner_missing_permission (a grant the owner lacks, without which its "
+        "scheduled runs wake nothing). Answers 'which wake schedules do we "
+        "have?', 'list disabled wake schedules', 'what wakes on a cron?'. Read-only."
     ),
     args_model=FindWolSchedulesArgs,
     category="network",
@@ -202,8 +208,15 @@ async def find_wol_schedules(
     elif args.manual_only is False:
         stmt = stmt.where(WolSchedule.schedule_cron.is_not(None))
     stmt = stmt.order_by(WolSchedule.name.asc()).limit(args.limit)
-    rows = (await db.execute(stmt)).scalars().all()
-    return [_schedule_summary(r) for r in rows]
+    rows = list((await db.execute(stmt)).scalars().all())
+    missing = await _owner_missing_grants(db, rows)
+    return [
+        {
+            **_schedule_summary(r),
+            "owner_missing_permission": missing.get(r.created_by_user_id),
+        }
+        for r in rows
+    ]
 
 
 class GetWolScheduleArgs(BaseModel):
@@ -216,8 +229,9 @@ class GetWolScheduleArgs(BaseModel):
     description=(
         "Get one Wake-on-LAN schedule in full — target selector, cron + "
         "timezone, the built-in holiday gate (blackout dates + active term "
-        "range), the send knobs (vantage, repeat count, stagger, port), and "
-        "last-run mirror. Read-only."
+        "range), the send knobs (vantage, repeat count, stagger, port), "
+        "last-run mirror, and owner_missing_permission (a grant the owner lacks, "
+        "without which its scheduled runs wake nothing). Read-only."
     ),
     args_model=GetWolScheduleArgs,
     category="network",
@@ -229,7 +243,11 @@ async def get_wol_schedule(
     row = await db.get(WolSchedule, args.schedule_id)
     if row is None:
         return {"error": f"schedule {args.schedule_id} not found"}
-    return _schedule_detail(row)
+    missing = await _owner_missing_grants(db, [row])
+    return {
+        **_schedule_detail(row),
+        "owner_missing_permission": missing.get(row.created_by_user_id),
+    }
 
 
 class CountWolSchedulesArgs(BaseModel):
@@ -340,7 +358,10 @@ class PreviewWolScheduleTargetsArgs(BaseModel):
         "counted but never sampled), next_run_at and gate_verdict (null = "
         "would fire, 'holiday'/'off_term' = suppressed), plus a "
         "suggested_stagger_ms (the ms inter-host gap to avoid a large-fleet "
-        "power-inrush / PXE thundering-herd). Read-only."
+        "power-inrush / PXE thundering-herd). When missing_permission is set "
+        "(e.g. 'write on subnet'), the owner lacks that grant and nothing will "
+        "wake: say so, with no_permission_count for the hosts held back. "
+        "Read-only."
     ),
     args_model=PreviewWolScheduleTargetsArgs,
     category="network",
@@ -354,6 +375,7 @@ async def preview_wol_schedule_targets(
     from app.models.ipam import Subnet  # noqa: PLC0415
     from app.services.wol_scheduler import (  # noqa: PLC0415
         SKIP_NO_MAC,
+        SKIP_NO_PERMISSION,
         InvalidSelector,
         auto_stagger_ms,
         gate_verdict,
@@ -371,9 +393,9 @@ async def preview_wol_schedule_targets(
     # sample detail is a separate concern (see caller-scope filter below).
     principal: User | None = None
     if row.created_by_user_id is not None:
-        principal = await _load_scoped_user(db, row.created_by_user_id)
+        principal = await load_user_with_grants(db, row.created_by_user_id)
     if principal is None:
-        principal = await _load_scoped_user(db, user.id)
+        principal = await load_user_with_grants(db, user.id)
     if principal is None:  # pragma: no cover — caller always exists
         return {"error": "no principal to scope target resolution"}
 
@@ -405,7 +427,16 @@ async def preview_wol_schedule_targets(
     visible_wakes = [w for w in resolved.wakes if _caller_can_read(w.subnet_id)]
     visible_skipped = [s for s in resolved.skipped if _caller_can_read(s.subnet_id)]
 
-    mac_less = sum(1 for s in resolved.skipped if s.reason == SKIP_NO_MAC)
+    # Hosts left out for the owner's missing grant are counted only where the
+    # caller can read them (#6868).
+    skipped = [
+        s
+        for s in resolved.skipped
+        if s.reason != SKIP_NO_PERMISSION
+        or s.ip_address_id is None
+        or _caller_can_read(s.subnet_id)
+    ]
+    mac_less = sum(1 for s in skipped if s.reason == SKIP_NO_MAC)
     candidate = row.next_run_at or datetime.now(UTC)
     # Include the Phase-2 calendar gate (events loaded when one is attached),
     # mirroring the REST preview + fire path exactly.
@@ -414,19 +445,25 @@ async def preview_wol_schedule_targets(
     return {
         "schedule_id": str(row.id),
         "name": row.name,
-        "matched_count": len(resolved.wakes) + len(resolved.skipped),
+        "matched_count": len(resolved.wakes) + len(skipped),
         "wake_count": len(resolved.wakes),
-        "skipped_count": len(resolved.skipped),
+        "skipped_count": len(skipped),
         "mac_less_count": mac_less,
+        "missing_permission": resolved.missing_permission,
+        "no_permission_count": sum(
+            1 for s in skipped if s.reason == SKIP_NO_PERMISSION and s.ip_address_id is not None
+        ),
         # Stagger auto-tune suggestion for this wake count (Phase 3): the ms gap
         # to space a large fleet's wakes so it can't power-inrush / PXE-herd. 0
         # == small enough to fire all-at-once. Advisory — the schedule's own
         # stagger_ms (if > 0) overrides.
         "suggested_stagger_ms": auto_stagger_ms(len(resolved.wakes), 0),
         "sample_scoped_to_caller": True,
-        "next_run_at": row.next_run_at.isoformat() if row.next_run_at else None,
+        # A disabled schedule is never swept: no next fire, and it would not
+        # fire whatever the gate says (#5395).
+        "next_run_at": (row.next_run_at.isoformat() if row.enabled and row.next_run_at else None),
         "gate_verdict": verdict,
-        "would_fire": verdict is None,
+        "would_fire": row.enabled and verdict is None,
         "sample": [
             {
                 "address": w.address,
@@ -708,7 +745,7 @@ async def count_wol_wake_failures(
     permission=("write", "use_network_tools"),
     description=(
         "Prepare a proposal to CREATE a scheduled Wake-on-LAN job. The operator "
-        "must click Apply for it to land — nothing is created by this call. "
+        "must click Approve for it to land — nothing is created by this call. "
         "Pass name, a selector ({mode, tags/subnet_ids/address_ids}), an "
         "optional 5-field cron + IANA timezone (omit cron for manual-only), the "
         "built-in holiday gate (blackout_dates + active_from/active_until), and "
@@ -733,7 +770,7 @@ async def propose_create_wol_schedule(
     description=(
         "Prepare a proposal to FIRE a Wake-on-LAN schedule immediately — the "
         "built-in holiday gate is bypassed (a manual run is an explicit "
-        "action). The operator must click Apply to actually send the magic "
+        "action). The operator must click Approve to actually send the magic "
         "packets. Pass schedule_id. Returns a kind='proposal' card showing how "
         "many hosts would wake; wait for the operator's decision."
     ),
@@ -753,7 +790,7 @@ async def propose_run_wol_schedule_now(
     permission=("write", "use_network_tools"),
     description=(
         "Prepare a proposal to ENABLE or DISABLE a Wake-on-LAN schedule. The "
-        "operator must click Apply for the toggle to land. Pass schedule_id + "
+        "operator must click Approve for the toggle to land. Pass schedule_id + "
         "enabled (true/false). Disabling pauses the sweep; enabling recomputes "
         "the next fire from the cron. Returns a kind='proposal' card."
     ),

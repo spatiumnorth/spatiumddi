@@ -75,6 +75,7 @@ class FactorySection:
 AUTH_RBAC_TABLES: tuple[str, ...] = (
     "user_session",
     "api_token",
+    "agent_psk_overlap",
     "auth_group_mapping",
     "auth_provider",
     "group_role",
@@ -116,6 +117,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
         tables=(
             "ip_address",
             "subnet_plan",
+            "subnet_hold",
             "subnet",
             "ip_block",
             "ip_space",
@@ -129,6 +131,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "asn",
             "ipam_template",
             "custom_field_definition",
+            "icon_default",
             "ip_mac_history",
         ),
         cascade_dependents=(
@@ -164,13 +167,17 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
         tables=(
             "dns_record",
             "dns_record_op",
+            "dns_scheduled_change",
             "dns_pool_member",
             "dns_pool",
+            "dns_content_filter_selection",
+            "dns_content_filter_catalog",
             "dns_blocklist_view_assoc",
             "dns_blocklist_group_assoc",
             "dns_blocklist_exception",
             "dns_blocklist_entry",
             "dns_blocklist",
+            "dns_blocklist_revision",
             "dns_view",
             "dns_acl_entry",
             "dns_acl",
@@ -184,16 +191,21 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dns_tsig_key",
             "dns_trust_anchor",
             "dns_query_log_entry",
+            "dns_query_log_counter",
             "dns_client_window",
             "dns_rpz_hit",
+            "dns_zone_transfer_event",
             "dns_threat_mute",
             "dns_metric_sample",
+            "dns_zone_metric_sample",
             "subnet_domain",
             "domain",
         ),
         cascade_dependents=(
             "acme_account",
             "dns_agent_bundle",
+            "dns_delegation_check",
+            "dns_secondary_zone_state",
             "dns_zone_update_acl",
             "dnssec_key",
         ),
@@ -229,8 +241,10 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dhcp_server_group",
             "dhcp_log_entry",
             "dhcp_metric_sample",
+            "dhcp_discover_rate",
             "dhcp_config_op",
             "dhcp_fingerprint",
+            "dhcp_windows_write_mark",
         ),
         cascade_dependents=(
             "dhcp_agent_bundle",
@@ -313,8 +327,10 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "fortinet_firewall",
             "meraki_org",
             "netbird_instance",
+            "vsphere_target",
             "opnsense_router",
             "panos_firewall",
+            "ddi_mirror_target",
             "network_arp_entry",
             "network_fdb_entry",
             "network_neighbour",
@@ -327,16 +343,21 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
         cascade_dependents=(
             "address_set",
             "bacnet_device",
+            "ddi_mirror_object",
             "dhcp_phone_profile_scope",
             "dhcp_pool",
             "dhcp_scope",
             "dhcp_static_assignment",
+            "dns_ingest_snapshot",
             "dns_pool",
             "dns_pool_member",
-            "dns_ingest_snapshot",
             "dns_record",
+            "dns_delegation_check",
+            "dns_scheduled_change",
+            "dns_secondary_zone_state",
             "dns_server_zone_state",
             "dns_zone",
+            "dns_zone_metric_sample",
             "dns_zone_update_acl",
             "dnssec_key",
             "erl_binding",
@@ -396,8 +417,9 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "ports, memberships) and the vertical descriptors layered "
             "on it — AV-over-IP flow profiles + reserved ranges, "
             "BACnet/IP devices + BBMD tables, industrial-OT devices + "
-            "Purdue zoning, and the DICOM AE Title registry + peer "
-            "map. The underlying IPAM addresses and subnets "
+            "Purdue zoning, the DICOM AE Title registry + peer "
+            "map, and the LoRaWAN gateway + NetID + DevAddr-block "
+            "registry. The underlying IPAM addresses and subnets "
             "are untouched; only the vertical metadata is destroyed."
         ),
         phrase="DESTROY-VERTICALS",
@@ -408,6 +430,9 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "bacnet_device",
             "dicom_peer",
             "dicom_ae",
+            "lorawan_devaddr_block",
+            "lorawan_netid",
+            "lorawan_gateway",
             "ot_device",
             "ot_zone",
             "multicast_membership",
@@ -447,14 +472,18 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
         tables=(
             "audit_log",
             "dns_query_log_entry",
+            "dns_query_log_counter",
             # Query-derived behavioural data about clients, plus the
             # operator triage decisions on it (client IPs, reasons,
             # operator names) — someone wiping an appliance before
             # handing it on reasonably expects all of this gone (#699).
             "dns_client_window",
             "dns_rpz_hit",
+            "dns_zone_transfer_event",
             "dns_threat_mute",
             "dhcp_log_entry",
+            # The child first: it references ``internal_error`` (#5067).
+            "internal_error_occurrence",
             "internal_error",
         ),
     ),

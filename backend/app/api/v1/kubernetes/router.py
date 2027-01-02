@@ -40,12 +40,15 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace
 from app.models.kubernetes import KubernetesCluster
 from app.services.dns.bundle_dirty import mark_integration_dns_released
+from app.services.dns.mirror_record_ops import queue_target_record_deletes
 from app.services.integration_ownership import release_integration_rows
+from app.services.kubernetes.reconcile import remove_names_left_in_group
 
 router = APIRouter(
     tags=["kubernetes"],
@@ -53,6 +56,24 @@ router = APIRouter(
 )
 
 # ── Pydantic schemas ─────────────────────────────────────────────────
+
+
+def _clean_api_server_url(v: str) -> str:
+    v = v.strip().rstrip("/")
+    if not (v.startswith("https://") or v.startswith("http://")):
+        raise ValueError("api_server_url must start with http(s)://")
+    return v
+
+
+def _clean_cidr_or_empty(v: str) -> str:
+    v = v.strip()
+    if not v:
+        return v
+    try:
+        ipaddress.ip_network(v, strict=False)
+    except ValueError as exc:
+        raise ValueError(f"invalid CIDR: {exc}") from exc
+    return v
 
 
 class ClusterBase(BaseModel):
@@ -71,22 +92,12 @@ class ClusterBase(BaseModel):
     @field_validator("api_server_url")
     @classmethod
     def _must_be_https(cls, v: str) -> str:
-        v = v.strip().rstrip("/")
-        if not (v.startswith("https://") or v.startswith("http://")):
-            raise ValueError("api_server_url must start with http(s)://")
-        return v
+        return _clean_api_server_url(v)
 
     @field_validator("pod_cidr", "service_cidr")
     @classmethod
     def _valid_cidr_or_empty(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            return v
-        try:
-            ipaddress.ip_network(v, strict=False)
-        except ValueError as exc:
-            raise ValueError(f"invalid CIDR: {exc}") from exc
-        return v
+        return _clean_cidr_or_empty(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -123,6 +134,27 @@ class ClusterUpdate(BaseModel):
     service_cidr: str | None = None
     sync_interval_seconds: int | None = None
     mirror_pods: bool | None = None
+
+    _no_null = no_null_required(KubernetesCluster)
+
+    @field_validator("api_server_url")
+    @classmethod
+    def _must_be_https_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_api_server_url(v)
+
+    @field_validator("pod_cidr", "service_cidr")
+    @classmethod
+    def _valid_cidr_or_empty_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_cidr_or_empty(v)
+
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _floor_interval(cls, v: int | None) -> int | None:
+        # Same floor as Create (#5384): an edit must not store an interval
+        # the create would refuse.
+        if v is not None and v < 30:
+            raise ValueError("sync_interval_seconds must be ≥ 30")
+        return v
 
     _check_token = field_validator("token")(header_secret)
 
@@ -622,6 +654,14 @@ async def update_cluster(
     if "ipam_space_id" in changes or "dns_group_id" in changes:
         await _validate_bindings(db, new_ipam, new_dns)
 
+    # #7611 — leaving a DNS group takes the cluster's names out of it. Before the
+    # row changes: zone rows are locked first, then the cluster row, as a sync does.
+    records_removed = 0
+    if c.dns_group_id is not None and new_dns != c.dns_group_id:
+        records_removed = await remove_names_left_in_group(
+            db, c, old_group_id=c.dns_group_id, new_group_id=new_dns
+        )
+
     for k, v in changes.items():
         if k == "token":
             if v:
@@ -638,7 +678,10 @@ async def update_cluster(
         changed_fields=list(changes.keys()),
         # Strip secrets from the audit row — ``token`` value never
         # leaves the commit boundary.
-        new_value={k: v for k, v in changes.items() if k != "token"},
+        new_value={
+            **{k: v for k, v in changes.items() if k != "token"},
+            **({"records_removed": records_removed} if records_removed else {}),
+        },
     )
     await db.commit()
     await db.refresh(c)
@@ -650,6 +693,16 @@ async def delete_cluster(cluster_id: uuid.UUID, db: DB, user: SuperAdmin) -> Non
     c = await db.get(KubernetesCluster, cluster_id)
     if c is None:
         raise HTTPException(status_code=404, detail="Cluster not found")
+    # #2287 — hand back operator-made rows in mirrored subnets / blocks before
+    # the FK cascade can destroy them.
+    await release_integration_rows(
+        db, own_fk="kubernetes_cluster_id", target_id=c.id, user=user, target_name=c.name
+    )
+    # #7141 — queue the record deletes while the rows are still there.
+    await queue_target_record_deletes(db, own_fk="kubernetes_cluster_id", target_id=c.id)
+    # #2288 — the DNS rows cascade in the database; mark their groups' bundles dirty.
+    await mark_integration_dns_released(db, own_fk="kubernetes_cluster_id", target_id=c.id)
+    # Last: the audit chain lock comes after the zone rows (#3503).
     _audit(
         db,
         user=user,
@@ -657,13 +710,6 @@ async def delete_cluster(cluster_id: uuid.UUID, db: DB, user: SuperAdmin) -> Non
         cluster_id=c.id,
         cluster_name=c.name,
     )
-    # #2287 — hand back operator-made rows in mirrored subnets / blocks before
-    # the FK cascade can destroy them.
-    await release_integration_rows(
-        db, own_fk="kubernetes_cluster_id", target_id=c.id, user=user, target_name=c.name
-    )
-    # #2288 — the DNS rows cascade in the database; mark their groups' bundles dirty.
-    await mark_integration_dns_released(db, own_fk="kubernetes_cluster_id", target_id=c.id)
     await db.delete(c)
     await db.commit()
 
@@ -727,7 +773,11 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="Cluster not found")
         require_secret_for_changed_connection(
             stored,
-            {"api_server_url": body.api_server_url, "token": body.token},
+            {
+                "api_server_url": body.api_server_url,
+                "token": body.token,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("api_server_url",),
             secrets={"token": stored.token_encrypted},
         )
@@ -793,7 +843,11 @@ async def detect_cidrs(body: DetectCIDRsRequest, db: DB, _: SuperAdmin) -> Detec
             raise HTTPException(status_code=404, detail="Cluster not found")
         require_secret_for_changed_connection(
             stored,
-            {"api_server_url": body.api_server_url, "token": body.token},
+            {
+                "api_server_url": body.api_server_url,
+                "token": body.token,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("api_server_url",),
             secrets={"token": stored.token_encrypted},
         )

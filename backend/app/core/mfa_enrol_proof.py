@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 import structlog
 
 from app.config import settings
-from app.core.redis_client import make_async_redis
+from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis
 
 logger = structlog.get_logger(__name__)
 
@@ -55,7 +55,9 @@ def _flow_key(flow_id: str) -> str:
 
 async def grant_proof(user_id: object, session_id: object) -> None:
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+        )
         try:
             await r.set(_proof_key(user_id, session_id), "1", ex=PROOF_TTL_SECONDS)
         finally:
@@ -68,7 +70,9 @@ async def grant_proof(user_id: object, session_id: object) -> None:
 async def consume_proof(user_id: object, session_id: object) -> bool:
     """True exactly once per granted proof; False when there is none."""
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+        )
         try:
             return (await r.getdel(_proof_key(user_id, session_id))) is not None
         finally:
@@ -82,7 +86,9 @@ async def claim_flow(flow_id: str) -> bool:
     """Spend a started round trip. True on its first callback, False on a
     replay of the same ``state`` + code (or relay state + Response)."""
     try:
-        r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+        r = make_async_redis(
+            settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+        )
         try:
             return bool(await r.set(_flow_key(flow_id), "1", ex=FLOW_TTL_SECONDS * 2, nx=True))
         finally:

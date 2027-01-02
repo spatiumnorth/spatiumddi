@@ -98,6 +98,13 @@ def _azure_driver(monkeypatch: pytest.MonkeyPatch, client: Any) -> Any:
 
     driver = AzureDNSDriver()
     monkeypatch.setattr(driver, "_client", lambda creds: client)
+
+    # The transport answers the zone call only; what the zone holds is looked
+    # at since #7080 (tests/test_dns_hosted_existing_zone_7080.py).
+    async def _no_records(*_a: Any, **_k: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(driver, "_live_records", _no_records)
     return driver
 
 
@@ -246,8 +253,10 @@ async def test_google_create_409_with_matching_dns_name_means_exists(
         {
             ("POST", "/managedZones"): [_gerr(409, "alreadyExists")],
             ("GET", "/managedZones"): [
-                (200, {"managedZones": [_gzone("new-example-com", "new.example.com.")]})
+                (200, {"managedZones": []}),
+                (200, {"managedZones": [_gzone("new-example-com", "new.example.com.")]}),
             ],
+            ("GET", "/rrsets"): [(200, {"rrsets": []})],
         }
     )
     driver = _google_driver(monkeypatch, session)
@@ -265,7 +274,10 @@ async def test_google_create_409_on_a_slug_another_domain_holds_raises(
     session = _FakeSession(
         {
             ("POST", "/managedZones"): [_gerr(409, "alreadyExists")],
-            ("GET", "/managedZones"): [(200, {"managedZones": [_gzone("a-b-com", "a.b.com.")]})],
+            ("GET", "/managedZones"): [
+                (200, {"managedZones": [_gzone("a-b-com", "a.b.com.")]}),
+                (200, {"managedZones": [_gzone("a-b-com", "a.b.com.")]}),
+            ],
         }
     )
     driver = _google_driver(monkeypatch, session)
@@ -277,7 +289,12 @@ async def test_google_create_409_on_a_slug_another_domain_holds_raises(
 async def test_google_create_other_errors_raise(
     monkeypatch: pytest.MonkeyPatch, status: int, reason: str
 ) -> None:
-    session = _FakeSession({("POST", "/managedZones"): [_gerr(status, reason)]})
+    session = _FakeSession(
+        {
+            ("GET", "/managedZones"): [(200, {"managedZones": []})],
+            ("POST", "/managedZones"): [_gerr(status, reason)],
+        }
+    )
     driver = _google_driver(monkeypatch, session)
     with pytest.raises(CloudDNSError):
         await driver._apply_zone(
@@ -287,7 +304,10 @@ async def test_google_create_other_errors_raise(
 
 async def test_google_create_201_is_a_change(monkeypatch: pytest.MonkeyPatch) -> None:
     session = _FakeSession(
-        {("POST", "/managedZones"): [(200, _gzone("new-example-com", "new.example.com."))]}
+        {
+            ("GET", "/managedZones"): [(200, {"managedZones": []})],
+            ("POST", "/managedZones"): [(200, _gzone("new-example-com", "new.example.com."))],
+        }
     )
     driver = _google_driver(monkeypatch, session)
     changed = await driver._apply_zone(
@@ -304,6 +324,7 @@ async def test_google_delete_404_from_the_delete_call_means_gone(
             ("GET", "/managedZones"): [
                 (200, {"managedZones": [_gzone("gone-example-com", "gone.example.com.")]})
             ],
+            ("GET", "/rrsets"): [(200, {"rrsets": []})],
             ("DELETE", "/managedZones/gone-example-com"): [_gerr(404, "notFound")],
         }
     )
@@ -325,6 +346,7 @@ async def test_google_delete_other_errors_raise(
             ("GET", "/managedZones"): [
                 (200, {"managedZones": [_gzone("gone-example-com", "gone.example.com.")]})
             ],
+            ("GET", "/rrsets"): [(200, {"rrsets": []})],
             ("DELETE", "/managedZones/gone-example-com"): [_gerr(status, reason)],
         }
     )

@@ -35,6 +35,8 @@ from typing import Any
 
 import structlog
 
+from app.core.address_text import parse_network
+
 log = structlog.get_logger(__name__)
 
 
@@ -54,11 +56,14 @@ def _validated_cidrs(raw: list[Any]) -> list[str]:
         if not s:
             continue
         try:
-            net = ipaddress.ip_network(s, strict=False)
+            net = parse_network(s)
         except (ValueError, TypeError) as exc:
             log.warning("firewall.invalid_cidr", value=s, error=str(exc))
             continue
-        out.append(str(net))
+        # Built from the parsed bytes and prefix length, so nothing of the
+        # text as typed reaches the nft body.
+        address = ipaddress.ip_address(net.network_address.packed)
+        out.append(f"{address}/{net.prefixlen}")
     return out
 
 
@@ -127,6 +132,33 @@ def _emit_family_rule(
         lines.append(f'ip6 saddr {{ {", ".join(v6)} }} {rule_suffix} comment "{comment}-v6"')
 
 
+def _emit_pod_rule(
+    lines: list[str],
+    v4: list[str],
+    v6: list[str],
+    rule_suffix: str,
+    comment: str,
+    *,
+    has_peers: bool,
+) -> None:
+    """``_emit_family_rule`` for pod and Service sources: tied to the pod
+    bridge, where this node's pods arrive.
+
+    Another node's pod reaches this node's address masqueraded to that node's
+    address over IPv4, so the peer rules cover it. k3s does not masquerade
+    IPv6: there it arrives on the LAN from its pod address, so with peers the
+    IPv6 rule names no interface (spatium-cluster-scope refuses the addresses
+    that are not a peer's).
+    """
+    if v4:
+        lines.append(
+            f'iifname "cni0" ip saddr {{ {", ".join(v4)} }} {rule_suffix} comment "{comment}-v4"'
+        )
+    if v6:
+        tie = "" if has_peers else 'iifname "cni0" '
+        lines.append(f'{tie}ip6 saddr {{ {", ".join(v6)} }} {rule_suffix} comment "{comment}-v6"')
+
+
 def _dhcp_ha_rule(
     role_assignment: dict[str, Any], roles: list[str]
 ) -> tuple[int, list[str], list[str]] | None:
@@ -152,6 +184,32 @@ def _dhcp_ha_rule(
     if not 1 <= port <= 65535:
         return None
     v4, v6 = _split_families(role_assignment.get("dhcp_ha_peer_cidrs") or [])
+    if not (v4 or v6):
+        return None
+    return port, v4, v6
+
+
+def _bmp_rule(
+    role_assignment: dict[str, Any], roles: list[str]
+) -> tuple[int, list[str], list[str]] | None:
+    """#4625 — the collector's BMP listener: ``(port, v4, v6 routers)``, or None.
+
+    Scoped to the configured routers' addresses, never ``any``: BMP has no
+    authentication. Ignored without the looking-glass role, a valid port or a
+    single valid source. Keep byte-identical across the three renderers.
+    """
+    if "looking-glass" not in roles:
+        return None
+    raw = role_assignment.get("bmp_port")
+    if raw is None:
+        return None
+    try:
+        port = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if not 1 <= port <= 65535:
+        return None
+    v4, v6 = _split_families(role_assignment.get("bmp_source_cidrs") or [])
     if not (v4 or v6):
         return None
     return port, v4, v6
@@ -284,6 +342,14 @@ def compile_firewall_body(
             lines.append("")
             lines.append("# ── Per-role service ports ─────────────────────────────")
         _emit_family_rule(lines, ha_v4, ha_v6, f"tcp dport {ha_port} accept", "role:dhcp-ha")
+    # #4625 — BMP listener, scoped to the configured routers.
+    bmp = _bmp_rule(role_assignment, roles)
+    if bmp is not None:
+        bmp_port, bmp_v4, bmp_v6 = bmp
+        if not (role_udp or role_tcp or ha):
+            lines.append("")
+            lines.append("# ── Per-role service ports ─────────────────────────────")
+        _emit_family_rule(lines, bmp_v4, bmp_v6, f"tcp dport {bmp_port} accept", "role:lg-bmp")
 
     if is_cp:
         lines.append("")
@@ -293,29 +359,18 @@ def compile_firewall_body(
             _emit_family_rule(
                 lines, peer_v4, peer_v6, f"tcp dport {etcd_kubelet} accept", "k3s-peer"
             )
-        api_v4, api_v6 = _split_families(
-            list(cluster_peer_cidrs or [])
-            + list(pod_cidrs or [])
-            + list(service_cidrs or [])
-            + list(kubeapi_cidrs)
-        )
-        if api_v4 or api_v6:
-            _emit_family_rule(
-                lines,
-                api_v4,
-                api_v6,
-                f"tcp dport {_K3S_APISERVER_TCP} accept",
-                "kubeapi",
-            )
-        kubelet_v4, kubelet_v6 = _split_families(list(pod_cidrs or []) + list(service_cidrs or []))
-        if kubelet_v4 or kubelet_v6:
-            _emit_family_rule(
-                lines,
-                kubelet_v4,
-                kubelet_v6,
-                f"tcp dport {_K3S_KUBELET_TCP} accept",
-                "kubelet",
-            )
+        # apiserver 6443 — peers ∪ kubeapi_expose from any interface, pod ∪
+        # svc from the pod bridge.
+        api_v4, api_v6 = _split_families(list(cluster_peer_cidrs or []) + list(kubeapi_cidrs))
+        pods_v4, pods_v6 = _split_families(list(pod_cidrs or []) + list(service_cidrs or []))
+        has_peers = bool(peer_v4 or peer_v6)
+        api_port = f"tcp dport {_K3S_APISERVER_TCP} accept"
+        _emit_family_rule(lines, api_v4, api_v6, api_port, "kubeapi")
+        _emit_pod_rule(lines, pods_v4, pods_v6, api_port, "kubeapi-pods", has_peers=has_peers)
+        # kubelet 10250 — pod ∪ svc (peers are covered by the k3s-peer rule
+        # above). Emitted whenever this is a CP node, single or HA.
+        kubelet_port = f"tcp dport {_K3S_KUBELET_TCP} accept"
+        _emit_pod_rule(lines, pods_v4, pods_v6, kubelet_port, "kubelet", has_peers=has_peers)
         if (peer_v4 or peer_v6) and cp_member_count >= 2 and vip_configured:
             _emit_family_rule(
                 lines,
@@ -361,6 +416,8 @@ async def firewall_bundle(
     web_ui_allowed_cidrs: list[Any] | None = None,
     ssh_scope_cidrs: list[Any] | None = None,
     firewall_logging_enabled: bool = False,
+    mgmt_cidrs: list[Any] | None = None,
+    vip_cidrs: list[Any] | None = None,
 ) -> dict[str, Any]:
     """The ``firewall_settings`` block shipped on the supervisor heartbeat.
 
@@ -398,6 +455,8 @@ async def firewall_bundle(
         appliance_policy=appliance_policy,
         web_ui_allowed_cidrs=web_ui_allowed_cidrs,
         ssh_scope_cidrs=ssh_scope_cidrs,
+        mgmt_cidrs=mgmt_cidrs,
+        vip_cidrs=vip_cidrs,
     )
     if firewall_logging_enabled:
         # #404 — a rate-limited catch-all log just before the chain's

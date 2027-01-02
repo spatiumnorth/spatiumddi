@@ -146,7 +146,7 @@ def _recency(default: int, what: str) -> ParamSpec:
     )
 
 
-def _floor(label: str, default: int, hint: str) -> ParamSpec:
+def _floor(label: str, default: int | None, hint: str) -> ParamSpec:
     # ``min_free_addresses`` is reused as an absolute floor by these rules;
     # the API validator requires >= 1.
     return ParamSpec(
@@ -201,6 +201,21 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
         ],
     ),
     (a.RULE_TYPE_DECOM_EXPIRING, "Subnet decommission approaching", "IPAM", [_expiry()]),
+    (a.RULE_TYPE_SUBNET_HOLD_EXPIRING, "Subnet hold expiring", "IPAM", [_expiry()]),
+    (
+        a.RULE_TYPE_SUBNET_CAPACITY_FORECAST,
+        "Subnet projected to fill up",
+        "IPAM",
+        [
+            _days(
+                "Days until full",
+                a._CAPACITY_FORECAST_DEFAULT_DAYS,
+                "Fires when the last 30 days of utilisation history trend to 100% "
+                "within this many days. Needs 14+ daily snapshots; no forecast for "
+                "a flat or falling trend. History is kept 90 days.",
+            )
+        ],
+    ),
     (
         a.RULE_TYPE_IP_FREE_BUT_RESPONDING,
         "IP marked free but responding",
@@ -303,6 +318,29 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
                 "Fires when the kernel socket dropped at least this many packets "
                 "over the window.",
             )
+        ],
+    ),
+    (
+        a.RULE_TYPE_DHCP_DISCOVER_FLOOD,
+        "DHCP DISCOVER flood (one MAC or relay)",
+        "DHCP",
+        [
+            _count(
+                "DISCOVERs per minute from one MAC",
+                a._DHCP_DISCOVER_PER_MIN_DEFAULT,
+                "Fires when one client MAC sends DHCPDISCOVERs at this rate or "
+                "faster. A real client sends a few while it waits for an OFFER, "
+                "then stops. Enabling the rule starts the Kea agents' DISCOVER "
+                "watch; Windows DHCP servers cannot be watched.",
+                min_=1,
+            ),
+            _floor(
+                "Distinct MACs per relay (optional)",
+                None,
+                "Also fire when one relay forwarded DISCOVERs for at least this "
+                "many different client MACs in one window (a MAC-rotating flood). "
+                "Leave empty to watch the per-MAC rate only.",
+            ),
         ],
     ),
     (a.RULE_TYPE_DHCP_AGENT_DUPLICATE_INSTANCE, "Two DHCP agents on one server", "DHCP", []),
@@ -413,6 +451,67 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
     (a.RULE_TYPE_DNS_BLOCKLIST_FEED_STALE, "DNS blocklist feed stale", "DNS", []),
     (a.RULE_TYPE_DNS_POOL_HEALTH_STALE, "DNS pool health checks stale", "DNS", []),
     (
+        a.RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
+        "DNS secondary zone transfer failing",
+        "DNS",
+        [
+            _count(
+                "Consecutive missed refreshes",
+                3,
+                "Fires once a secondary has missed this many refresh attempts in a "
+                "row, estimated from its own SOA refresh and retry timers (the "
+                "daemon names no count or reason). An expired copy always fires, "
+                "critical. Default 3.",
+                min_=1,
+                max_=1000,
+            )
+        ],
+    ),
+    (
+        a.RULE_TYPE_DNS_TRANSFER_REFUSED,
+        "DNS zone transfer refused",
+        "DNS",
+        [
+            _count(
+                "Refused requests per hour",
+                3,
+                "Fires once one client address has had this many zone-transfer "
+                "requests for one zone refused within an hour, from the "
+                "primary's own xfer-out / security log. Default 3.",
+                min_=1,
+                max_=100000,
+            )
+        ],
+    ),
+    (
+        a.RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT,
+        "DNS zone transferred to an unexpected client",
+        "DNS",
+        [],
+    ),
+    (
+        a.RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
+        "DNS secondary zone stale",
+        "DNS",
+        [
+            _count(
+                "Stale after (x SOA refresh)",
+                3,
+                "Fires when no refresh has succeeded within this many times the "
+                "zone's SOA refresh interval. Default 3.",
+                min_=1,
+                max_=1000,
+            ),
+            _days(
+                "Expiring within (days)",
+                1,
+                "Also fires, critical, when the copy expires within this many days "
+                "without a refresh. Default 1.",
+            ),
+        ],
+    ),
+    (a.RULE_TYPE_DNS_DELEGATION_UNHEALTHY, "DNS delegation unhealthy", "DNS", []),
+    (
         a.RULE_TYPE_LOG_FORWARD_DROPPING,
         "Log stream forwarding dropping entries",
         "Infrastructure",
@@ -507,11 +606,31 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
     (a.RULE_TYPE_FIREWALL_APPLY_STALLED, "Firewall apply stalled", "Infrastructure", []),
     (a.RULE_TYPE_AGENT_CONFIG_REJECTED, "Agent rejected its configuration", "Infrastructure", []),
     (a.RULE_TYPE_AGENT_SPOOL_TRIMMED, "Agent spool trimmed", "Infrastructure", []),
+    (
+        a.RULE_TYPE_AGENT_VERSION_SKEW,
+        "Agent on another release",
+        "Infrastructure",
+        [
+            _days(
+                "Different for longer than (days)",
+                a._AGENT_VERSION_SKEW_DAYS,
+                "Fires when a DNS or DHCP agent has run another release than the "
+                "control plane for this long. Dev and nightly builds, and agentless "
+                "servers, never match. Default 1.",
+            )
+        ],
+    ),
     (a.RULE_TYPE_DNS_MEMORY_PRESSURE, "DNS group near its memory limit", "Infrastructure", []),
     (a.RULE_TYPE_AGENT_DAEMON_DEGRADED, "Agent daemon degraded", "Infrastructure", []),
     (a.RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED, "Agent bundle render failed", "Infrastructure", []),
     (a.RULE_TYPE_AUDIT_CHAIN_BROKEN, "Audit chain broken", "Infrastructure", []),
     (a.RULE_TYPE_SCHEMA_BEHIND_HEAD, "Database schema behind head", "Infrastructure", []),
+    (
+        a.RULE_TYPE_CHANGE_REQUEST_PENDING,
+        "Change request awaiting approval",
+        "Governance",
+        [],
+    ),
     # ── Backup ─────────────────────────────────────────────────────────
     (a.RULE_TYPE_BACKUP_FAILED, "Backup failed", "Backup", []),
     (
@@ -684,6 +803,12 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
         "Security",
         [],
     ),
+    (
+        a.RULE_TYPE_CT_UNEXPECTED_CERT,
+        "Unexpected certificate in Certificate Transparency logs",
+        "Security",
+        [],
+    ),
     (a.RULE_TYPE_ACME_MANUAL_RENEWAL, "ACME certificate needs manual renewal", "Security", []),
 ]
 
@@ -703,7 +828,9 @@ _DESCRIPTIONS: dict[str, str] = {
     a.RULE_TYPE_DOMAIN_DNSSEC_CHANGED: (
         "Fires once when a domain's dnssec_signed flag flips at the parent "
         "zone (DS records appearing or disappearing). Auto-resolves after 7 "
-        "days; can be marked resolved manually."
+        "days; can be marked resolved manually. The first registry answer for "
+        "a domain is recorded as a baseline without paging; a domain no "
+        "registry has answered for is skipped."
     ),
     a.RULE_TYPE_CIRCUIT_STATUS_CHANGED: (
         "Fires once when a circuit transitions into suspended or decom. "

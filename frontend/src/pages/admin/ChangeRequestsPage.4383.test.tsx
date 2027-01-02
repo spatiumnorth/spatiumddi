@@ -93,7 +93,7 @@ describe("admin change-request History paging", { timeout: 15000 }, () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: /history/i }));
+    fireEvent.click(await screen.findByRole("tab", { name: /history/i }));
     await screen.findByText("op-h0");
     const first = listPage.mock.calls.find((c) =>
       c[0].states?.includes("executed"),

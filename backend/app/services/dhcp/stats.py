@@ -12,10 +12,10 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.dhcp import DHCPLease
+from app.models.dhcp import DHCPLease, DHCPServer
 
 # range -> window length in seconds. Single source of truth for both the REST
 # endpoint and the MCP tool. Validation indexes this dict (the key is never
@@ -37,6 +37,20 @@ STATS_BUCKET_SECONDS: dict[str, int] = {
     "24h": 300,
     "7d": 1800,
 }
+
+
+def lease_identity() -> ColumnElement:
+    """What to count once per lease across servers (#7248). Join ``DHCPServer``.
+
+    Each HA peer holds its own row of one lease, so a row count doubles. The
+    address alone would merge too much: the same private address can be leased
+    in two groups, or in two scopes (two IP spaces).
+    """
+    return tuple_(
+        func.coalesce(DHCPServer.server_group_id, DHCPServer.id),
+        DHCPLease.scope_id,
+        DHCPLease.ip_address,
+    )
 
 
 async def active_lease_count(db: AsyncSession, server_id: uuid.UUID) -> int:

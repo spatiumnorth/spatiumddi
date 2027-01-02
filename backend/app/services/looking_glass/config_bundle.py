@@ -28,7 +28,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import decrypt_str
-from app.models.bgp_looking_glass import BGPLGPeer, LookingGlassCollector
+from app.models.bgp_looking_glass import (
+    PEER_SOURCE_BGP,
+    BGPLGBMPRouter,
+    BGPLGPeer,
+    LookingGlassCollector,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -52,10 +57,25 @@ class LGPeerDef:
 
 
 @dataclass
+class LGBMPRouterDef:
+    """One router the collector accepts a BMP session from (#4625)."""
+
+    router_id: str
+    name: str
+    source_address: str
+    views: tuple[str, ...]
+    max_routes: int
+    # Sent so that any edit of the entry reaches the collector: it lifts the
+    # router's path-limit hold (#4625).
+    description: str = ""
+
+
+@dataclass
 class LGConfigBundle:
     collector_id: str
     collector_name: str
     peers: tuple[LGPeerDef, ...] = ()
+    bmp_routers: tuple[LGBMPRouterDef, ...] = ()
     generated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     etag: str = ""
 
@@ -73,6 +93,10 @@ class LGConfigBundle:
             "collector_name": self.collector_name,
             "peers": [asdict(p) for p in self.peers],
         }
+        # Added only when there are any, so an install without BMP keeps the
+        # ETag it had before the upgrade.
+        if self.bmp_routers:
+            payload["bmp_routers"] = [asdict(r) for r in self.bmp_routers]
         blob = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
         return "sha256:" + hashlib.sha256(blob).hexdigest()
 
@@ -87,8 +111,29 @@ async def build_lg_config_bundle(
     torn down. So the operator's disable actually takes effect on the box.
     """
     peers: list[LGPeerDef] = []
+    bmp_routers: list[LGBMPRouterDef] = []
 
     if collector.enabled:
+        for router in (
+            await db.execute(
+                select(BGPLGBMPRouter)
+                .where(
+                    BGPLGBMPRouter.collector_id == collector.id,
+                    BGPLGBMPRouter.enabled.is_(True),
+                )
+                .order_by(BGPLGBMPRouter.id)
+            )
+        ).scalars():
+            bmp_routers.append(
+                LGBMPRouterDef(
+                    router_id=str(router.id),
+                    name=router.name,
+                    source_address=str(router.source_address),
+                    views=tuple(sorted(router.views or ())),
+                    max_routes=router.max_routes,
+                    description=router.description or "",
+                )
+            )
         rows = list(
             (
                 await db.execute(
@@ -96,6 +141,8 @@ async def build_lg_config_bundle(
                     .where(
                         BGPLGPeer.collector_id == collector.id,
                         BGPLGPeer.enabled.is_(True),
+                        # BMP neighbours are observed, never dialled.
+                        BGPLGPeer.source == PEER_SOURCE_BGP,
                     )
                     .order_by(BGPLGPeer.id)
                 )
@@ -143,10 +190,11 @@ async def build_lg_config_bundle(
         collector_id=str(collector.id),
         collector_name=collector.name,
         peers=tuple(peers),
+        bmp_routers=tuple(bmp_routers),
         generated_at=datetime.now(UTC),
     )
     bundle.etag = bundle.compute_etag()
     return bundle
 
 
-__all__ = ["LGConfigBundle", "LGPeerDef", "build_lg_config_bundle"]
+__all__ = ["LGBMPRouterDef", "LGConfigBundle", "LGPeerDef", "build_lg_config_bundle"]

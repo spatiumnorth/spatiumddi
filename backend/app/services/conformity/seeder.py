@@ -366,6 +366,72 @@ _BUILTIN_POLICIES: list[dict[str, object]] = [
         "check_kind": "bacnet_vendor_id_unknown",
         "check_args": {},
     },
+    # ── LoRaWAN registry (issue #4747) ──────────────────────────────
+    {
+        "name": "LoRaWAN gateway EUIs are unique",
+        "description": (
+            "A gateway EUI-64 identifies one gateway to the network server. A database constraint already enforces this, so a finding means rows arrived by a path that bypassed the ORM."
+        ),
+        "framework": "custom",
+        "reference": "LoRaWAN Backend Interfaces (TS002)",
+        "severity": "critical",
+        "target_kind": "platform",
+        "target_filter": {},
+        "check_kind": "lorawan_duplicate_gateway_eui",
+        "check_args": {},
+    },
+    {
+        "name": "LoRaWAN gateways have an IPAM address",
+        "description": (
+            "Advisory. A gateway with no IPAM address has no DHCP reservation, DNS name or subnet context behind it."
+        ),
+        "framework": "custom",
+        "reference": None,
+        "severity": "info",
+        "target_kind": "platform",
+        "target_filter": {},
+        "check_kind": "lorawan_gateway_no_address",
+        "check_args": {},
+    },
+    {
+        "name": "LoRaWAN DevAddr blocks sit inside their NetID",
+        "description": (
+            "Each DevAddr block must fall inside the address range its NetID owns, derived from the NetID Type and NwkID (TS002 DevAddr format table)."
+        ),
+        "framework": "custom",
+        "reference": "LoRaWAN Backend Interfaces (TS002)",
+        "severity": "warning",
+        "target_kind": "platform",
+        "target_filter": {},
+        "check_kind": "lorawan_block_outside_netid_prefix",
+        "check_args": {},
+    },
+    {
+        "name": "LoRaWAN DevAddr blocks do not overlap",
+        "description": (
+            "Two overlapping DevAddr blocks hand the same device addresses to two tenants or regions."
+        ),
+        "framework": "custom",
+        "reference": "LoRaWAN Backend Interfaces (TS002)",
+        "severity": "critical",
+        "target_kind": "platform",
+        "target_filter": {},
+        "check_kind": "lorawan_devaddr_block_overlap",
+        "check_args": {},
+    },
+    {
+        "name": "LoRaWAN public NetIDs avoid reserved values",
+        "description": (
+            "NetIDs 0x000000 and 0x000001 are reserved for private and experimental networks; a network declared public should hold an Alliance-allocated NetID."
+        ),
+        "framework": "custom",
+        "reference": "LoRaWAN Backend Interfaces (TS002)",
+        "severity": "warning",
+        "target_kind": "platform",
+        "target_filter": {},
+        "check_kind": "lorawan_public_netid_reserved",
+        "check_args": {},
+    },
     # ── Industrial / OT segmentation (issue #542) ───────────────────
     {
         "name": "OT devices match their subnet's Purdue level",
@@ -417,6 +483,27 @@ _BUILTIN_POLICIES: list[dict[str, object]] = [
         "target_kind": "subnet",
         "target_filter": {},
         "check_kind": "fragile_subnet_probed",
+        "check_args": {},
+    },
+    # ── DHCP served by two systems (issue #4724) ────────────────────
+    {
+        "name": "Subnets are answered by one DHCP system",
+        "description": (
+            "A subnet that two uncoordinated DHCP systems both answer for — a "
+            "Kea group and a Windows DHCP group, or either and a firewall "
+            "mirroring DHCP leases onto it — gives clients two offers with "
+            "different options, and the fault looks intermittent. Fails when "
+            "the systems' address ranges overlap; warns when they share only "
+            "the prefix. A failover pair (Kea HA, Windows failover) is one "
+            "system and passes. Read from stored scopes and mirrors; nothing "
+            "is probed. Expect it to flag a cutover in progress."
+        ),
+        "framework": "custom",
+        "reference": None,
+        "severity": "warning",
+        "target_kind": "subnet",
+        "target_filter": {},
+        "check_kind": "dhcp_single_system",
         "check_args": {},
     },
 ]

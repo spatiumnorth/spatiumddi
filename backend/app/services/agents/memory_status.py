@@ -124,7 +124,8 @@ async def apply_reported_memory(
     # An upsert, not get-then-add: the agent's metric push creates the same
     # (server, minute) row and the two requests can race at the minute edge.
     # Only the mem_* columns are touched, so the counters stay the metric
-    # push's; a row created here takes their Python-side 0 defaults until it arrives.
+    # push's; a row created here takes their Python-side 0 defaults until it arrives,
+    # so readers of the counters filter on ``counted_minute`` (#6213).
     peak = max((p for p in (report.peak_bytes, report.used_bytes) if p is not None), default=None)
     values = {
         "server_id": server.id,

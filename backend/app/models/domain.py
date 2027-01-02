@@ -75,27 +75,39 @@ class Domain(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     nameserver_drift: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
-    dnssec_signed: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=False, server_default="false"
-    )
+    # NULL until a registry has answered (#6255): "false" is an answer
+    # (unsigned), so it cannot also stand for "nothing has been asked yet".
+    dnssec_signed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     # ── WHOIS bookkeeping ────────────────────────────────────────────
-    # ``whois_data`` carries the raw RDAP response (or None on
-    # unreachable). The endpoint surfaces it back to the UI as a
-    # collapsible JSON viewer so operators can dig into the original
-    # registry payload without leaving SpatiumDDI.
+    # ``whois_data`` carries the last successful answer: the raw RDAP
+    # response, or for a port-43 WHOIS lookup or a registry RDAP server IANA
+    # does not list (#6190) the parsed facts only
+    # (the answer text holds contacts and is never stored). A failed lookup
+    # leaves it, and every registration column, as it was. The endpoint
+    # surfaces it back to the UI as a collapsible JSON viewer.
     whois_last_checked_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
     whois_data: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # whois_state: ok | drift | expiring | expired | unreachable | unknown
-    # | n/a  — "n/a" (#986) is a name whose TLD is not delegated, so there
-    # is no registry to query; the refresh skips it rather than reporting
-    # the registry as unreachable. Mirrors ``asn.whois_state="n/a"`` for a
-    # private AS number.
+    # | n/a  — "n/a" (#986, #6189) is a name with no server to query: no
+    # registry behind it, or a registry without an RDAP service. The refresh
+    # skips it rather than reporting the registry as unreachable. Mirrors
+    # ``asn.whois_state="n/a"`` for a private AS number.
     whois_state: Mapped[str] = mapped_column(
         String(16), nullable=False, default="unknown", server_default="unknown"
     )
+
+    # #6190 — where the registration columns came from (``rdap`` | ``whois``)
+    # and when. NULL until a lookup has answered.
+    data_source: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    data_fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Why the last WHOIS attempt produced nothing (see
+    # ``services.whois.WhoisError``; ``unsupported_format`` for a registry
+    # with no parser) and which server it concerned. NULL after a success.
+    lookup_error: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    lookup_server: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     # When the scheduled task should next consider this row. NULL means
     # "never refreshed yet — pick up on the next sweep". The task

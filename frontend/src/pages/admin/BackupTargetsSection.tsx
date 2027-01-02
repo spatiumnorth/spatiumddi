@@ -21,20 +21,31 @@ import {
   backupTargetsApi,
   formatApiError,
   type BackupArchiveListing,
+  type BackupCleanupResult,
   type BackupTarget,
   type BackupTargetCreate,
   type BackupTargetKind,
   type BackupTargetUpdate,
 } from "@/lib/api";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import {
   clearRestoreInFlight,
   markRestoreInFlight,
+  settleRestoreNote,
 } from "@/lib/restoreInFlight";
 import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { ListReadError } from "@/components/ui/list-read-error";
+import { urlKindOf } from "./backupGitUrl";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
+import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
+import { AccessRestrictionNotice } from "./AccessRestrictionNotice";
+import { isSecretsExcluded } from "./secretsExcluded";
 import { FormError } from "@/components/ui/form-error";
+import { Modal } from "@/components/ui/modal";
+import { StepUpSection } from "@/components/StepUpSection";
+import { isStepUpRequired, stepUpBody } from "@/lib/stepup";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 import { disabledBecause } from "@/hooks/usePermissions";
@@ -78,6 +89,12 @@ const BACKUP_DESTINATION_KEYS = [
 const TRANSPORT_REASK_HINT =
   "Re-enter the credential: the connection settings changed to a less protected transport.";
 const TRANSPORT_REASK_PLACEHOLDER = "re-enter for the changed transport";
+const HOSTKEYS_REASK_HINT =
+  "Re-enter the credential: the trusted host keys (known_hosts) changed.";
+const HOSTKEYS_REASK_PLACEHOLDER = "re-enter for the changed host keys";
+const CA_REASK_HINT =
+  "Re-enter the credential: the trusted CA certificate changed.";
+const CA_REASK_PLACEHOLDER = "re-enter for the changed CA certificate";
 
 const cfgText = (
   c: Record<string, unknown> | undefined,
@@ -110,16 +127,47 @@ function transportLevel(
 
 // A weaker transport, or other trusted host keys, ask for the stored
 // credential again exactly as a new host does (the API refuses otherwise).
+function isWeaker(
+  kind: string,
+  edited: Record<string, unknown>,
+  stored: Record<string, unknown> | undefined,
+): boolean {
+  return transportLevel(kind, edited) < transportLevel(kind, stored);
+}
+
+function hostKeysChanged(
+  kind: string,
+  edited: Record<string, unknown>,
+  stored: Record<string, unknown> | undefined,
+): boolean {
+  return (
+    (kind === "scp" || kind === "git") &&
+    String(edited.known_hosts ?? "") !== String(stored?.known_hosts ?? "")
+  );
+}
+
+// #5701 — the CA a git destination trusts counts like its host keys.
+function caBundleChanged(
+  kind: string,
+  edited: Record<string, unknown>,
+  stored: Record<string, unknown> | undefined,
+): boolean {
+  return (
+    kind === "git" &&
+    String(edited.ca_bundle ?? "") !== String(stored?.ca_bundle ?? "")
+  );
+}
+
 function transportReask(
   kind: string,
   edited: Record<string, unknown>,
   stored: Record<string, unknown> | undefined,
 ): string {
-  const weaker = transportLevel(kind, edited) < transportLevel(kind, stored);
-  const keys =
-    (kind === "scp" || kind === "git") &&
-    String(edited.known_hosts ?? "") !== String(stored?.known_hosts ?? "");
-  return weaker || keys ? "changed" : "";
+  return isWeaker(kind, edited, stored) ||
+    hostKeysChanged(kind, edited, stored) ||
+    caBundleChanged(kind, edited, stored)
+    ? "changed"
+    : "";
 }
 
 // Settings the API reads as numbers (#3946). The form holds every value as
@@ -240,6 +288,7 @@ function TargetRow({
   const testMut = useMutation({
     mutationFn: () => backupTargetsApi.test(target.id),
   });
+  const confirmDelete = useConfirmAction<BackupTarget>();
   const deleteMut = useMutation({
     mutationFn: () => backupTargetsApi.remove(target.id),
     onSuccess: onAfterChange,
@@ -282,14 +331,13 @@ function TargetRow({
             {target.last_run_at && (
               <span>
                 last: {new Date(target.last_run_at).toLocaleString()}{" "}
-                {target.last_run_filename && (
+                {/* A run settled by a restore has no size (#6725). */}
+                {target.last_run_filename && target.last_run_bytes != null && (
                   <code className="font-mono">
                     (
-                    {(target.last_run_bytes ?? 0) / 1024 / 1024 < 1
+                    {target.last_run_bytes / 1024 / 1024 < 1
                       ? `${target.last_run_bytes} B`
-                      : `${((target.last_run_bytes ?? 0) / 1024 / 1024).toFixed(
-                          2,
-                        )} MB`}
+                      : `${(target.last_run_bytes / 1024 / 1024).toFixed(2)} MB`}
                     )
                   </code>
                 )}
@@ -332,6 +380,7 @@ function TargetRow({
         <div className="flex items-center gap-1">
           <IconButton
             title="Run now"
+            description="Starts a backup of this target now, outside its schedule."
             icon={
               runMut.isPending ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -349,6 +398,7 @@ function TargetRow({
           />
           <IconButton
             title="Test connection"
+            description="Writes and removes a tiny test file at the destination to check it is reachable. No backup is made."
             icon={
               testMut.isPending ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -366,17 +416,9 @@ function TargetRow({
           />
           <IconButton
             title="Delete"
+            description="Removes this target after you confirm. Archives already stored at the destination are kept."
             icon={<Trash2 className="h-3.5 w-3.5 text-destructive" />}
-            onClick={() => {
-              if (
-                confirm(
-                  `Delete target "${target.name}"? Archives stored at the destination are NOT deleted.`,
-                )
-              ) {
-                armRemovalFocus();
-                deleteMut.mutate();
-              }
-            }}
+            onClick={() => confirmDelete.ask(target)}
           />
         </div>
       </div>
@@ -386,7 +428,6 @@ function TargetRow({
         [
           [runMut, "run failed"],
           [testMut, "test failed"],
-          [deleteMut, "delete failed"],
         ] as const
       ).map(([m, fallback]) =>
         m.isError ? (
@@ -407,6 +448,7 @@ function TargetRow({
       )}
       {testMut.data?.ok && (
         <div
+          role="status"
           className={`border-t px-3 py-1.5 text-xs ${
             testMut.data.warning
               ? "bg-amber-500/5 text-amber-700 dark:text-amber-300"
@@ -452,6 +494,19 @@ function TargetRow({
               {runMut.data.deleted > 0 && (
                 <> — pruned {runMut.data.deleted} per retention</>
               )}
+              {(runMut.data.kept_unowned ?? 0) > 0 && (
+                <p className="mt-1 text-amber-700 dark:text-amber-300">
+                  Retention left {runMut.data.kept_unowned}{" "}
+                  {runMut.data.kept_unowned === 1 ? "archive" : "archives"} at
+                  this destination alone: this destination did not make{" "}
+                  {runMut.data.kept_unowned === 1 ? "it" : "them"}, or made{" "}
+                  {runMut.data.kept_unowned === 1 ? "it" : "them"} before the
+                  upgrade. Delete{" "}
+                  {runMut.data.kept_unowned === 1 ? "it" : "them"} from the
+                  archive list if nobody needs{" "}
+                  {runMut.data.kept_unowned === 1 ? "it" : "them"}.
+                </p>
+              )}
             </>
           ) : (
             <>
@@ -462,24 +517,62 @@ function TargetRow({
         </div>
       )}
       {expanded && (
-        <ArchiveList targetId={target.id} onAfterChange={onAfterChange} />
+        <ArchiveList
+          targetId={target.id}
+          lastRunFilename={target.last_run_filename}
+          writeOnly={target.write_only}
+          hasRetention={
+            !target.write_only &&
+            (target.retention_keep_last_n != null ||
+              target.retention_keep_days != null)
+          }
+          onAfterChange={onAfterChange}
+        />
       )}
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete backup target"
+        message={`Delete target "${confirmDelete.target?.name}"? Archives stored at the destination are NOT deleted.`}
+        confirmLabel={"Delete target"}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "delete failed")
+            : null
+        }
+        onConfirm={() => confirmDelete.run(() => deleteMut.mutateAsync())}
+        onClose={confirmDelete.close}
+      />
     </div>
   );
 }
 
 function ArchiveList({
   targetId,
+  lastRunFilename,
+  hasRetention,
+  writeOnly,
   onAfterChange,
 }: {
   targetId: string;
+  lastRunFilename?: string | null;
+  hasRetention: boolean;
+  writeOnly: boolean;
   onAfterChange: () => void;
 }) {
   const qc = useQueryClient();
   const q = useQuery({
     queryKey: ["backup-target-archives", targetId],
     queryFn: () => backupTargetsApi.listArchives(targetId),
+    // 409 = this kind cannot list (#5435); asking again changes nothing.
+    retry: false,
   });
+  const cannotList =
+    (q.error as { response?: { status?: number } } | null)?.response?.status ===
+    409;
+  const confirmDelete = useConfirmAction<string>();
   const deleteMut = useMutation({
     mutationFn: (filename: string) =>
       backupTargetsApi.deleteArchive(targetId, filename),
@@ -493,11 +586,9 @@ function ArchiveList({
   // Download streams the archive bytes through the api (which
   // proxies the destination's ``download(filename)``) so operators
   // never need direct credentials for the underlying S3 / SCP /
-  // Azure account.
-  const downloadMut = useMutation({
-    mutationFn: (filename: string) =>
-      backupTargetsApi.downloadArchive(targetId, filename),
-  });
+  // Azure account. The api asks for the operator step-up, so the button
+  // opens a small dialog for it.
+  const [downloading, setDownloading] = useState<string | null>(null);
   const [restoring, setRestoring] = useState<string | null>(null);
 
   return (
@@ -524,6 +615,19 @@ function ArchiveList({
           <Loader2 className="mr-1 inline h-3 w-3 animate-spin" />
           Loading…
         </div>
+      ) : cannotList ? (
+        // #5435 — a destination kind with no listing verb: not an empty
+        // destination, so do not draw the empty sentence.
+        <div role="note" className="break-words text-muted-foreground">
+          {formatApiError(q.error, "this destination cannot be listed")}
+          {lastRunFilename && (
+            <>
+              {" "}
+              Last archive written:{" "}
+              <code className="font-mono">{lastRunFilename}</code>
+            </>
+          )}
+        </div>
       ) : q.isError ? (
         <FormError className="break-words text-destructive">
           {formatApiError(q.error, "failed to list")}
@@ -541,6 +645,18 @@ function ArchiveList({
               {q.data.note}
             </div>
           )}
+          {!writeOnly && (
+            <OldBackupsCleanup
+              targetId={targetId}
+              archives={q.data?.archives ?? []}
+              onDone={() => {
+                qc.invalidateQueries({
+                  queryKey: ["backup-target-archives", targetId],
+                });
+                onAfterChange();
+              }}
+            />
+          )}
           {(q.data?.archives ?? []).length === 0 ? (
             <div className="text-muted-foreground">
               No archives at this destination yet.
@@ -550,9 +666,11 @@ function ArchiveList({
               {(q.data?.archives ?? []).map((a: BackupArchiveListing) => (
                 <li
                   key={a.filename}
-                  className="flex items-center gap-2 rounded border bg-background px-2 py-1"
+                  className="flex flex-wrap items-center gap-2 rounded border bg-background px-2 py-1"
                 >
-                  <code className="min-w-0 flex-1 truncate font-mono">
+                  {/* Its own line on a narrow screen, where the rest of the
+                      row would leave the name no width at all. */}
+                  <code className="min-w-0 flex-1 basis-full truncate font-mono sm:basis-0">
                     {a.filename}
                   </code>
                   {a.node_name && (
@@ -563,6 +681,14 @@ function ArchiveList({
                       node <code className="font-mono">{a.node_name}</code>
                     </span>
                   )}
+                  {hasRetention && a.retention_owned === false && (
+                    <span
+                      className="shrink-0 text-amber-700 dark:text-amber-300"
+                      title="Retention never deletes this archive: this destination of this install did not make it, or it is from before the upgrade. Delete it here if nobody needs it."
+                    >
+                      kept by retention
+                    </span>
+                  )}
                   <span className="text-muted-foreground">
                     {(a.size_bytes / 1024 / 1024).toFixed(2)} MB
                   </span>
@@ -571,38 +697,26 @@ function ArchiveList({
                   </span>
                   <button
                     type="button"
-                    onClick={() => downloadMut.mutate(a.filename)}
-                    disabled={
-                      downloadMut.isPending &&
-                      downloadMut.variables === a.filename
-                    }
+                    onClick={() => setDownloading(a.filename)}
                     title="Download to your computer"
-                    className="rounded p-1 hover:bg-accent disabled:opacity-50"
+                    className="rounded p-1 hover:bg-accent"
                   >
-                    {downloadMut.isPending &&
-                    downloadMut.variables === a.filename ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <Download className="h-3 w-3" />
-                    )}
+                    <Download className="h-3 w-3" />
                   </button>
                   <button
                     type="button"
                     onClick={() => setRestoring(a.filename)}
-                    title="Restore from this archive"
+                    title="Restore from this archive. A full restore replaces the data on this install with its contents; you confirm first."
+                    aria-label="Restore from this archive"
                     className="rounded p-1 hover:bg-primary/10"
                   >
                     <RefreshCw className="h-3 w-3 text-primary" />
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      if (confirm(`Delete archive ${a.filename}?`)) {
-                        armRemovalFocus();
-                        deleteMut.mutate(a.filename);
-                      }
-                    }}
-                    title="Delete"
+                    onClick={() => confirmDelete.ask(a.filename)}
+                    title="Delete this archive from the destination after you confirm. It cannot be undone."
+                    aria-label="Delete archive"
                     className="rounded p-1 hover:bg-destructive/10"
                   >
                     <Trash2 className="h-3 w-3 text-destructive" />
@@ -613,15 +727,32 @@ function ArchiveList({
           )}
         </>
       )}
-      {downloadMut.isError && (
-        <FormError className="mt-1 break-words text-destructive">
-          {formatApiError(downloadMut.error, "download failed")}
-        </FormError>
-      )}
-      {deleteMut.isError && (
-        <FormError className="mt-1 break-words text-destructive">
-          {formatApiError(deleteMut.error, "delete failed")}
-        </FormError>
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete archive"
+        message={
+          <span className="break-all">{`Delete archive ${confirmDelete.target}?`}</span>
+        }
+        confirmLabel={"Delete archive"}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "delete failed")
+            : null
+        }
+        onConfirm={() =>
+          confirmDelete.run((name) => deleteMut.mutateAsync(name))
+        }
+        onClose={confirmDelete.close}
+      />
+      {downloading && (
+        <DownloadArchiveModal
+          targetId={targetId}
+          filename={downloading}
+          onClose={() => setDownloading(null)}
+        />
       )}
       {restoring && (
         <RestoreFromArchiveModal
@@ -640,6 +771,234 @@ function ArchiveList({
   );
 }
 
+/** The step-up fields that were filled in; none leaves the server to ask. */
+function enteredStepUp(password: string, totp: string) {
+  return password || totp ? stepUpBody(password, totp) : {};
+}
+
+function DownloadArchiveModal({
+  targetId,
+  filename,
+  onClose,
+}: {
+  targetId: string;
+  filename: string;
+  onClose: () => void;
+}) {
+  const [password, setPassword] = useState("");
+  const [totp, setTotp] = useState("");
+  const downloadMut = useMutation({
+    mutationFn: () =>
+      backupTargetsApi.downloadArchive(
+        targetId,
+        filename,
+        stepUpBody(password, totp),
+      ),
+    onSuccess: onClose,
+  });
+  return (
+    <Modal title="Download archive" onClose={onClose}>
+      <form
+        className="space-y-3 text-sm"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!downloadMut.isPending) downloadMut.mutate();
+        }}
+      >
+        <p className="break-all font-mono text-xs">{filename}</p>
+        <StepUpSection
+          reason="A stored backup holds the whole install, its keys included. Confirm it is you."
+          password={password}
+          onPassword={setPassword}
+          totp={totp}
+          onTotp={setTotp}
+        />
+        {downloadMut.isError && (
+          <FormError className="break-words text-xs text-destructive">
+            {formatApiError(downloadMut.error, "download failed")}
+          </FormError>
+        )}
+        <div className="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={downloadMut.isPending}
+            className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+          >
+            {downloadMut.isPending ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            {downloadMut.isPending ? "Downloading…" : "Download"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/** How many names one clean-up request carries; the API refuses more. */
+const CLEANUP_BATCH = 100;
+
+function formatSize(bytes: number): string {
+  const mb = bytes / 1024 / 1024;
+  return mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb.toFixed(1)} MB`;
+}
+
+/**
+ * The backups with no owner tag (#6578): retention never deletes them, because
+ * it cannot tell whose they are. The admin is shown every name and only those
+ * names are sent.
+ */
+function OldBackupsCleanup({
+  targetId,
+  archives,
+  onDone,
+}: {
+  targetId: string;
+  archives: BackupArchiveListing[];
+  onDone: () => void;
+}) {
+  const old = archives.filter((a) => a.unmarked);
+  // With no backup of its own here these may be the only ones there are.
+  const hasOwn = archives.some(
+    (a) => a.retention_owned && !a.filename.startsWith("pre-restore-"),
+  );
+  const others = archives.filter(
+    (a) =>
+      a.retention_owned === false &&
+      !a.unmarked &&
+      !a.filename.startsWith("pre-restore-"),
+  ).length;
+  // The list as it was when the dialog opened, not as it is now.
+  const [shown, setShown] = useState<BackupArchiveListing[] | null>(null);
+  const cleanup = useMutation({
+    mutationFn: async (names: string[]) => {
+      const results: BackupCleanupResult[] = [];
+      for (let i = 0; i < names.length; i += CLEANUP_BATCH) {
+        results.push(
+          ...(await backupTargetsApi.deleteUnmarked(
+            targetId,
+            names.slice(i, i + CLEANUP_BATCH),
+          )),
+        );
+      }
+      return results;
+    },
+    onSuccess: () => setShown(null),
+    // Also after a failed request: the ones before it are gone.
+    onSettled: onDone,
+  });
+
+  const deleted = cleanup.data?.filter((r) => r.outcome === "deleted").length;
+  const notDeleted = cleanup.data?.filter((r) => r.outcome !== "deleted") ?? [];
+  const size = (list: BackupArchiveListing[]) =>
+    formatSize(list.reduce((sum, a) => sum + a.size_bytes, 0));
+  const count = (n: number) => `${n} ${n === 1 ? "backup" : "backups"}`;
+
+  return (
+    <>
+      {old.length > 0 && (
+        <div className="mb-1 flex flex-wrap items-center gap-2 rounded border border-amber-500/40 bg-amber-500/5 px-2 py-1 text-amber-700 dark:text-amber-300">
+          <span className="min-w-0 flex-1">
+            {count(old.length)} with no owner tag, such as those from before the
+            upgrade ({size(old)}) {old.length === 1 ? "is" : "are"} not deleted
+            automatically
+          </span>
+          <span
+            title={
+              hasOwn
+                ? undefined
+                : "This destination has no backup of its own here yet. Run a backup first."
+            }
+          >
+            <button
+              type="button"
+              disabled={!hasOwn || cleanup.isPending}
+              onClick={() => {
+                cleanup.reset();
+                setShown(old);
+              }}
+              className="rounded-md border bg-background px-2 py-1 text-foreground hover:bg-muted disabled:opacity-50"
+            >
+              Delete old backups…
+            </button>
+          </span>
+        </div>
+      )}
+      {cleanup.data && (
+        <div role="status" className="mb-1 break-all">
+          Deleted {count(deleted ?? 0)}.
+          {notDeleted.map((r) => (
+            <div key={r.filename} className="text-destructive">
+              <code className="font-mono">{r.filename}</code>:{" "}
+              {r.outcome === "not_found" ? "not found" : r.outcome}
+              {r.detail ? ` (${r.detail})` : ""}
+            </div>
+          ))}
+        </div>
+      )}
+      <ConfirmModal
+        open={shown !== null}
+        title="Delete old backups"
+        tone="destructive"
+        autoFocusCancel
+        loading={cleanup.isPending}
+        error={
+          cleanup.isError
+            ? formatApiError(cleanup.error, "delete failed")
+            : null
+        }
+        confirmLabel={`Delete ${count(shown?.length ?? 0)}`}
+        onClose={() => setShown(null)}
+        onConfirm={() => {
+          armRemovalFocus();
+          cleanup.mutate((shown ?? []).map((a) => a.filename));
+        }}
+        message={
+          <div className="space-y-2">
+            <p>
+              Delete these {count(shown?.length ?? 0)} ({size(shown ?? [])})?
+              This cannot be undone.
+            </p>
+            <p>
+              <strong>
+                They may belong to another destination, or to another SpatiumDDI
+                install that uses the same place.
+              </strong>{" "}
+              They carry no mark that says whose they are.
+            </p>
+            {others > 0 && (
+              <p>
+                {count(others)} here marked as another destination&apos;s or
+                install&apos;s will not be touched.
+              </p>
+            )}
+            <ul
+              aria-label="Backups to delete"
+              tabIndex={0}
+              className="max-h-48 overflow-y-auto rounded border bg-muted/30 px-2 py-1 text-xs"
+            >
+              {(shown ?? []).map((a) => (
+                <li key={a.filename} className="break-all font-mono">
+                  {a.filename}
+                </li>
+              ))}
+            </ul>
+          </div>
+        }
+      />
+    </>
+  );
+}
+
 function RestoreFromArchiveModal({
   targetId,
   filename,
@@ -653,6 +1012,8 @@ function RestoreFromArchiveModal({
 }) {
   const [passphrase, setPassphrase] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [password, setPassword] = useState("");
+  const [totp, setTotp] = useState("");
   const [mode, setMode] = useState<"full" | "selective">("full");
   const [sections, setSections] = useState<string[]>([]);
   // The archive's dump format, read once for the archive picked (#2222):
@@ -678,15 +1039,19 @@ function RestoreFromArchiveModal({
   const restoreMut = useMutation({
     mutationFn: () => {
       // A restore ends every session: leave the sign-in notice (#4676).
-      markRestoreInFlight();
+      markRestoreInFlight(secretsExcluded);
       return backupTargetsApi.restoreFromArchive(targetId, {
         filename,
         passphrase,
         confirmation_phrase: confirm,
         sections: mode === "selective" ? sections : null,
+        ...stepUpBody(password, totp),
       });
     },
-    onSuccess: (data) => onSuccess(data.warnings ?? []),
+    onSuccess: (data) => {
+      settleRestoreNote(data);
+      onSuccess(data.warnings ?? []);
+    },
     onError: (err: unknown) => {
       // As BackupPage: only a cut connection (no response) keeps the note.
       const status = (err as { response?: { status?: number } })?.response
@@ -703,7 +1068,10 @@ function RestoreFromArchiveModal({
   // may meet the same failure. Apply stays available (a preview-only error,
   // e.g. a timeout, must not strand a disaster restore) but the modal says so.
   const previewFailed = previewQ.isError;
+  const [lockoutAck, setLockoutAck] = useState(false);
+  const secretsExcluded = isSecretsExcluded(previewQ.data);
   const canSubmit =
+    (!secretsExcluded || lockoutAck) &&
     passphrase.length >= 8 &&
     confirm === "RESTORE-FROM-BACKUP" &&
     !restoreMut.isPending &&
@@ -761,6 +1129,14 @@ function RestoreFromArchiveModal({
             {previewQ.data?.restore_refusal ?? "the restore refuses it"}
           </div>
         )}
+        {secretsExcluded && (
+          <div className="mb-3">
+            <SecretsExcludedNotice ack={lockoutAck} onAck={setLockoutAck} />
+          </div>
+        )}
+        <div className="mb-3 empty:hidden">
+          <AccessRestrictionNotice preview={previewQ.data} />
+        </div>
         {previewFailed && (
           <div
             role="alert"
@@ -792,7 +1168,7 @@ function RestoreFromArchiveModal({
               value={passphrase}
               onChange={(e) => setPassphrase(e.target.value)}
               className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-              autoComplete="off"
+              autoComplete="new-password"
               autoFocus
             />
           </Field>
@@ -818,6 +1194,13 @@ function RestoreFromArchiveModal({
               autoComplete="off"
             />
           </Field>
+          <StepUpSection
+            reason="A restore replaces this install's data. Confirm it is you."
+            password={password}
+            onPassword={setPassword}
+            totp={totp}
+            onTotp={setTotp}
+          />
           {restoreMut.isError && (
             <FormError className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
               {formatApiError(restoreMut.error, "restore failed")}
@@ -931,6 +1314,11 @@ function TargetFormModal({
     staleTime: 60_000,
   });
 
+  const [stepUpPassword, setStepUpPassword] = useState("");
+  const [stepUpTotp, setStepUpTotp] = useState("");
+  // A new destination is always confirmed. Whether an edit is depends on what
+  // is stored, so the form saves without, and asks when the server does.
+  const [stepUpAsked, setStepUpAsked] = useState(false);
   const [name, setName] = useState(existing?.name ?? "");
   const [description, setDescription] = useState(existing?.description ?? "");
   const [kind, setKind] = useState(existing?.kind ?? "local_volume");
@@ -1037,10 +1425,30 @@ function TargetFormModal({
     !destKeys.some(
       (k) => String(config[k] ?? "") !== String(existing?.config?.[k] ?? ""),
     );
-  const askHint = transportOnly ? TRANSPORT_REASK_HINT : reask.hint;
-  const askPlaceholder = transportOnly
-    ? TRANSPORT_REASK_PLACEHOLDER
-    : reask.placeholder;
+  // Only changed host keys (not a weaker transport) get their own reason.
+  const hostKeysOnly =
+    transportOnly &&
+    !isWeaker(kind, config, existing?.config) &&
+    hostKeysChanged(kind, config, existing?.config);
+  const caOnly =
+    transportOnly &&
+    !hostKeysOnly &&
+    !isWeaker(kind, config, existing?.config) &&
+    caBundleChanged(kind, config, existing?.config);
+  const askHint = hostKeysOnly
+    ? HOSTKEYS_REASK_HINT
+    : caOnly
+      ? CA_REASK_HINT
+      : transportOnly
+        ? TRANSPORT_REASK_HINT
+        : reask.hint;
+  const askPlaceholder = hostKeysOnly
+    ? HOSTKEYS_REASK_PLACEHOLDER
+    : caOnly
+      ? CA_REASK_PLACEHOLDER
+      : transportOnly
+        ? TRANSPORT_REASK_PLACEHOLDER
+        : reask.placeholder;
   // A stored secret of another auth mode than the one being entered is taken
   // away on save (#5151: an Azure connection string left for an account key),
   // so it is not asked for; the API drops it the same way.
@@ -1048,16 +1456,44 @@ function TargetFormModal({
   const enteredModes = authModes.filter((alt) =>
     alt.some((n) => (config[n] ?? "").trim()),
   );
+  // Likewise a secret the kind's current field value leaves unused (HTTPS
+  // PUT's credential under auth "none", #5434).
+  const urlKind = urlKindOf(String(config.url ?? ""));
+  const unusedByField = (name: string) =>
+    (kindMeta?.unused_secrets_when ?? []).some(
+      (r) =>
+        r.secrets.includes(name) &&
+        (String(config[r.field] ?? "")
+          .trim()
+          .toLowerCase() || r.default) === r.value,
+    ) ||
+    // ...and a git URL's kind leaves the other kind's secret unused (#5830).
+    (kindMeta?.unused_secrets_by_url_kind ?? []).some(
+      (r) => r.url_kind === urlKind && r.secrets.includes(name),
+    );
   const droppedByMode = (name: string) =>
-    enteredModes.length === 1 &&
-    !enteredModes[0].includes(name) &&
-    authModes.some((alt) => alt.includes(name));
+    unusedByField(name) ||
+    (enteredModes.length === 1 &&
+      !enteredModes[0].includes(name) &&
+      authModes.some((alt) => alt.includes(name)));
   const mustEnter = (name: string) =>
     mode === "edit" &&
     reask.asks(Boolean(existing?.config?.[name])) &&
     !droppedByMode(name) &&
     !(config[name] ?? "").trim();
-  const missingSecret = secretFieldNames.some(mustEnter);
+  // A git URL moved to the other kind needs that kind's secret, which was never
+  // stored; the API refuses the save without it (#5830).
+  const needsNewSecret = (name: string) =>
+    mode === "edit" &&
+    urlKind !== "" &&
+    (kindMeta?.unused_secrets_by_url_kind ?? []).some(
+      (r) => r.url_kind !== urlKind && r.secrets.includes(name),
+    ) &&
+    !existing?.config?.[name] &&
+    !(config[name] ?? "").trim();
+  const missingSecret = secretFieldNames.some(
+    (n) => mustEnter(n) || needsNewSecret(n),
+  );
   // A kind with no listing and no delete is write-only whatever the
   // operator picks — the server forces it, so the form shows the real
   // resulting state rather than a choice that gets silently overridden.
@@ -1096,6 +1532,7 @@ function TargetFormModal({
           ...sharedFields,
           kind,
           passphrase,
+          ...enteredStepUp(stepUpPassword, stepUpTotp),
         } as BackupTargetCreate;
         return backupTargetsApi.create(body);
       }
@@ -1140,10 +1577,19 @@ function TargetFormModal({
         body.passphrase = passphrase;
       }
       if (Object.keys(body).length === 0) return null;
-      return backupTargetsApi.update(existing!.id, body);
+      return backupTargetsApi.update(existing!.id, {
+        ...body,
+        ...enteredStepUp(stepUpPassword, stepUpTotp),
+      });
     },
     onSuccess: onSaved,
-    onError: (err: Error) => setError(formatApiError(err, "save failed")),
+    onError: (err: Error) => {
+      if (mode === "edit" && !stepUpAsked && isStepUpRequired(err)) {
+        setStepUpAsked(true);
+        return;
+      }
+      setError(formatApiError(err, "save failed"));
+    },
   });
 
   const { dialogProps, titleProps } = useModalDialog(onClose);
@@ -1202,11 +1648,12 @@ function TargetFormModal({
             <Field label="Destination kind" required>
               <select
                 value={kind}
+                disabled={kindsQ.isError}
                 onChange={(e) => {
                   setKind(e.target.value);
                   setConfig({});
                 }}
-                className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+                className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50"
               >
                 {(kindsQ.data ?? []).map((k) => (
                   <option key={k.kind} value={k.kind}>
@@ -1215,6 +1662,15 @@ function TargetFormModal({
                 ))}
               </select>
             </Field>
+          )}
+          {kindsQ.isError && (
+            <p role="alert" className="text-xs text-destructive">
+              Could not load the destination kinds:{" "}
+              {formatApiError(kindsQ.error, "request failed")}
+              {mode === "edit"
+                ? " The destination settings cannot be shown."
+                : ""}
+            </p>
           )}
 
           {kindMeta?.config_fields.map((f) => {
@@ -1241,11 +1697,14 @@ function TargetFormModal({
             const isSecretStored =
               isSecretInEdit && Boolean(existing?.config?.[f.name]);
             const askAgain = f.secret && mustEnter(f.name);
+            const needsNew = f.secret && needsNewSecret(f.name);
             return (
               <Field
                 key={f.name}
                 label={f.label}
-                required={(f.required && !isSecretInEdit) || askAgain}
+                required={
+                  (f.required && !isSecretInEdit) || askAgain || needsNew
+                }
                 help={askAgain ? askHint : f.description}
               >
                 {f.multiline ? (
@@ -1268,7 +1727,7 @@ function TargetFormModal({
                     onChange={(e) =>
                       setConfig({ ...config, [f.name]: e.target.value })
                     }
-                    required={askAgain}
+                    required={askAgain || needsNew}
                     placeholder={
                       askAgain
                         ? askPlaceholder
@@ -1276,7 +1735,7 @@ function TargetFormModal({
                           ? "(set — leave empty to keep, type to replace)"
                           : undefined
                     }
-                    autoComplete={f.secret ? "new-password" : undefined}
+                    autoComplete="new-password"
                     className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
                   />
                 )}
@@ -1295,6 +1754,7 @@ function TargetFormModal({
           >
             <input
               type="password"
+              autoComplete="new-password"
               value={passphrase}
               onChange={(e) => setPassphrase(e.target.value)}
               className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
@@ -1446,6 +1906,12 @@ function TargetFormModal({
               />
               days
             </label>
+            <p className="text-[11px] text-muted-foreground">
+              Retention counts and deletes only the archives this destination
+              made on this install. Everything else in the same folder or bucket
+              is kept, including backups made before this release: delete those
+              from the archive list when you no longer need them.
+            </p>
           </fieldset>
 
           <label className="flex items-center gap-2 text-xs">
@@ -1456,6 +1922,20 @@ function TargetFormModal({
             />
             Enabled (the schedule fires)
           </label>
+
+          {(mode === "create" || stepUpAsked) && (
+            <StepUpSection
+              reason={
+                mode === "create"
+                  ? "A destination is where backups of the whole install are sent. Confirm it is you."
+                  : "This change affects where backups of the whole install are sent. Confirm it is you, then save again."
+              }
+              password={stepUpPassword}
+              onPassword={setStepUpPassword}
+              totp={stepUpTotp}
+              onTotp={setStepUpTotp}
+            />
+          )}
 
           {error && (
             <FormError className="rounded-md border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive">
@@ -1473,7 +1953,11 @@ function TargetFormModal({
             </button>
             <button
               type="submit"
-              disabled={saveMut.isPending || missingSecret}
+              disabled={
+                saveMut.isPending ||
+                missingSecret ||
+                (mode === "create" && kindsQ.isError)
+              }
               className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
             >
               {saveMut.isPending
@@ -1524,12 +2008,16 @@ function StatusBadge({ status }: { status: string }) {
 
 function IconButton({
   title,
+  description,
   icon,
   onClick,
   disabled,
   disabledReason,
 }: {
+  /** The control's name (also its accessible name). */
   title: string;
+  /** Longer hover text (#4211); the name stays the accessible name. */
+  description?: string;
   icon: React.ReactNode;
   onClick: () => void;
   disabled?: boolean;
@@ -1541,7 +2029,8 @@ function IconButton({
       type="button"
       onClick={onClick}
       disabled={disabled}
-      title={title}
+      title={description ?? title}
+      aria-label={title}
       className="rounded p-1 hover:bg-accent disabled:opacity-50"
       {...disabledBecause(!!disabledReason, disabledReason ?? "")}
     >

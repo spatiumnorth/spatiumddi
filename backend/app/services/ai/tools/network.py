@@ -24,8 +24,10 @@ from app.models.network import (
     NetworkFdbEntry,
     NetworkInterface,
 )
+from app.services.ai.address_args import OptionalIpArg
 from app.services.ai.tools.base import register_tool
-from app.services.audit_redact import redact_audit_value
+from app.services.ai.uuid_args import OptionalUuidArg
+from app.services.audit_redact import redact_audit_row_value
 from app.services.ipam.probe_policy import check_probe_target
 from app.services.oui import is_voip_phone_vendor, lookup_vendor
 
@@ -37,7 +39,7 @@ class ListDevicesArgs(BaseModel):
         default=None,
         description="Filter by device_type: router / switch / ap / firewall / l3_switch / other.",
     )
-    space_id: str | None = Field(
+    space_id: OptionalUuidArg = Field(
         default=None,
         description="Filter by IPSpace UUID — only devices bound to this space.",
     )
@@ -193,6 +195,15 @@ async def list_alert_rules(
         stmt = stmt.where(AlertRule.enabled.is_(True))
     stmt = stmt.order_by(AlertRule.name.asc())
     rows = (await db.execute(stmt)).scalars().all()
+    from app.services.dhcp import discover_rates  # noqa: PLC0415
+
+    # #5704 — the DISCOVER-flood rule reads only what a Kea agent's DISCOVER
+    # watch ships; say whether any agent is running it.
+    watch = (
+        await discover_rates.watch_status(db)
+        if any(r.rule_type == discover_rates.FLOOD_RULE_TYPE for r in rows)
+        else None
+    )
     return [
         {
             "id": str(r.id),
@@ -200,6 +211,11 @@ async def list_alert_rules(
             "rule_type": r.rule_type,
             "enabled": r.enabled,
             "severity": r.severity,
+            **(
+                {"discover_watch": watch}
+                if watch is not None and r.rule_type == discover_rates.FLOOD_RULE_TYPE
+                else {}
+            ),
         }
         for r in rows
     ]
@@ -209,7 +225,7 @@ async def list_alert_rules(
 
 
 class GetAuditHistoryArgs(BaseModel):
-    user_id: str | None = Field(default=None, description="Filter by acting user UUID.")
+    user_id: OptionalUuidArg = Field(default=None, description="Filter by acting user UUID.")
     resource_type: str | None = Field(
         default=None,
         description="Filter by resource type — e.g. 'subnet', 'dns_zone', 'ai_provider'.",
@@ -281,8 +297,8 @@ async def get_audit_history(
         # off-premises, so the values leave the box only when the question
         # needs them (non-negotiable #13), mirroring ?include_details=true.
         if args.include_details:
-            entry["old_value"] = redact_audit_value(r.old_value)
-            entry["new_value"] = redact_audit_value(r.new_value)
+            entry["old_value"] = redact_audit_row_value(r.resource_type, r.old_value)
+            entry["new_value"] = redact_audit_row_value(r.resource_type, r.new_value)
         out.append(entry)
     return out
 
@@ -291,7 +307,7 @@ async def get_audit_history(
 
 
 class FindSwitchportArgs(BaseModel):
-    ip: str | None = Field(
+    ip: OptionalIpArg = Field(
         default=None,
         description=(
             "IPv4 / IPv6 address to look up. Resolved to a MAC via "
@@ -337,7 +353,9 @@ def _normalize_mac(value: str) -> str:
         "description, oper status, and last_seen. Use for operator "
         "questions like 'what port is 192.168.0.6 connected to' or "
         "'find the switch port for aa:bb:cc:dd:ee:ff'. Pass either "
-        "``ip`` or ``mac`` (mac is faster — skips the IP→MAC step)."
+        "``ip`` or ``mac`` (mac is faster — skips the IP→MAC step). "
+        "``withheld: ['ip_address']`` means IPAM rows the caller may not "
+        "read were not used, only the ARP table."
     ),
     args_model=FindSwitchportArgs,
     category="network",
@@ -347,6 +365,11 @@ async def find_switchport(db: AsyncSession, user: User, args: FindSwitchportArgs
         return {
             "error": "Either ``ip`` or ``mac`` is required.",
         }
+
+    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+
+    # What was left out of the answer for want of a permission.
+    left_out: dict[str, Any] = {}
 
     # Step 1: resolve to MAC if only IP was given.
     target_mac: str | None = _normalize_mac(args.mac) if args.mac else None
@@ -371,8 +394,19 @@ async def find_switchport(db: AsyncSession, user: User, args: FindSwitchportArgs
         )
         if space_uuid is not None:
             ip_q = ip_q.where(Subnet.space_id == space_uuid)
+        # The gate is read on network devices. An IPAM row's MAC is shown only
+        # to a caller who may read every address or the row's subnet, as over
+        # REST, where a grant on one address alone opens no route.
+        # Flagged from the caller's grants alone, so it says nothing about
+        # whether IPAM holds this address.
+        reads_addresses = user_has_permission(user, "read", "ip_address")
+        if not (reads_addresses or user_has_permission(user, "read", "subnet")):
+            left_out = {"withheld": ["ip_address"]}
         ip_rows = [
-            (row, sp) for row, sp in (await db.execute(ip_q)).all() if row.mac_address is not None
+            (row, sp)
+            for row, sp in (await db.execute(ip_q)).all()
+            if row.mac_address is not None
+            and (reads_addresses or user_has_permission(user, "read", "subnet", row.subnet_id))
         ]
         ipam_macs = {_normalize_mac(str(row.mac_address)) for row, _ in ip_rows}
         if len(ipam_macs) > 1:
@@ -414,6 +448,7 @@ async def find_switchport(db: AsyncSession, user: User, args: FindSwitchportArgs
                 "by SNMP polling yet. Check list_network_devices for "
                 "polled switches and verify SNMP credentials."
             ),
+            **left_out,
         }
 
     # Step 2: walk the FDB.
@@ -450,6 +485,7 @@ async def find_switchport(db: AsyncSession, user: User, args: FindSwitchportArgs
                 "shows up in upstream FDB), or polling hasn't fired "
                 "since the host last sent traffic."
             ),
+            **left_out,
         }
 
     # Filter out trunk / uplink ports — when a MAC is learned on a
@@ -464,6 +500,7 @@ async def find_switchport(db: AsyncSession, user: User, args: FindSwitchportArgs
         "is_voip_phone": voip_phone,
         "ip": args.ip,
         "ip_source": ip_source,  # "ipam" | "arp" | None
+        **left_out,
         "match_count": len(fdb_rows),
         "matches": [
             {

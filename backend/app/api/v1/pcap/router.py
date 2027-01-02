@@ -6,7 +6,9 @@ searchable text/XML blob, so there is **no SSE stream** — the UI polls
 ``GET /captures/{id}`` for live ``bytes_captured`` + status, and the
 finished capture is fetched via ``GET /captures/{id}/download``.
 
-Endpoints (all gate on the ``manage_packet_capture`` permission):
+Endpoints (all gate on the ``manage_packet_capture`` permission, which only a
+grant naming it, or a superadmin, satisfies — a wildcard resource type does
+not, so the builtin Viewer is refused):
 
 * ``POST /captures`` — start a capture (server vantage in Phase 1),
   202 + queued row + Celery dispatch.
@@ -15,7 +17,7 @@ Endpoints (all gate on the ``manage_packet_capture`` permission):
 * ``GET /captures/{id}`` — full record (incl. live progress while
   running).
 * ``DELETE /captures/{id}`` — cancel a running capture or hard-delete a
-  terminal one (unlinks the ``.pcap``).
+  terminal one (unlinks the ``.pcap``). ``?stop=true`` only ever cancels.
 * ``POST /captures/bulk-delete`` — cancel + delete up to 500.
 * ``GET /interfaces`` — capturable interfaces for a vantage (+ an honest
   note about what it can see).
@@ -26,7 +28,7 @@ Endpoints (all gate on the ``manage_packet_capture`` permission):
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +42,7 @@ from app.api.deps import DB, CurrentUser
 from app.api.pagination import MAX_PAGE
 from app.config import settings
 from app.core.celery_dispatch import dispatch
-from app.core.permissions import require_permission
+from app.core.permissions import require_explicit_permission
 from app.core.responses import PcapResponse
 from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
 from app.models.audit import AuditLog
@@ -53,6 +55,7 @@ from app.services.pcap import (
     validate_bpf_filter,
     validate_interface,
 )
+from app.services.pcap.runner import recover_partial
 
 from .schemas import (
     PcapBulkDeleteRequest,
@@ -77,6 +80,11 @@ router = APIRouter(tags=["pcap"])
 # captured before Stop are a valid, downloadable ``.pcap``. A failed
 # capture never exposes a partial (its bytes are unreliable).
 _DOWNLOADABLE_STATUSES = ("completed", "cancelled")
+
+
+# A runner writes its progress every second; this long without a write means
+# it is gone.
+_RUNNER_QUIET = timedelta(seconds=10)
 
 
 def _has_artifact(row: PacketCapture) -> bool:
@@ -144,13 +152,32 @@ async def _audit(
     )
 
 
+async def _cancel(db: AsyncSession, row: PacketCapture) -> None:
+    """Mark a queued or running capture cancelled. The caller holds its row lock.
+
+    A live runner touches the row every second and records the file itself. A
+    "running" row that has gone quiet lost its worker, and nothing else would
+    record the file now that it is not running.
+    """
+    now = await db.scalar(select(func.now()))
+    if (
+        row.vantage_kind == "server"
+        and row.status == "running"
+        and now - row.modified_at > _RUNNER_QUIET
+    ):
+        recover_partial(row)
+    row.status = "cancelled"
+    if row.finished_at is None:
+        row.finished_at = datetime.now(UTC)
+
+
 # ── Interfaces ───────────────────────────────────────────────────────
 
 
 @router.get(
     "/interfaces",
     response_model=PcapInterfacesResponse,
-    dependencies=[Depends(require_permission("read", PERMISSION))],
+    dependencies=[Depends(require_explicit_permission("read", PERMISSION))],
 )
 async def list_interfaces(
     db: DB,
@@ -204,7 +231,7 @@ async def list_interfaces(
     "/captures",
     response_model=PcapCaptureRead,
     status_code=status.HTTP_202_ACCEPTED,
-    dependencies=[Depends(require_permission("write", PERMISSION))],
+    dependencies=[Depends(require_explicit_permission("write", PERMISSION))],
 )
 async def create_capture(
     body: PcapCaptureCreate, db: DB, current_user: CurrentUser
@@ -312,7 +339,7 @@ async def create_capture(
 @router.get(
     "/captures",
     response_model=PcapCaptureListResponse,
-    dependencies=[Depends(require_permission("read", PERMISSION))],
+    dependencies=[Depends(require_explicit_permission("read", PERMISSION))],
 )
 async def list_captures(
     db: DB,
@@ -346,7 +373,7 @@ async def list_captures(
 @router.get(
     "/captures/{capture_id}",
     response_model=PcapCaptureRead,
-    dependencies=[Depends(require_permission("read", PERMISSION))],
+    dependencies=[Depends(require_explicit_permission("read", PERMISSION))],
 )
 async def get_capture(
     capture_id: uuid.UUID, db: DB, current_user: CurrentUser  # noqa: ARG001
@@ -360,27 +387,37 @@ async def get_capture(
 @router.delete(
     "/captures/{capture_id}",
     status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_permission("delete", PERMISSION))],
+    dependencies=[Depends(require_explicit_permission("delete", PERMISSION))],
 )
 async def cancel_or_delete_capture(
-    capture_id: uuid.UUID, db: DB, current_user: CurrentUser
+    capture_id: uuid.UUID,
+    db: DB,
+    current_user: CurrentUser,
+    stop: bool = Query(False, description="Only stop a capture; never delete it."),
 ) -> None:
     """Cancel an in-flight capture or hard-delete a terminal one.
 
     queued/running → ``cancelled`` (the runner self-terminates on its
     next ~1 s poll). Terminal → row removed + ``.pcap`` unlinked.
+
+    With ``stop=true`` (the Stop button) a terminal row is left as it is: a
+    capture that finished just before the click, or was stopped twice, must
+    not lose its file.
     """
-    row = await db.get(PacketCapture, capture_id)
+    # Locked so that a runner writing its end state and this cancel take
+    # turns, and neither writes over the other.
+    row = await db.get(PacketCapture, capture_id, with_for_update=True)
     if row is None:
         raise HTTPException(status_code=404, detail="Capture not found")
     label = row.vantage_label or row.vantage_kind
 
     if row.status in ("queued", "running"):
-        row.status = "cancelled"
-        if row.finished_at is None:
-            row.finished_at = datetime.now(UTC)
+        await _cancel(db, row)
         await _audit(db, user=current_user, action="cancel", capture_id=row.id, label=label)
         await db.commit()
+        return
+
+    if stop:
         return
 
     if row.pcap_path:
@@ -396,7 +433,7 @@ async def cancel_or_delete_capture(
 @router.post(
     "/captures/bulk-delete",
     status_code=status.HTTP_200_OK,
-    dependencies=[Depends(require_permission("delete", PERMISSION))],
+    dependencies=[Depends(require_explicit_permission("delete", PERMISSION))],
 )
 async def bulk_delete_captures(
     body: PcapBulkDeleteRequest, db: DB, current_user: CurrentUser
@@ -406,16 +443,18 @@ async def bulk_delete_captures(
 
     cancelled = 0
     deleted = 0
-    now = datetime.now(UTC)
-    for cid in body.capture_ids:
-        row = await db.get(PacketCapture, cid)
-        if row is None:
-            continue
+    # Every row is locked before the first audit entry is written: the audit
+    # chain has a lock of its own, and a single DELETE takes row, then audit.
+    rows = await db.scalars(
+        select(PacketCapture)
+        .where(PacketCapture.id.in_(body.capture_ids))
+        .order_by(PacketCapture.id)
+        .with_for_update()
+    )
+    for row in rows.all():
         label = row.vantage_label or row.vantage_kind
         if row.status in ("queued", "running"):
-            row.status = "cancelled"
-            if row.finished_at is None:
-                row.finished_at = now
+            await _cancel(db, row)
             await _audit(db, user=current_user, action="cancel", capture_id=row.id, label=label)
             cancelled += 1
         else:
@@ -439,7 +478,7 @@ async def bulk_delete_captures(
     # leaving the route declaring a JSON body it never produces.
     response_class=PcapResponse,
     responses={200: {"description": "The capture file"}},
-    dependencies=[Depends(require_permission("read", PERMISSION))],
+    dependencies=[Depends(require_explicit_permission("read", PERMISSION))],
 )
 async def download_capture(
     capture_id: uuid.UUID, db: DB, current_user: CurrentUser

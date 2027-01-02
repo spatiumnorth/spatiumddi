@@ -128,6 +128,7 @@ function FilterChips<T extends string>({
       </span>
       <button
         type="button"
+        aria-pressed={value === "all"}
         onClick={() => onChange("all")}
         className={`rounded-full px-2 py-0.5 text-[11px] ${
           value === "all"
@@ -141,6 +142,7 @@ function FilterChips<T extends string>({
         <button
           key={opt}
           type="button"
+          aria-pressed={value === opt}
           onClick={() => onChange(opt)}
           className={`rounded-full px-2 py-0.5 text-[11px] capitalize ${
             value === opt
@@ -255,11 +257,15 @@ function AsnRow({
       </td>
       <td className="whitespace-nowrap px-3 py-2">
         <Link to={`/network/asns/${a.id}`} className="hover:text-primary">
-          <div className="font-medium">
+          {/* The cell does not wrap, so long text is cut (#7057). */}
+          <div className="max-w-xs truncate font-medium" title={a.name}>
             {a.name || <span className="text-muted-foreground">—</span>}
           </div>
           {a.description && (
-            <div className="text-[11px] text-muted-foreground">
+            <div
+              className="max-w-xs truncate text-[11px] text-muted-foreground"
+              title={a.description}
+            >
               {a.description}
             </div>
           )}
@@ -269,7 +275,9 @@ function AsnRow({
         <KindBadge kind={a.kind} />
       </td>
       <td className="whitespace-nowrap px-3 py-2">
-        {a.holder_org ?? <span className="text-muted-foreground">—</span>}
+        <div className="max-w-xs truncate" title={a.holder_org ?? undefined}>
+          {a.holder_org ?? <span className="text-muted-foreground">—</span>}
+        </div>
       </td>
       <td className="px-3 py-2">
         <RegistryBadge registry={a.registry} />
@@ -291,7 +299,7 @@ function AsnRow({
             title={
               a.kind === "private"
                 ? "Private ASN — no public WHOIS"
-                : "Refresh WHOIS"
+                : "Looks up this ASN now at its public RDAP registry, which learns what you asked about."
             }
             aria-label="Refresh WHOIS"
             className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"

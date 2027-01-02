@@ -37,6 +37,7 @@ from app.api.pre_body_auth import PreBodyAuthRoute
 from app.core.ssrf import assert_safe_target
 from app.services.api_token_scopes import token_write
 from app.services.netbox_import import (
+    BadFilterError,
     CommitResult,
     EntityConflict,
     ImportedAddress,
@@ -504,6 +505,8 @@ async def netbox_preview(
     except NetBoxClientError as exc:
         # Unreachable / unauthorised / over-ceiling pull → bad upstream.
         raise HTTPException(status_code=502, detail=str(exc))
+    except BadFilterError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
     logger.info(
         "netbox_import.preview_endpoint",

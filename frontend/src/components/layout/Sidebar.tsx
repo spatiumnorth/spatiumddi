@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
-  Github,
   Info,
   ChevronsLeft,
   ChevronsRight,
@@ -17,6 +16,7 @@ import {
 import { cn } from "@/lib/utils";
 import { safeExternalHref } from "@/lib/safeUrl";
 import { changeRequestsApi, versionApi } from "@/lib/api";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { usePermissions } from "@/hooks/usePermissions";
 import { pollUnlessRefused } from "@/lib/refusal";
@@ -25,6 +25,7 @@ import { safeLocalStorage } from "@/lib/safeStorage";
 import { BrandLogo } from "@/components/BrandLogo";
 import { captureSuccessors, returnFocus } from "@/components/ui/focus-return";
 import { hasOpenModal } from "@/components/ui/use-draggable-modal";
+import { GithubMark } from "@/components/ui/github-mark";
 import { UpdateCheckError } from "@/components/UpdateCheckError";
 import {
   usePublicSettings,
@@ -302,17 +303,17 @@ export function Sidebar({
 
   // Pull the running version from the backend so the sidebar always
   // reflects the deployed image, not the value baked in at build time.
-  // Falls back to ``__APP_VERSION__`` (the build-time stamp) if the
-  // API is unreachable — the login screen still renders a version
-  // that way. Refresh hourly; release checks are daily so there's
-  // nothing to gain from polling faster.
+  // The build carries no stamp of its own: the script is served before
+  // sign-in (#6561), so nothing is shown until the API answers. Refresh
+  // hourly; release checks are daily so there's nothing to gain from
+  // polling faster.
   const { data: versionInfo } = useQuery({
     queryKey: ["version"],
     queryFn: versionApi.get,
     staleTime: 60 * 60 * 1000,
     refetchInterval: 60 * 60 * 1000,
   });
-  const displayVersion = versionInfo?.version ?? __APP_VERSION__;
+  const displayVersion = versionInfo?.version;
   const updateAvailable = versionInfo?.update_available ?? false;
   const latestVersion = versionInfo?.latest_version ?? null;
   // From the GitHub API: linked only when http(s) (#1361).
@@ -324,6 +325,9 @@ export function Sidebar({
   // Loading / error state defaults to "everything visible" so the
   // sidebar never blinks empty on a slow network.
   const { enabled: moduleEnabled } = useFeatureModules();
+  // #4263 — a tenant user is confined to their tenant's IP spaces; every page
+  // outside IPAM reads data the API refuses them, so their navigation is IPAM only.
+  const tenantUser = useTenantUser();
   // Shared with the command palette (``lib/navigation.ts``) so a
   // module-gated page is hidden identically in both places.
   const { can: canDo } = usePermissions();
@@ -332,10 +336,12 @@ export function Sidebar({
       module?: string;
       anyModule?: string[];
       anyPermission?: [string, string][];
+      allPermissions?: [string, string][];
+      tenant?: boolean;
     },
   >(
     items: T[],
-  ): T[] => filterNav(items, moduleEnabled, canDo);
+  ): T[] => filterNav(items, moduleEnabled, canDo, tenantUser);
 
   // Pending approval-queue count → the Change Requests nav badge. Only
   // polls when the (default-off) governance.approvals module is on, so a
@@ -349,7 +355,7 @@ export function Sidebar({
   const pendingChangeCount = useQuery({
     queryKey: ["change-requests", "pending-count"],
     queryFn: changeRequestsApi.countPending,
-    enabled: approvalsOn && canApproveRequests,
+    enabled: approvalsOn && canApproveRequests && !tenantUser,
     refetchInterval: pollUnlessRefused(30000),
   }).data;
 
@@ -422,244 +428,288 @@ export function Sidebar({
 
         {/* Nav */}
         <nav className="flex-1 overflow-y-auto p-2 space-y-4">
-          <NavSection
-            label="Core"
-            storageKey="sidebar-section-core-open"
-            collapsed={effectiveCollapsed}
-          >
-            {mainNav.map((item) => (
-              <NavItem
-                key={item.to}
-                {...item}
-                collapsed={effectiveCollapsed}
-                onNavigate={mobileOpen ? onMobileClose : undefined}
-              />
-            ))}
-            {/* #1068 — both sub-groups go through the module filter and
-             *  their heading is suppressed when nothing survives it. The
-             *  DNS group carried module tags that nothing applied, so with
-             *  core.dns off you got a "DNS" heading over a lone Domains
-             *  row: not a missing feature, just a stray label that reads
-             *  like the menu has been reshuffled. */}
-            {(() => {
-              const ipamItems = filterByModule(coreIpamNav);
-              const dnsItems = filterByModule(dnsSectionNav);
+          {tenantUser ? (
+            (() => {
+              // A tenant user whose roles can read none of the IPAM pages
+              // (a DNS-only editor) gets no IPAM heading at all, the way the
+              // Network / Tools / Reports sections hide when empty (#4263).
+              const tenantIpam = [
+                ...filterByModule(baseMainNav),
+                ...filterByModule(coreIpamNav),
+              ];
+              if (tenantIpam.length === 0) return null;
               return (
-                <>
-                  {ipamItems.length > 0 && (
-                    <SubNavLabel label="IPAM" collapsed={effectiveCollapsed} />
-                  )}
-                  {ipamItems.map((item) => (
-                    <NavItem
-                      key={item.to}
-                      {...item}
-                      collapsed={effectiveCollapsed}
-                      onNavigate={mobileOpen ? onMobileClose : undefined}
-                    />
-                  ))}
-                  {dnsItems.length > 0 && (
-                    <SubNavLabel label="DNS" collapsed={effectiveCollapsed} />
-                  )}
-                  {dnsItems.map((item) => (
-                    <NavItem
-                      key={item.to}
-                      {...item}
-                      collapsed={effectiveCollapsed}
-                      onNavigate={mobileOpen ? onMobileClose : undefined}
-                    />
-                  ))}
-                </>
-              );
-            })()}
-          </NavSection>
-
-          <NavSection
-            label="Operations"
-            storageKey="sidebar-section-operations-open"
-            collapsed={effectiveCollapsed}
-            showDivider
-          >
-            {operationsNav.map((item) => (
-              <NavItem
-                key={item.to}
-                {...item}
-                collapsed={effectiveCollapsed}
-                onNavigate={mobileOpen ? onMobileClose : undefined}
-              />
-            ))}
-          </NavSection>
-
-          {(() => {
-            const visibleLogical = filterByModule(networkLogicalNav);
-            const visibleInfra = filterByModule(networkInfrastructureNav);
-            // Hide the whole Network section if everything inside is
-            // disabled — otherwise we'd render an empty header.
-            if (visibleLogical.length + visibleInfra.length === 0) return null;
-            return (
-              <NavSection
-                label="Network"
-                storageKey="sidebar-section-network-open"
-                collapsed={effectiveCollapsed}
-                showDivider
-              >
-                {visibleLogical.length > 0 && (
-                  <>
-                    <SubNavLabel
-                      label="Logical"
-                      collapsed={effectiveCollapsed}
-                    />
-                    {visibleLogical.map((item) => (
-                      <NavItem
-                        key={item.to}
-                        {...item}
-                        collapsed={effectiveCollapsed}
-                        onNavigate={mobileOpen ? onMobileClose : undefined}
-                      />
-                    ))}
-                  </>
-                )}
-                {visibleInfra.length > 0 && (
-                  <>
-                    <SubNavLabel
-                      label="Infrastructure"
-                      collapsed={effectiveCollapsed}
-                    />
-                    {visibleInfra.map((item) => (
-                      <NavItem
-                        key={item.to}
-                        {...item}
-                        collapsed={effectiveCollapsed}
-                        onNavigate={mobileOpen ? onMobileClose : undefined}
-                      />
-                    ))}
-                  </>
-                )}
-              </NavSection>
-            );
-          })()}
-
-          {(() => {
-            const visibleTools = filterByModule(toolsNav);
-            if (visibleTools.length === 0) return null;
-            return (
-              <NavSection
-                label="Tools"
-                storageKey="sidebar-section-tools-open"
-                collapsed={effectiveCollapsed}
-                showDivider
-              >
-                {visibleTools.map((item) => (
-                  <NavItem
-                    key={item.to}
-                    {...item}
-                    collapsed={effectiveCollapsed}
-                    onNavigate={mobileOpen ? onMobileClose : undefined}
-                  />
-                ))}
-              </NavSection>
-            );
-          })()}
-
-          {(() => {
-            const visibleReports = filterByModule(reportsNav);
-            if (visibleReports.length === 0) return null;
-            return (
-              <NavSection
-                label="Reports"
-                storageKey="sidebar-section-reports-open"
-                collapsed={effectiveCollapsed}
-                showDivider
-              >
-                {visibleReports.map((item) => (
-                  <NavItem
-                    key={item.to}
-                    {...item}
-                    collapsed={effectiveCollapsed}
-                    onNavigate={mobileOpen ? onMobileClose : undefined}
-                  />
-                ))}
-              </NavSection>
-            );
-          })()}
-
-          {visibleIntegrations.length > 0 && (
-            <NavSection
-              label="Integrations"
-              storageKey="sidebar-section-integrations-open"
-              collapsed={effectiveCollapsed}
-              showDivider
-            >
-              {visibleIntegrations.map((item) => (
-                <NavItem
-                  key={item.to}
-                  {...item}
+                <NavSection
+                  label="IPAM"
+                  storageKey="sidebar-section-core-open"
                   collapsed={effectiveCollapsed}
-                  onNavigate={mobileOpen ? onMobileClose : undefined}
-                />
-              ))}
-            </NavSection>
-          )}
+                >
+                  {tenantIpam.map((item) => (
+                    <NavItem
+                      key={item.to}
+                      {...item}
+                      collapsed={effectiveCollapsed}
+                      onNavigate={mobileOpen ? onMobileClose : undefined}
+                    />
+                  ))}
+                </NavSection>
+              );
+            })()
+          ) : (
+            <>
+              <NavSection
+                label="Core"
+                storageKey="sidebar-section-core-open"
+                collapsed={effectiveCollapsed}
+              >
+                {mainNav.map((item) => (
+                  <NavItem
+                    key={item.to}
+                    {...item}
+                    collapsed={effectiveCollapsed}
+                    onNavigate={mobileOpen ? onMobileClose : undefined}
+                  />
+                ))}
+                {/* #1068 — both sub-groups go through the module filter and
+                 *  their heading is suppressed when nothing survives it. The
+                 *  DNS group carried module tags that nothing applied, so with
+                 *  core.dns off you got a "DNS" heading over a lone Domains
+                 *  row: not a missing feature, just a stray label that reads
+                 *  like the menu has been reshuffled. */}
+                {(() => {
+                  const ipamItems = filterByModule(coreIpamNav);
+                  const dnsItems = filterByModule(dnsSectionNav);
+                  return (
+                    <>
+                      {ipamItems.length > 0 && (
+                        <SubNavLabel
+                          label="IPAM"
+                          collapsed={effectiveCollapsed}
+                        />
+                      )}
+                      {ipamItems.map((item) => (
+                        <NavItem
+                          key={item.to}
+                          {...item}
+                          collapsed={effectiveCollapsed}
+                          onNavigate={mobileOpen ? onMobileClose : undefined}
+                        />
+                      ))}
+                      {dnsItems.length > 0 && (
+                        <SubNavLabel
+                          label="DNS"
+                          collapsed={effectiveCollapsed}
+                        />
+                      )}
+                      {dnsItems.map((item) => (
+                        <NavItem
+                          key={item.to}
+                          {...item}
+                          collapsed={effectiveCollapsed}
+                          onNavigate={mobileOpen ? onMobileClose : undefined}
+                        />
+                      ))}
+                    </>
+                  );
+                })()}
+              </NavSection>
 
-          <NavSection
-            label="Administration"
-            storageKey="sidebar-section-admin-open"
-            collapsed={effectiveCollapsed}
-            showDivider
-          >
-            <SubNavLabel label="Identity" collapsed={effectiveCollapsed} />
-            {filterByModule(adminIdentityNav).map((item) => (
-              <NavItem
-                key={item.to}
-                {...item}
+              <NavSection
+                label="Operations"
+                storageKey="sidebar-section-operations-open"
                 collapsed={effectiveCollapsed}
-                onNavigate={mobileOpen ? onMobileClose : undefined}
-              />
-            ))}
-            <SubNavLabel label="Configuration" collapsed={effectiveCollapsed} />
-            {filterByModule(adminConfigurationNav).map((item) => (
-              <NavItem
-                key={item.to}
-                {...item}
+                showDivider
+              >
+                {operationsNav.map((item) => (
+                  <NavItem
+                    key={item.to}
+                    {...item}
+                    collapsed={effectiveCollapsed}
+                    onNavigate={mobileOpen ? onMobileClose : undefined}
+                  />
+                ))}
+              </NavSection>
+
+              {(() => {
+                const visibleLogical = filterByModule(networkLogicalNav);
+                const visibleInfra = filterByModule(networkInfrastructureNav);
+                // Hide the whole Network section if everything inside is
+                // disabled — otherwise we'd render an empty header.
+                if (visibleLogical.length + visibleInfra.length === 0)
+                  return null;
+                return (
+                  <NavSection
+                    label="Network"
+                    storageKey="sidebar-section-network-open"
+                    collapsed={effectiveCollapsed}
+                    showDivider
+                  >
+                    {visibleLogical.length > 0 && (
+                      <>
+                        <SubNavLabel
+                          label="Logical"
+                          collapsed={effectiveCollapsed}
+                        />
+                        {visibleLogical.map((item) => (
+                          <NavItem
+                            key={item.to}
+                            {...item}
+                            collapsed={effectiveCollapsed}
+                            onNavigate={mobileOpen ? onMobileClose : undefined}
+                          />
+                        ))}
+                      </>
+                    )}
+                    {visibleInfra.length > 0 && (
+                      <>
+                        <SubNavLabel
+                          label="Infrastructure"
+                          collapsed={effectiveCollapsed}
+                        />
+                        {visibleInfra.map((item) => (
+                          <NavItem
+                            key={item.to}
+                            {...item}
+                            collapsed={effectiveCollapsed}
+                            onNavigate={mobileOpen ? onMobileClose : undefined}
+                          />
+                        ))}
+                      </>
+                    )}
+                  </NavSection>
+                );
+              })()}
+
+              {(() => {
+                const visibleTools = filterByModule(toolsNav);
+                if (visibleTools.length === 0) return null;
+                return (
+                  <NavSection
+                    label="Tools"
+                    storageKey="sidebar-section-tools-open"
+                    collapsed={effectiveCollapsed}
+                    showDivider
+                  >
+                    {visibleTools.map((item) => (
+                      <NavItem
+                        key={item.to}
+                        {...item}
+                        collapsed={effectiveCollapsed}
+                        onNavigate={mobileOpen ? onMobileClose : undefined}
+                      />
+                    ))}
+                  </NavSection>
+                );
+              })()}
+
+              {(() => {
+                const visibleReports = filterByModule(reportsNav);
+                if (visibleReports.length === 0) return null;
+                return (
+                  <NavSection
+                    label="Reports"
+                    storageKey="sidebar-section-reports-open"
+                    collapsed={effectiveCollapsed}
+                    showDivider
+                  >
+                    {visibleReports.map((item) => (
+                      <NavItem
+                        key={item.to}
+                        {...item}
+                        collapsed={effectiveCollapsed}
+                        onNavigate={mobileOpen ? onMobileClose : undefined}
+                      />
+                    ))}
+                  </NavSection>
+                );
+              })()}
+
+              {visibleIntegrations.length > 0 && (
+                <NavSection
+                  label="Integrations"
+                  storageKey="sidebar-section-integrations-open"
+                  collapsed={effectiveCollapsed}
+                  showDivider
+                >
+                  {visibleIntegrations.map((item) => (
+                    <NavItem
+                      key={item.to}
+                      {...item}
+                      collapsed={effectiveCollapsed}
+                      onNavigate={mobileOpen ? onMobileClose : undefined}
+                    />
+                  ))}
+                </NavSection>
+              )}
+
+              <NavSection
+                label="Administration"
+                storageKey="sidebar-section-admin-open"
                 collapsed={effectiveCollapsed}
-                onNavigate={mobileOpen ? onMobileClose : undefined}
-              />
-            ))}
-            <SubNavLabel label="Notifications" collapsed={effectiveCollapsed} />
-            {filterByModule(adminNotificationsNav).map((item) => (
-              <NavItem
-                key={item.to}
-                {...item}
-                badge={
-                  item.to === "/admin/change-requests"
-                    ? pendingChangeCount
-                    : undefined
-                }
-                collapsed={effectiveCollapsed}
-                onNavigate={mobileOpen ? onMobileClose : undefined}
-              />
-            ))}
-            <SubNavLabel
-              label="Insights & Audit"
-              collapsed={effectiveCollapsed}
-            />
-            {filterByModule(adminInsightsNav).map((item) => (
-              <NavItem
-                key={item.to}
-                {...item}
-                collapsed={effectiveCollapsed}
-                onNavigate={mobileOpen ? onMobileClose : undefined}
-              />
-            ))}
-            <SubNavLabel label="Reference" collapsed={effectiveCollapsed} />
-            {adminReferenceNav.map((item) => (
-              <NavExternalItem
-                key={item.href}
-                {...item}
-                collapsed={effectiveCollapsed}
-              />
-            ))}
-            <div className="my-1 border-t border-sidebar-border/60" />
-          </NavSection>
+                showDivider
+              >
+                <SubNavLabel label="Identity" collapsed={effectiveCollapsed} />
+                {filterByModule(adminIdentityNav).map((item) => (
+                  <NavItem
+                    key={item.to}
+                    {...item}
+                    collapsed={effectiveCollapsed}
+                    onNavigate={mobileOpen ? onMobileClose : undefined}
+                  />
+                ))}
+                <SubNavLabel
+                  label="Configuration"
+                  collapsed={effectiveCollapsed}
+                />
+                {filterByModule(adminConfigurationNav).map((item) => (
+                  <NavItem
+                    key={item.to}
+                    {...item}
+                    collapsed={effectiveCollapsed}
+                    onNavigate={mobileOpen ? onMobileClose : undefined}
+                  />
+                ))}
+                <SubNavLabel
+                  label="Notifications"
+                  collapsed={effectiveCollapsed}
+                />
+                {filterByModule(adminNotificationsNav).map((item) => (
+                  <NavItem
+                    key={item.to}
+                    {...item}
+                    badge={
+                      item.to === "/admin/change-requests"
+                        ? pendingChangeCount
+                        : undefined
+                    }
+                    collapsed={effectiveCollapsed}
+                    onNavigate={mobileOpen ? onMobileClose : undefined}
+                  />
+                ))}
+                <SubNavLabel
+                  label="Insights & Audit"
+                  collapsed={effectiveCollapsed}
+                />
+                {filterByModule(adminInsightsNav).map((item) => (
+                  <NavItem
+                    key={item.to}
+                    {...item}
+                    collapsed={effectiveCollapsed}
+                    onNavigate={mobileOpen ? onMobileClose : undefined}
+                  />
+                ))}
+                <SubNavLabel label="Reference" collapsed={effectiveCollapsed} />
+                {adminReferenceNav.map((item) => (
+                  <NavExternalItem
+                    key={item.href}
+                    {...item}
+                    collapsed={effectiveCollapsed}
+                  />
+                ))}
+                <div className="my-1 border-t border-sidebar-border/60" />
+              </NavSection>
+            </>
+          )}
         </nav>
 
         {/* Footer (#2895 — compacted). The three destinations an operator
@@ -688,21 +738,25 @@ export function Sidebar({
             (docker/k8s control plane + appliance agents) is a real
             deployment shape.
           */}
-          <NavItem
-            label="Appliance"
-            icon={Wrench}
-            to="/appliance"
-            collapsed={effectiveCollapsed}
-            onNavigate={mobileOpen ? onMobileClose : undefined}
-          />
+          {!tenantUser && (
+            <>
+              <NavItem
+                label="Appliance"
+                icon={Wrench}
+                to="/appliance"
+                collapsed={effectiveCollapsed}
+                onNavigate={mobileOpen ? onMobileClose : undefined}
+              />
 
-          <NavItem
-            label="Features & Integrations"
-            icon={ToggleLeft}
-            to="/admin/features"
-            collapsed={effectiveCollapsed}
-            onNavigate={mobileOpen ? onMobileClose : undefined}
-          />
+              <NavItem
+                label="Features & Integrations"
+                icon={ToggleLeft}
+                to="/admin/features"
+                collapsed={effectiveCollapsed}
+                onNavigate={mobileOpen ? onMobileClose : undefined}
+              />
+            </>
+          )}
 
           <NavItem
             label="Settings"
@@ -719,12 +773,26 @@ export function Sidebar({
               effectiveCollapsed
                 ? "flex-col items-center gap-1"
                 : "items-center gap-1 pl-3",
+              // With an update on offer the version takes a line of its own
+              // and the icons go under it: beside the badge and three icons
+              // it was cut to "v." (#7597).
+              !effectiveCollapsed &&
+                updateAvailable &&
+                latestReleaseUrl &&
+                "flex-wrap justify-end",
             )}
           >
             {!effectiveCollapsed && (
-              <div className="flex min-w-0 flex-1 items-center gap-2">
+              <div
+                className={cn(
+                  "flex min-w-0 flex-1 items-center gap-2",
+                  updateAvailable && latestReleaseUrl && "basis-full flex-wrap",
+                )}
+                // A long build name still ends in "…"; all of it is here.
+                title={displayVersion ? `v${displayVersion}` : undefined}
+              >
                 <span className="truncate text-xs font-mono text-sidebar-muted-foreground/80">
-                  v{displayVersion}
+                  {displayVersion && `v${displayVersion}`}
                 </span>
                 {updateAvailable && latestReleaseUrl && (
                   <a
@@ -779,7 +847,7 @@ export function Sidebar({
               aria-label="GitHub (opens in a new tab)"
               className={FOOTER_ICON_CLS}
             >
-              <Github className="h-4 w-4" aria-hidden />
+              <GithubMark className="h-4 w-4" aria-hidden />
             </a>
 
             {/* Collapse toggle — desktop only; the mobile drawer has none. */}

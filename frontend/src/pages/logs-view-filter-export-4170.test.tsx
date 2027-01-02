@@ -15,6 +15,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import { dnsApi, logsApi, type AgentLogSource } from "@/lib/api";
 import { DNSQueriesTab } from "./LogsPage";
 import { ExportControl } from "./logs/DNSQueryFilterControls";
@@ -35,7 +36,9 @@ function renderTab() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <DNSQueriesTab sources={sources} />
+      <MemoryRouter>
+        <DNSQueriesTab sources={sources} />
+      </MemoryRouter>
     </QueryClientProvider>,
   );
 }
@@ -143,7 +146,13 @@ describe("Export (#4171)", () => {
       }),
       "csv",
     );
-    fireEvent.click(screen.getByRole("button", { name: /Export JSONL/ }));
+    // Both buttons are off until the first export is done, and a click on a
+    // disabled button is lost.
+    const jsonl = screen.getByRole("button", { name: /Export JSONL/ });
+    await waitFor(() =>
+      expect((jsonl as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(jsonl);
     await waitFor(() =>
       expect(logsApi.exportDnsQueries).toHaveBeenLastCalledWith(
         expect.anything(),

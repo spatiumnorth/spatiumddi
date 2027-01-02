@@ -326,7 +326,10 @@ export function InfluxDBTargets({ isSuperadmin }: { isSuperadmin: boolean }) {
                         </span>
                       )}
                       {ts && ts.status === "ok" && (
-                        <span className="ml-2 inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] text-emerald-600">
+                        <span
+                          role="status"
+                          className="ml-2 inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] text-emerald-600"
+                        >
                           <Check className="h-3 w-3" />
                           {ts.msg}
                         </span>
@@ -486,6 +489,12 @@ function InfluxTargetModal({
       setClearPassword(false);
       setClearToken(false);
     },
+    existingId
+      ? {
+          stored: { verifyTls: initial.verify_tls },
+          verifyTls: form.verify_tls,
+        }
+      : null,
   );
   const mustEnterPassword =
     form.version === "v1" &&
@@ -643,6 +652,7 @@ function InfluxTargetModal({
                   Password
                 </div>
                 <input
+                  autoComplete="new-password"
                   type="password"
                   className={inputCls}
                   value={form.password ?? ""}
@@ -709,6 +719,7 @@ function InfluxTargetModal({
                   Token
                 </div>
                 <input
+                  autoComplete="new-password"
                   type="password"
                   className={inputCls}
                   value={form.token ?? ""}

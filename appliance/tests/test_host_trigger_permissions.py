@@ -221,9 +221,11 @@ def test_every_release_state_runner_is_guarded() -> None:
     for path_unit, watched in units:
         service = path_unit.with_suffix(".service")
         conds = re.findall(r"^ExecCondition=(.*)$", _read(service), re.M)
-        assert conds == [
+        # A unit may name further triggers after the one its .path watches
+        # (the ssh runner also acts on the supervisor's install-keys ack).
+        assert len(conds) == 1 and conds[0].startswith(
             f"/usr/local/bin/spatiumddi-trigger-guard {watched}"
-        ], f"{service.name} does not guard the trigger its .path watches ({watched})"
+        ), f"{service.name} does not guard the trigger its .path watches ({watched})"
 
 
 def test_guard_is_executable_in_the_image() -> None:

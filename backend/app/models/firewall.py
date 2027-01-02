@@ -101,6 +101,7 @@ _POLICY_ROLES = (
     "dns-powerdns",
     "dns-technitium",
     "dhcp",
+    "looking-glass",
     "observer",
     "custom",
     "control-plane",
@@ -235,7 +236,6 @@ class FirewallRule(UUIDPrimaryKeyMixin, Base):
     __table_args__ = (
         # Deterministic conflict target for the idempotent seed + downgrade.
         UniqueConstraint("policy_id", "seq", name="uq_fw_rule_policy_seq"),
-        Index("ix_fw_rule_policy_seq", "policy_id", "seq"),
         # Floor protection: no rule may DROP ssh (port 22). The mgmt floor
         # is also emitted in code, first, and not removable BY A RULE — this
         # is the belt-and-braces DB guard so the policy surface can't author

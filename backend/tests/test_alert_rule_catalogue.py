@@ -36,6 +36,7 @@ _EXTERNALLY_DRIVEN = {
     alerts.RULE_TYPE_AUDIT_CHAIN_BROKEN,
     alerts.RULE_TYPE_SCHEMA_BEHIND_HEAD,
     alerts.RULE_TYPE_ACME_MANUAL_RENEWAL,
+    alerts.RULE_TYPE_CT_UNEXPECTED_CERT,
 }
 
 
@@ -182,7 +183,7 @@ def test_expiry_hint_names_the_severity_floor() -> None:
         and s.params[0].name == "threshold_days"
         and "threshold/4" in (s.params[0].hint or "")
     ]
-    assert len(expiring) == 7
+    assert len(expiring) == 8  # +subnet_hold_expiring (#4492)
     for spec in expiring:
         hint = spec.params[0].hint or ""
         assert "Soft fire" not in hint, spec.rule_type

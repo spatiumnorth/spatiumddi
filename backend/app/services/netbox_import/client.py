@@ -72,6 +72,14 @@ class NetBoxClientError(ValueError):
     """
 
 
+class NetBoxFilterError(NetBoxClientError):
+    """NetBox refused one or more filters of a list (HTTP 400)."""
+
+    def __init__(self, message: str, fields: set[str]) -> None:
+        super().__init__(message)
+        self.fields = fields  # the names of the filters it refused
+
+
 def _auth_header(token: str) -> dict[str, str]:
     """Build the ``Authorization`` header, picking the scheme word.
 
@@ -174,6 +182,7 @@ class NetBoxClient:
         * 401 / 403 / 404 → raise :class:`NetBoxClientError` surfacing the
           NetBox JSON ``detail`` field (bad token, ACL denial, bad
           endpoint).
+        * 400 → :class:`NetBoxFilterError` with the filters NetBox refuses.
         * any other 4xx/5xx → raise with a truncated body snippet.
         """
         assert self._client is not None, "use within 'async with'"
@@ -199,7 +208,10 @@ class NetBoxClient:
             if status in (401, 403, 404):
                 raise NetBoxClientError(self._error_detail(resp))
             if status >= 400:
-                raise NetBoxClientError(f"{target}: HTTP {status} {resp.text[:200]}")
+                message = f"{target}: HTTP {status} {resp.text[:200]}"
+                if status == 400:
+                    raise NetBoxFilterError(message, self._refused_filters(resp))
+                raise NetBoxClientError(message)
             return resp
 
         # Exhausted retries on a throttle / transient 5xx (network errors
@@ -207,6 +219,15 @@ class NetBoxClient:
         raise NetBoxClientError(
             f"{target}: gave up after {max_tries} retries (throttled / upstream 5xx)"
         )
+
+    @staticmethod
+    def _refused_filters(resp: httpx.Response) -> set[str]:
+        """The keys of a 400's body: ``{"<filter>": ["<why>"], …}``."""
+        try:
+            body = resp.json()
+        except ValueError:
+            return set()
+        return set(body) if isinstance(body, dict) else set()
 
     @staticmethod
     def _error_detail(resp: httpx.Response) -> str:

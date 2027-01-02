@@ -91,6 +91,43 @@ describe("Edit Pool class restriction (#2481)", () => {
   });
 });
 
+describe("Edit Pool with a class the group does not have (#6740)", () => {
+  it("says the pool serves nobody, until another class is picked", async () => {
+    const pool = {
+      id: "p1",
+      name: "p",
+      start_ip: "10.0.0.10",
+      end_ip: "10.0.0.20",
+      pool_type: "dynamic",
+      class_restriction: "phones",
+      class_missing: true,
+    } as unknown as DHCPPool;
+    listPools.mockResolvedValue([pool]);
+    const scope = {
+      id: "s1",
+      group_id: "g1",
+      address_family: "ipv4",
+    } as DHCPScope;
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <CreatePoolModal pool={pool} scope={scope} onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    const sel = (
+      await screen.findByText("Restrict to Client Class", {
+        selector: "label",
+      })
+    ).nextElementSibling as HTMLSelectElement;
+    await waitFor(() => expect(sel.options.length).toBe(5));
+    expect(sel.selectedOptions[0].textContent).toBe(
+      "phones (no such class in this group)",
+    );
+    expect(screen.getByText(/no client gets an address/)).toBeTruthy();
+    fireEvent.change(sel, { target: { value: "voip" } });
+    expect(screen.queryByText(/no client gets an address/)).toBeNull();
+  });
+});
+
 describe("Add Pool offers device-policy classes (#2752)", () => {
   it("lists each policy's generated class, labelled, and selectable", async () => {
     const createPool = vi.mocked(
@@ -157,5 +194,39 @@ describe("Edit Pool shows the existing-IPs notice (#4027)", () => {
     await screen.findByText(/Pool saved — 1 existing IP in this range/);
     expect(screen.getByText(/10\.0\.0\.60/)).toBeTruthy();
     expect(onClose).not.toHaveBeenCalled();
+  });
+});
+
+describe("Extend from Suggest a range (#5689)", () => {
+  it("sends only the extended end, keeping the start the pool has now", async () => {
+    updatePool.mockResolvedValue({});
+    const stale = {
+      id: "p1",
+      name: "p",
+      start_ip: "10.0.0.50",
+      end_ip: "10.0.0.100",
+      pool_type: "dynamic",
+      class_restriction: null,
+    } as unknown as DHCPPool;
+    // Another client moved the start while the suggestion was open.
+    listPools.mockResolvedValue([{ ...stale, start_ip: "10.0.0.60" }]);
+    const scope = {
+      id: "s1",
+      group_id: "g1",
+      address_family: "ipv4",
+    } as DHCPScope;
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <CreatePoolModal
+          pool={stale}
+          scope={scope}
+          prefill={{ end_ip: "10.0.0.254" }}
+          onClose={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: /save/i }));
+    await waitFor(() => expect(updatePool).toHaveBeenCalled());
+    expect(updatePool.mock.calls[0][2]).toEqual({ end_ip: "10.0.0.254" });
   });
 });

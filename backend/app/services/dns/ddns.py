@@ -49,7 +49,9 @@ from __future__ import annotations
 import ipaddress
 import re
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import structlog
@@ -59,8 +61,39 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.dns_names import sanitize_host_label
 from app.models.dhcp import DHCPScope, DHCPStaticAssignment
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.services.dns.signed_zone_ttl import capped_ttl
 
 logger = structlog.get_logger(__name__)
+
+
+# #6294 — the names DDNS takes off an address, for a caller that wants to offer
+# them again (:func:`collect_freed_names`).
+_freed_names: ContextVar[set[tuple[str, str]] | None] = ContextVar("ddns_freed_names", default=None)
+
+
+@contextmanager
+def collect_freed_names() -> Iterator[set[tuple[str, str]]]:
+    """Collect ``(address, name)`` for every published name that DDNS removes or
+    renames inside the block: the only ways it makes a held name free (#6294)."""
+    freed: set[tuple[str, str]] = set()
+    token = _freed_names.set(freed)
+    try:
+        yield freed
+    finally:
+        _freed_names.reset(token)
+
+
+async def _note_freed(db: AsyncSession, ipam_row: IPAddress, keeping: str | None) -> None:
+    """Note the name ``ipam_row`` publishes now, unless it goes on publishing it
+    (``keeping``). Called before the sync that writes."""
+    from app.models.dns import DNSRecord  # noqa: PLC0415 — lazy, avoid cycle
+
+    freed = _freed_names.get()
+    if freed is None or ipam_row.dns_record_id is None:
+        return
+    record = await db.get(DNSRecord, ipam_row.dns_record_id)
+    if record is not None and record.name.lower() != (keeping or "").lower():
+        freed.add((str(ipam_row.address).split("/")[0], record.name.lower()))
 
 
 class EffectiveDDNS:
@@ -237,7 +270,12 @@ async def _static_hostname_for(db: AsyncSession, subnet: Subnet, ip_str: str) ->
     row = res.first()
     if row is None:
         return None
-    return _sanitise(row[0]) or None
+    # Case survives (#5335): the reservation's hostname is what the operator
+    # typed, and the sanitiser only ever lower-cases a name it has no other
+    # fault with. Every DNS name derived from it is folded at the record.
+    raw = (row[0] or "").strip()
+    folded = _sanitise(raw)
+    return (raw if raw.lower() == folded else folded) or None
 
 
 async def resolve_ddns_hostname(
@@ -362,7 +400,7 @@ async def _ddns_records_current(
     if ipam_row.dns_record_id is None:
         return False
     published = await db.get(DNSRecord, ipam_row.dns_record_id)
-    if published is None or published.name != hostname:
+    if published is None or published.name.lower() != hostname.lower():
         return False
     if cache is not None and ipam_row.id in cache.generated:
         generated = cache.generated[ipam_row.id]
@@ -370,8 +408,12 @@ async def _ddns_records_current(
         generated = (
             (await db.execute(_generated_records_query(DNSRecord, [ipam_row.id]))).scalars().all()
         )
-    if any(rec.ttl != eff.ttl for rec in generated):
-        return False
+    for rec in generated:
+        if rec.ttl == eff.ttl:
+            continue
+        # #6541 — a signed zone holds the record at its own limit instead.
+        if rec.ttl != await capped_ttl(db, await db.get(DNSZone, rec.zone_id), eff.ttl):
+            return False
 
     # The PTR, resolved as ``_sync_dns_record`` resolves it: the reverse zone
     # covering the address, the owner name inside it, and the published
@@ -408,7 +450,7 @@ async def _ddns_records_current(
         ptr_name = "@"
     else:
         ptr_name = rev_pointer_full[: -(len(rev_zone_name) + 1)]
-    ptr_value = f"{hostname}.{fwd_zone.name.rstrip('.')}."
+    ptr_value = f"{hostname.lower()}.{fwd_zone.name.rstrip('.')}."
     ptrs = [rec for rec in generated if rec.record_type == "PTR"]
     if not ptrs:
         twin = await _operator_record_twin(
@@ -416,7 +458,7 @@ async def _ddns_records_current(
         )
         return twin is not None
     return all(
-        rec.zone_id == rev_zone.id and rec.name == ptr_name and rec.value == ptr_value
+        rec.zone_id == rev_zone.id and rec.name == ptr_name and rec.value.lower() == ptr_value
         for rec in ptrs
     )
 
@@ -634,9 +676,16 @@ async def _name_or_generated(
     if not reserved and holder is None:
         return hostname
 
-    published: str | None = fallback
-    if fallback == hostname or await _name_holder(db, ipam_row, zone_ids, fallback) is not None:
-        published = None
+    # #6090 — a CNAME took the name, and the address is already published
+    # under one: it keeps that until the client's name can be published, rather
+    # than move to a generated name.
+    published: str | None = None
+    if holder is not None and (holder.record_type or "").upper() == "CNAME":
+        published = await _published_name(db, ipam_row, hostname)
+    if published is None:
+        published = fallback
+        if fallback == hostname or await _name_holder(db, ipam_row, zone_ids, fallback) is not None:
+            published = None
 
     loud = _name_conflict_is_loud(subnet, ipam_row, hostname)
     detail: dict[str, Any] = {
@@ -678,6 +727,19 @@ async def _name_or_generated(
     return published
 
 
+async def _published_name(db: AsyncSession, ipam_row: IPAddress, wanted: str) -> str | None:
+    """The name the address's forward record carries now, when it is not
+    ``wanted``."""
+    from app.models.dns import DNSRecord  # noqa: PLC0415 — lazy, avoid cycle
+
+    if ipam_row.dns_record_id is None:
+        return None
+    record = await db.get(DNSRecord, ipam_row.dns_record_id)
+    if record is None or record.ip_address_id != ipam_row.id:
+        return None
+    return record.name if record.name.lower() != wanted.lower() else None
+
+
 async def apply_ddns_for_lease(
     db: AsyncSession,
     *,
@@ -714,6 +776,7 @@ async def apply_ddns_for_lease(
             # earlier name published instead of leaving them served.
             from app.api.v1.ipam.router import _sync_dns_record  # noqa: PLC0415
 
+            await _note_freed(db, ipam_row, None)
             await _sync_dns_record(db, ipam_row, subnet, action="create")
         return False
 
@@ -767,7 +830,7 @@ async def ddns_lease_writes_nothing(
     if not hostname:
         # A blank row retracts what an earlier name published.
         return bool((row_hostname or "").strip())
-    if row_hostname != hostname:
+    if (row_hostname or "").lower() != hostname.lower():
         return False
     if not await _ddns_records_current(db, subnet, ipam_row, hostname, eff, cache):
         return False
@@ -795,6 +858,7 @@ async def _publish_ddns_name(
             from app.api.v1.ipam.router import _sync_dns_record  # noqa: PLC0415
 
             ipam_row.hostname = ""
+            await _note_freed(db, ipam_row, None)
             await _sync_dns_record(db, ipam_row, subnet, action="create")
         return False
     hostname = published_name
@@ -805,12 +869,15 @@ async def _publish_ddns_name(
     # #3773: ``ddns_lease_writes_nothing`` reaches the same no-write outcome
     # through the same ``_ddns_records_current`` to let a lease-events batch
     # skip its zone locks.
-    if ipam_row.hostname == hostname and await _ddns_records_current(
-        db, subnet, ipam_row, hostname, eff
-    ):
+    # Names compare as DNS does, case-insensitively (#5335): a row typed
+    # ``Web1`` is not renamed by a lease that says ``web1``, and keeps its case.
+    same_name = (ipam_row.hostname or "").lower() == hostname.lower()
+    if same_name and await _ddns_records_current(db, subnet, ipam_row, hostname, eff):
         return False
 
-    ipam_row.hostname = hostname
+    if not same_name:
+        ipam_row.hostname = hostname
+    await _note_freed(db, ipam_row, hostname)
 
     # #428 — honor the effective DDNS config that was resolved but never
     # consumed: publish into ddns_domain_override's zone when set (else the
@@ -966,6 +1033,7 @@ async def revoke_ddns_for_lease(
     # Same honesty as the apply path (spatiumddi#1065): ``ddns_revoked`` only
     # when a record was actually retracted — a named row that never published
     # has nothing to revoke.
+    await _note_freed(db, ipam_row, None)
     removed = await _sync_dns_record(db, ipam_row, subnet, action="delete")
     if removed:
         logger.info(
@@ -979,6 +1047,7 @@ async def revoke_ddns_for_lease(
 __all__ = [
     "EffectiveDDNS",
     "apply_ddns_for_lease",
+    "collect_freed_names",
     "resolve_ddns_hostname",
     "resolve_effective_ddns",
     "revoke_ddns_for_lease",

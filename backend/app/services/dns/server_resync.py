@@ -52,21 +52,58 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dns import is_agentless
-from app.models.dns import DNSIngestSnapshot, DNSServer, DNSZone
+from app.models.dns import DNSIngestSnapshot, DNSServer, DNSServerZoneState, DNSZone
 from app.services.dns.agent_config import retire_queued_ops
+from app.services.lock_order import lock_zone_rows
 
 # Drivers whose agent runs the ingest read-back (``agent/dns`` supervisor:
 # BIND9 via loopback AXFR, PowerDNS via its REST API). Technitium has none.
 INGEST_DRIVERS = frozenset({"bind9", "powerdns"})
 
+# Where ``resync_stamp`` counts from. The column is a 32-bit integer, which holds the
+# seconds from here until 2094.
+RESYNC_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
+
 # How long a re-enabled server's re-render waits for its ingest reports: two
 # 180 s sweeps plus the agent's 30 s start delay and the transfer time of a
 # sweep over many zones. Past it the re-render goes ahead without them.
 RESYNC_INGEST_WAIT = timedelta(minutes=7)
+
+
+def resync_stamp() -> int:
+    """A ``zone_resync_seq`` that no agent has been sent yet (#7319).
+
+    For a server whose earlier number is not known, because its row is new here or
+    comes from a backup: an agent may hold a bundle with any small number, and one
+    that is sent the same number again keeps the zones it has. The numbers before
+    were counted up from 0 or are the time of an earlier stamp, so the time now is
+    past them."""
+    return int((datetime.now(UTC) - RESYNC_EPOCH).total_seconds())
+
+
+async def awaits_restored_zones(
+    db: AsyncSession, server_id: uuid.UUID, zone_id: uuid.UUID | None = None
+) -> bool:
+    """Whether the server has yet to say that it serves the zones as the last restore
+    left them (#7319), or this one of them. Until it has, a copy read from it is from
+    before the restore, and what is in it must not get back into the database.
+    A zone in the Trash is not waited for: no server serves it, so none reports it."""
+    query = (
+        select(DNSServerZoneState.id)
+        .join(DNSZone, DNSZone.id == DNSServerZoneState.zone_id)
+        .where(
+            DNSServerZoneState.server_id == server_id,
+            DNSServerZoneState.is_awaited(),
+            DNSZone.deleted_at.is_(None),
+        )
+    )
+    if zone_id is not None:
+        query = query.where(DNSServerZoneState.zone_id == zone_id)
+    return await db.scalar(query.limit(1)) is not None
 
 
 async def force_zone_resync(db: AsyncSession, server: DNSServer) -> int:
@@ -76,7 +113,15 @@ async def force_zone_resync(db: AsyncSession, server: DNSServer) -> int:
     if is_agentless(server.driver):
         return 0
     _bump(server)
-    return await retire_queued_ops(db, server)
+    return await _retire_queued(db, server)
+
+
+async def _retire_queued(db: AsyncSession, server: DNSServer) -> int:
+    """The full write covers what is queued. After a restore not all of it (#7319): in a zone
+    that its clients write to, the agent keeps the names that were added since the backup
+    until their removal, which the restore queued, reaches it."""
+    restored = await awaits_restored_zones(db, server.id)
+    return await retire_queued_ops(db, server, but_removals=restored)
 
 
 def _bump(server: DNSServer) -> None:
@@ -98,13 +143,42 @@ def _dynamic_zones_query(group_id: uuid.UUID) -> Any:
 async def resync_after_reenable(db: AsyncSession, server: DNSServer) -> int:
     """The #2281 re-render for a server being enabled again; see the module
     docstring for why it may wait for the server's ingest reports. Returns
-    the number of queued record ops retired."""
+    the number of queued record ops retired.
+
+    An agentless server has no bundle: what it is owed is queued for it
+    (``agentless_held``) and the retry sweep sends it, so nothing is retired
+    and nothing is sent in this request. Its outstanding zones are made due
+    now, ahead of the changes waiting in them (#7084)."""
     if is_agentless(server.driver):
+        owed = list(
+            (
+                await db.execute(
+                    select(DNSZone.id).where(
+                        DNSZone.group_id == server.group_id,
+                        DNSZone.agentless_create_due_at.is_not(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if owed:
+            # In id order, as every writer of several zone rows takes them.
+            await lock_zone_rows(db, owed)
+            await db.execute(
+                update(DNSZone)
+                .where(DNSZone.id.in_(owed))
+                .values(agentless_create_due_at=datetime.now(UTC))
+                .execution_options(synchronize_session=False)
+            )
         return 0
-    retired = await retire_queued_ops(db, server)
+    retired = await _retire_queued(db, server)
     has_dynamic = (
         server.driver in INGEST_DRIVERS
         and (await db.execute(_dynamic_zones_query(server.group_id).limit(1))).first() is not None
+        # #7319 — turned off since before a restore: its reports are not taken until it
+        # has written the restored zones, so there is none to wait for.
+        and not await awaits_restored_zones(db, server.id)
     )
     if has_dynamic:
         server.zone_resync_pending_since = datetime.now(UTC)

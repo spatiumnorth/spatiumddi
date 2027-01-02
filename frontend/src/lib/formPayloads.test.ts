@@ -6,6 +6,8 @@ import {
   poolHealthCheckFields,
   serverApiPortField,
   staticDuidField,
+  staticIdentityMissing,
+  staticMacField,
   type CustomFieldForm,
 } from "./formPayloads";
 
@@ -57,6 +59,29 @@ describe("blocklistPayload", () => {
     );
     expect(body).toHaveProperty("feed_url", null);
     expect(body).toHaveProperty("sinkhole_ip", null);
+  });
+
+  it("sends the RPZ options (#3575) and null for an emptied one", () => {
+    const body = blocklistPayload(
+      {
+        ...manualNx,
+        rpzPolicy: "nodata",
+        rpzEde: "",
+        rpzLog: "no",
+        rpzMaxTtl: "30",
+        rpzRecursiveOnly: "",
+      },
+      true,
+    );
+    expect(body.rpz_policy).toBe("nodata");
+    expect(body.rpz_ede).toBeNull();
+    expect(body.rpz_log).toBe(false);
+    expect(body.rpz_max_policy_ttl).toBe(30);
+    expect(body.rpz_recursive_only).toBeNull();
+  });
+
+  it("leaves the RPZ options out when the form does not carry them", () => {
+    expect(blocklistPayload(manualNx, true)).not.toHaveProperty("rpz_ede");
   });
 
   it("sends the visible values", () => {
@@ -169,6 +194,13 @@ describe("serverApiPortField", () => {
       serverApiPortField({ driver: "bind9", cloud: false, apiPort: "" }, true),
     ).toEqual({ api_port: null });
   });
+
+  it("refuses a port that is no number rather than clearing it (#6434)", () => {
+    for (const apiPort of ["9k", "53x"])
+      expect(() =>
+        serverApiPortField({ driver: "bind9", cloud: false, apiPort }, true),
+      ).toThrow("API port must be a whole number from 1 to 65535.");
+  });
 });
 
 describe("customField payloads", () => {
@@ -203,5 +235,29 @@ describe("customField payloads", () => {
 
   it("sends null options on create of a non-select field", () => {
     expect(customFieldCreatePayload(textField).options).toBeNull();
+  });
+});
+
+describe("static reservation identity (#3900)", () => {
+  it("requires a MAC on v4, a MAC or a DUID on v6", () => {
+    expect(staticIdentityMissing({ isV6: false, mac: "", duid: "x" })).toBe(
+      true,
+    );
+    expect(staticIdentityMissing({ isV6: false, mac: "aa", duid: "" })).toBe(
+      false,
+    );
+    expect(staticIdentityMissing({ isV6: true, mac: "", duid: "" })).toBe(true);
+    expect(staticIdentityMissing({ isV6: true, mac: "", duid: "00:01" })).toBe(
+      false,
+    );
+  });
+
+  it("sends a blank v6 MAC as null and a v4 MAC as typed", () => {
+    expect(staticMacField({ isV6: true, mac: " " })).toEqual({
+      mac_address: null,
+    });
+    expect(staticMacField({ isV6: false, mac: "aa:bb" })).toEqual({
+      mac_address: "aa:bb",
+    });
   });
 });

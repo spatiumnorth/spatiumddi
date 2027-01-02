@@ -10,7 +10,8 @@ import {
   type PermissionEntry,
   type RoleUpdate,
 } from "@/lib/api";
-import { zebraBodyCls } from "@/lib/utils";
+import { breakLongWords } from "@/lib/longWords";
+import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { StepUpSection } from "@/components/StepUpSection";
@@ -75,7 +76,8 @@ function PermissionEditor({
         <button
           onClick={add}
           type="button"
-          className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-muted"
+          // The list around it fades a read-only role already (#7299).
+          className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-muted disabled:opacity-100"
         >
           <Plus className="h-3 w-3" /> Add row
         </button>
@@ -119,7 +121,7 @@ function PermissionEditor({
           <button
             onClick={() => remove(idx)}
             type="button"
-            className="flex h-full items-center justify-center rounded p-1 text-muted-foreground hover:text-destructive"
+            className="flex h-full items-center justify-center rounded p-1 text-muted-foreground hover:text-destructive disabled:opacity-100"
             title="Remove row"
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -256,7 +258,7 @@ function RoleForm({
         </fieldset>
         {needsStepUp && (
           <StepUpSection
-            reason="This change makes members of the groups holding this role superadmins. Confirm it's you to save it."
+            reason="This change makes accounts superadmins: members of the groups holding this role, or directory accounts that a group mapping brings into those groups when they sign in. Confirm it's you to save it."
             password={stepPassword}
             onPassword={setStepPassword}
             totp={stepTotp}
@@ -479,8 +481,20 @@ export function RolesPage() {
                   key={role.id}
                   className="border-b last:border-0 hover:bg-muted/20"
                 >
-                  <td className="px-4 py-3 font-medium">{role.name}</td>
-                  <td className="px-4 py-3 text-muted-foreground">
+                  <td
+                    className={cn(
+                      "px-4 py-3 font-medium",
+                      breakLongWords(role.name),
+                    )}
+                  >
+                    {role.name}
+                  </td>
+                  <td
+                    className={cn(
+                      "px-4 py-3 text-muted-foreground",
+                      breakLongWords(role.description),
+                    )}
+                  >
                     {role.description || <span className="opacity-40">—</span>}
                   </td>
                   <td className="px-4 py-3 text-xs text-muted-foreground">
@@ -509,7 +523,7 @@ export function RolesPage() {
                       <button
                         onClick={() => setCloneRole(role)}
                         className="rounded p-1 text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                        title="Clone"
+                        title="Copy this role's permissions into a new role you name. The original is unchanged."
                         aria-label="Clone"
                         {...adminGate}
                       >

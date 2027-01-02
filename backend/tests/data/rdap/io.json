@@ -1,0 +1,298 @@
+{
+  "rdapConformance": [
+    "rdap_level_0",
+    "icann_rdap_response_profile_1",
+    "icann_rdap_technical_implementation_guide_1",
+    "redacted"
+  ],
+  "notices": [
+    {
+      "title": "Terms of Service",
+      "description": [
+        "Access to RDAP information is provided to assist persons in determining the cont [shortened]"
+      ],
+      "links": [
+        {
+          "value": "https://rdap.identitydigital.services/rdap/domain/nic.io",
+          "rel": "terms-of-service",
+          "href": "https://www.identity.digital/policies/rdds-access-policy",
+          "type": "text/html"
+        }
+      ]
+    },
+    {
+      "title": "Status Codes",
+      "description": [
+        "For more information on domain status codes, please visit https://icann.org/epp [shortened]"
+      ],
+      "links": [
+        {
+          "value": "https://rdap.identitydigital.services/rdap/domain/nic.io",
+          "rel": "glossary",
+          "href": "https://icann.org/epp",
+          "type": "application/rdap+json"
+        }
+      ]
+    },
+    {
+      "title": "RDDS Inaccuracy Complaint Form",
+      "description": [
+        "URL of the ICANN RDDS Inaccuracy Complaint Form: https://icann.org/wicf [shortened]"
+      ],
+      "links": [
+        {
+          "value": "https://rdap.identitydigital.services/rdap/domain/nic.io",
+          "rel": "help",
+          "href": "https://icann.org/wicf",
+          "type": "application/rdap+json"
+        }
+      ]
+    }
+  ],
+  "ldhName": "nic.io",
+  "unicodeName": "nic.io",
+  "nameservers": [
+    {
+      "ldhName": "b0.nic.io",
+      "unicodeName": "b0.nic.io",
+      "ipAddresses": {
+        "v4": [
+          "65.22.161.17"
+        ],
+        "v6": [
+          "2a01:8840:9f::17"
+        ]
+      },
+      "objectClassName": "nameserver",
+      "handle": "09ad8dd6fd094eeeae0efe62a330762d-DONUTS",
+      "status": [
+        "associated"
+      ]
+    },
+    {
+      "ldhName": "a2.nic.io",
+      "unicodeName": "a2.nic.io",
+      "ipAddresses": {
+        "v4": [
+          "65.22.163.17"
+        ],
+        "v6": [
+          "2a01:8840:a1::17"
+        ]
+      },
+      "objectClassName": "nameserver",
+      "handle": "bbefc96b06be474796fbb76c9db05adc-DONUTS",
+      "status": [
+        "associated"
+      ]
+    },
+    {
+      "ldhName": "a0.nic.io",
+      "unicodeName": "a0.nic.io",
+      "ipAddresses": {
+        "v4": [
+          "65.22.160.17"
+        ],
+        "v6": [
+          "2a01:8840:9e::17"
+        ]
+      },
+      "objectClassName": "nameserver",
+      "handle": "9bbb65b581304554bc427509fcd5c651-DONUTS",
+      "status": [
+        "associated"
+      ]
+    },
+    {
+      "ldhName": "c0.nic.io",
+      "unicodeName": "c0.nic.io",
+      "ipAddresses": {
+        "v4": [
+          "65.22.162.17"
+        ],
+        "v6": [
+          "2a01:8840:a0::17"
+        ]
+      },
+      "objectClassName": "nameserver",
+      "handle": "f67a3d7bab2741f099b44b98cab02d5c-DONUTS",
+      "status": [
+        "associated"
+      ]
+    }
+  ],
+  "secureDNS": {
+    "delegationSigned": false,
+    "maxSigLife": 1
+  },
+  "objectClassName": "domain",
+  "status": [
+    "server delete prohibited",
+    "server transfer prohibited",
+    "server update prohibited"
+  ],
+  "events": [
+    {
+      "eventAction": "expiration",
+      "eventDate": "2027-05-01T00:00:02Z"
+    },
+    {
+      "eventAction": "registration",
+      "eventDate": "2003-09-15T11:13:53Z"
+    },
+    {
+      "eventAction": "last changed",
+      "eventDate": "2026-08-11T21:49:58.816Z"
+    },
+    {
+      "eventAction": "last update of RDAP database",
+      "eventDate": "2026-12-24T00:45:26.091Z"
+    }
+  ],
+  "entities": [
+    {
+      "vcardArray": [
+        "vcard",
+        [
+          [
+            "version",
+            {},
+            "text",
+            "4.0"
+          ],
+          [
+            "fn",
+            {},
+            "text",
+            "Person Placeholder"
+          ],
+          [
+            "org",
+            {},
+            "text",
+            "Internet Computer Bureau Ltd"
+          ],
+          [
+            "adr",
+            {},
+            "text",
+            [
+              "",
+              "",
+              "1 Placeholder Street",
+              "Town",
+              "",
+              "0000",
+              ""
+            ]
+          ],
+          [
+            "email",
+            {},
+            "text",
+            "person@example.invalid"
+          ],
+          [
+            "tel",
+            {},
+            "uri",
+            "tel:+1.0000000000"
+          ]
+        ]
+      ],
+      "roles": [
+        "registrant"
+      ],
+      "objectClassName": "entity"
+    },
+    {
+      "vcardArray": [
+        "vcard",
+        [
+          [
+            "version",
+            {},
+            "text",
+            "4.0"
+          ],
+          [
+            "fn",
+            {},
+            "text",
+            "Registry Operator acts as Registrar (9999)"
+          ]
+        ]
+      ],
+      "roles": [
+        "registrar"
+      ],
+      "publicIds": [
+        {
+          "type": "IANA Registrar ID",
+          "identifier": "9999"
+        }
+      ],
+      "objectClassName": "entity",
+      "handle": "9999",
+      "entities": [
+        {
+          "vcardArray": [
+            "vcard",
+            [
+              [
+                "version",
+                {},
+                "text",
+                "4.0"
+              ],
+              [
+                "fn",
+                {},
+                "text",
+                "Contact Placeholder"
+              ],
+              [
+                "email",
+                {},
+                "text",
+                "contact@example.invalid"
+              ]
+            ]
+          ],
+          "roles": [
+            "abuse"
+          ],
+          "objectClassName": "entity"
+        }
+      ],
+      "links": [
+        {
+          "value": "https://rdap.identitydigital.services/rdap/entity/9999",
+          "rel": "self",
+          "href": "https://rdap.identitydigital.services/rdap/entity/9999",
+          "type": "application/rdap+json"
+        },
+        {
+          "value": "https://rdap.identitydigital.services/rdap/",
+          "rel": "about",
+          "href": "https://rdap.identitydigital.services/rdap",
+          "type": "application/rdap+json"
+        }
+      ]
+    }
+  ],
+  "links": [
+    {
+      "value": "https://rdap.identitydigital.services/rdap/domain/nic.io",
+      "rel": "related",
+      "href": "https://rdap.identitydigital.services/rdap/domain/nic.io",
+      "type": "application/rdap+json"
+    },
+    {
+      "value": "https://rdap.identitydigital.services/rdap/domain/nic.io",
+      "rel": "self",
+      "href": "https://rdap.identitydigital.services/rdap/domain/nic.io",
+      "type": "application/rdap+json"
+    }
+  ]
+}

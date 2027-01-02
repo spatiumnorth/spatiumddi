@@ -63,6 +63,7 @@ vi.mock("@/hooks/usePermissions", async () => {
     ...actual,
     usePermissions: () => ({
       can: () => true,
+      hasAnyGrantFor: () => true,
       isSuperadmin: false,
       isLoading: false,
     }),
@@ -280,7 +281,7 @@ describe("IPAM", () => {
         ),
       ).toHaveLength(2),
     );
-    expect(screen.queryByText("No allocation data")).toBeNull();
+    expect(screen.queryByText("No free space")).toBeNull();
   });
 });
 

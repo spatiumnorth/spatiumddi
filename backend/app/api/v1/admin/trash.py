@@ -17,7 +17,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
-from sqlalchemy import String, cast, func, literal, select, union_all
+from sqlalchemy import String, cast, func, literal, or_, select, union_all, update
 from sqlalchemy import delete as sa_delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,7 +28,7 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPPool, DHCPScope, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSZone
-from app.models.ipam import IPBlock, IPSpace, Subnet
+from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.network_service import NetworkService
 from app.models.overlay import OverlayNetwork
 from app.models.ownership import Customer
@@ -45,13 +45,18 @@ from app.services.dns.record_ops import push_records_restore, retract_address_re
 from app.services.dns.view_collisions import RenderGuard, collision_detail
 from app.services.e911.address_bindings import bound_static_mirror_ids
 from app.services.e911.delete_guard import refuse_if_e911_bound
+from app.services.ipam.name_collisions import PlannedName, planned_name_warnings
 from app.services.ipam.orphan_aliases import (
+    freed_alias_owner,
+    freed_alias_reason,
     is_withdrawn_alias,
     orphan_record_owners,
     orphan_record_reason,
     refusal_reason,
     superseded_record_owners,
     superseded_record_reason,
+    unnamed_alias_address,
+    was_withdrawn_alias,
     withdrawn_alias_owners,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
@@ -68,6 +73,7 @@ from app.services.soft_delete import (
 from app.services.soft_delete import (
     _row_display as _row_label,
 )
+from app.services.trash_claim import batch_key, claim_batches, claim_for_restore
 
 logger = structlog.get_logger(__name__)
 
@@ -262,7 +268,7 @@ async def _trashed_ipam_subtree(db: Any, target: Any) -> tuple[list[Any], list[A
                 await db.execute(
                     select(IPBlock)
                     .where(IPBlock.space_id == target.id)
-                    .execution_options(include_deleted=True)
+                    .execution_options(include_deleted=True, populate_existing=True)
                 )
             )
             .scalars()
@@ -273,7 +279,7 @@ async def _trashed_ipam_subtree(db: Any, target: Any) -> tuple[list[Any], list[A
                 await db.execute(
                     select(Subnet)
                     .where(Subnet.space_id == target.id)
-                    .execution_options(include_deleted=True)
+                    .execution_options(include_deleted=True, populate_existing=True)
                 )
             )
             .scalars()
@@ -288,7 +294,7 @@ async def _trashed_ipam_subtree(db: Any, target: Any) -> tuple[list[Any], list[A
                     await db.execute(
                         select(IPBlock)
                         .where(IPBlock.parent_block_id.in_(frontier))
-                        .execution_options(include_deleted=True)
+                        .execution_options(include_deleted=True, populate_existing=True)
                     )
                 )
                 .scalars()
@@ -301,7 +307,7 @@ async def _trashed_ipam_subtree(db: Any, target: Any) -> tuple[list[Any], list[A
                 await db.execute(
                     select(Subnet)
                     .where(Subnet.block_id.in_([b.id for b in blocks]))
-                    .execution_options(include_deleted=True)
+                    .execution_options(include_deleted=True, populate_existing=True)
                 )
             )
             .scalars()
@@ -686,6 +692,49 @@ async def _restored_pool_warnings(db: AsyncSession, scope: DHCPScope) -> list[st
     return out
 
 
+async def _restored_name_warnings(db: Any, restored: list[Any]) -> list[str]:
+    """One warning per restored address whose DNS name another address now has.
+
+    A trashed subnet's addresses, and a trashed scope's reservations, do not
+    count as holding their names, so somebody else can have taken one since.
+    Names the restored addresses shared among themselves are not reported.
+    """
+    subnet_ids = [o.id for o in restored if isinstance(o, Subnet)]
+    scope_ids = [o.id for o in restored if isinstance(o, DHCPScope)]
+    if not subnet_ids and not scope_ids:
+        return []
+    wanted: list[Any] = []
+    if subnet_ids:
+        wanted.append(IPAddress.subnet_id.in_(subnet_ids))
+    if scope_ids:
+        static_ids = (
+            await db.execute(
+                select(DHCPStaticAssignment.id).where(DHCPStaticAssignment.scope_id.in_(scope_ids))
+            )
+        ).scalars()
+        wanted.append(IPAddress.static_assignment_id.in_([str(i) for i in static_ids]))
+    rows = (
+        await db.execute(
+            select(IPAddress)
+            .where(or_(*wanted))
+            .where(
+                IPAddress.hostname.is_not(None),
+                IPAddress.forward_zone_id.is_not(None),
+                IPAddress.status != "orphan",
+            )
+            .order_by(IPAddress.address)
+        )
+    ).scalars()
+    return await planned_name_warnings(
+        db,
+        [
+            PlannedName(str(ip.address), ip.forward_zone_id, ip.hostname, ip.id)
+            for ip in rows
+            if ip.hostname.strip() and ip.hostname != "gateway"
+        ],
+    )
+
+
 @router.post("/trash/{type}/{row_id}/restore", response_model=RestoreResponse)
 async def restore_row(
     type: str,
@@ -719,6 +768,32 @@ async def restore_row(
     if target is None:
         raise HTTPException(status_code=404, detail="Soft-deleted row not found")
 
+    # #7488 — exclude Delete permanently and the nightly purge, then look again:
+    # the row may have gone while this waited.
+    claimed = batch_key(target)
+    await claim_for_restore(db, claimed)
+    target = await _find_trashed(db, type, row_id)
+    if batch_key(target) != claimed:
+        # Handed over to another batch meanwhile (#3190).
+        await claim_batches(db, [batch_key(target)], wait=False)
+        target = await _find_trashed(db, type, row_id)
+
+    if isinstance(target, DNSRecord) and was_withdrawn_alias(target):
+        # #6135 — an alias of a deleted reservation: back onto the address only
+        # while that host is there under the same name.
+        owner_id = await freed_alias_owner(db, target.deletion_batch_id)
+        if owner_id is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot restore {_row_label(target)}: {freed_alias_reason(target.value)}.",
+            )
+        await db.execute(
+            update(DNSRecord)
+            .where(DNSRecord.deletion_batch_id == target.deletion_batch_id)
+            .values(ip_address_id=owner_id)
+            .execution_options(include_deleted=True, synchronize_session=False)
+        )
+
     if isinstance(target, DNSRecord):
         orphan_address = (await withdrawn_alias_owners(db, [target.id])).get(target.id)
         if orphan_address is not None:
@@ -743,6 +818,19 @@ async def restore_row(
                 detail=(
                     f"Cannot restore {_row_label(target)}: "
                     f"{superseded_record_reason(superseded[2])}."
+                ),
+            )
+
+    if isinstance(target, DNSRecord) and target.deletion_batch_id is not None:
+        # #6028 — a CNAME alias of an address that has no name any more.
+        unnamed = await unnamed_alias_address(db, target.deletion_batch_id)
+        if unnamed is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot restore {_row_label(target)}: {unnamed[0]} is a CNAME alias of "
+                    f"IP address {unnamed[1]}, which has no name to point it at. Name the "
+                    "address in Edit IP and the alias comes back."
                 ),
             )
 
@@ -792,6 +880,11 @@ async def restore_row(
             },
         )
 
+    # Write the un-stamped rows now (#6029): left to the first query of a
+    # best-effort push below, a constraint violation was swallowed there and
+    # the request went on in a failed transaction.
+    await db.flush()
+
     # Soft-delete pushed a remove-scope to every agentless (Windows) member
     # (#616); the restore owes them the inverse or the scope comes back in
     # SpatiumDDI only and the two silently diverge. Runs after restore_batch has
@@ -825,7 +918,12 @@ async def restore_row(
             # re-asserting status + back-link + DNS. Leases need no restore work:
             # push_scope_restore re-creates the device scope and the next poll
             # re-populates them.
-            await remirror_scope_statics(db, obj, restore_warnings)
+            await remirror_scope_statics(
+                db,
+                obj,
+                restore_warnings,
+                restoring={o.id for o in restored if isinstance(o, DHCPScope)},
+            )
             # #5216: IPAM may have handed out addresses inside the scope's
             # dynamic pools while it sat in the Trash (Next available keeps
             # out of live pools only). New Pool / Edit Pool say so; so does this.
@@ -860,6 +958,9 @@ async def restore_row(
         zone_row = await db.get(DNSZone, zone_id)
         if zone_row is not None:
             restore_wake_groups.add(zone_row.group_id)
+
+    # #6229 — a name can have been given away while its address was in the Trash.
+    restore_warnings.extend(await _restored_name_warnings(db, restored))
 
     # A restored subnet / block is back in its parent chain's rollup (#2412).
     from app.api.v1.ipam.router import (  # noqa: PLC0415
@@ -1038,15 +1139,56 @@ async def _find_trashed(db: Any, type: str, row_id: uuid.UUID) -> Any:
         )
     model = TYPE_TO_MODEL[type]
     stmt: Any = (
-        select(model)
-        .where(model.id == row_id, model.deleted_at.is_not(None))
-        .execution_options(include_deleted=True)
+        select(model).where(model.id == row_id, model.deleted_at.is_not(None))
+        # Read again under a claim (#7488), not what the session already holds.
+        .execution_options(include_deleted=True, populate_existing=True)
     )
     target = (await db.execute(stmt)).scalar_one_or_none()
     if target is None:
         raise HTTPException(
             status_code=404, detail="Not in the Trash: the row was restored or already purged"
         )
+    return target
+
+
+async def _purge_claim_keys(db: Any, target: Any) -> set[uuid.UUID]:
+    """The deletion batches a purge of ``target`` destroys rows of that a Restore
+    could bring back on its own: the target's, and those of the trashed reverse
+    zones that go with its subnets. Anything else it takes sits under the
+    trashed target, and a Restore of that is refused (#1957)."""
+    keys = {batch_key(target)}
+    if isinstance(target, Subnet):
+        subnet_ids = [target.id]
+    elif isinstance(target, (IPBlock, IPSpace)):
+        subnet_ids = [sub.id for sub in (await _trashed_ipam_subtree(db, target))[1]]
+    else:
+        return keys
+    if subnet_ids:
+        zones = await db.execute(
+            select(DNSZone.id, DNSZone.deletion_batch_id)
+            .where(
+                DNSZone.linked_subnet_id.in_(subnet_ids),
+                DNSZone.is_auto_generated.is_(True),
+                DNSZone.deleted_at.is_not(None),
+            )
+            .execution_options(include_deleted=True)
+        )
+        keys |= {batch or zone_id for zone_id, batch in zones.tuples()}
+    return keys
+
+
+async def _claim_for_purge(db: Any, type: str, row_id: uuid.UUID) -> Any:
+    """Exclude a Restore of what purging this row destroys, to the end of the
+    transaction, and return the row as it is then: 404 when a Restore got there
+    first (#7488). Call it before the transaction's first row lock, and again
+    after every commit."""
+    target = await _find_trashed(db, type, row_id)
+    held: set[uuid.UUID] = set()
+    while new := await _purge_claim_keys(db, target) - held:
+        # Only the first pass may wait: after it, claims are already held.
+        await claim_batches(db, new, wait=not held)
+        held |= new
+        target = await _find_trashed(db, type, row_id)
     return target
 
 
@@ -1110,7 +1252,7 @@ async def purge_trashed_row(db: Any, current_user: Any, type: str, row_id: uuid.
     first (spatiumddi#1151).
     """
 
-    target = await _find_trashed(db, type, row_id)
+    target = await _claim_for_purge(db, type, row_id)
     model = TYPE_TO_MODEL[type]
 
     if isinstance(target, DNSRecord):
@@ -1133,6 +1275,8 @@ async def purge_trashed_row(db: Any, current_user: Any, type: str, row_id: uuid.
         # #4286: the purge takes the binding on a reservation's address (#3891).
         await refuse_if_e911_bound(db, label, ip_ids=await bound_static_mirror_ids(db, [target.id]))
         await _tear_down_scope_leases_before_purge(db, target.id, label)
+        # That committed, which released the claim: a Restore may have run.
+        target = await _claim_for_purge(db, type, row_id)
     try:
         if isinstance(target, DHCPScope):
             live = await _live_children(db, [target], [], [])

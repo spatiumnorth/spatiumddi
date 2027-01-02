@@ -39,11 +39,13 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPAddress, IPSpace, Subnet
 from app.models.unifi import UnifiController
 from app.models.vlans import VLAN, Router
+from app.services.e911.delete_guard import refuse_if_e911_bound
 from app.services.integration_ownership import release_integration_rows
 
 router = APIRouter(
@@ -57,6 +59,26 @@ router = APIRouter(
 
 _VALID_MODES = {"local", "cloud"}
 _VALID_AUTH = {"api_key", "user_password"}
+
+
+def _clean_mode(v: str) -> str:
+    v = v.strip().lower()
+    if v not in _VALID_MODES:
+        raise ValueError(f"mode must be one of {sorted(_VALID_MODES)}")
+    return v
+
+
+def _clean_auth_kind(v: str) -> str:
+    v = v.strip().lower()
+    if v not in _VALID_AUTH:
+        raise ValueError(f"auth_kind must be one of {sorted(_VALID_AUTH)}")
+    return v
+
+
+def _check_port(v: int) -> int:
+    if v < 1 or v > 65535:
+        raise ValueError("port must be in 1..65535")
+    return v
 
 
 class _ControllerBase(BaseModel):
@@ -90,25 +112,17 @@ class _ControllerBase(BaseModel):
     @field_validator("mode")
     @classmethod
     def _valid_mode(cls, v: str) -> str:
-        v = v.strip().lower()
-        if v not in _VALID_MODES:
-            raise ValueError(f"mode must be one of {sorted(_VALID_MODES)}")
-        return v
+        return _clean_mode(v)
 
     @field_validator("auth_kind")
     @classmethod
     def _valid_auth_kind(cls, v: str) -> str:
-        v = v.strip().lower()
-        if v not in _VALID_AUTH:
-            raise ValueError(f"auth_kind must be one of {sorted(_VALID_AUTH)}")
-        return v
+        return _clean_auth_kind(v)
 
     @field_validator("port")
     @classmethod
     def _valid_port(cls, v: int) -> int:
-        if v < 1 or v > 65535:
-            raise ValueError("port must be in 1..65535")
-        return v
+        return _check_port(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -164,6 +178,32 @@ class ControllerUpdate(BaseModel):
     include_wireless: bool | None = None
     include_vpn: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(UnifiController)
+
+    @field_validator("mode")
+    @classmethod
+    def _valid_mode_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_mode(v)
+
+    @field_validator("auth_kind")
+    @classmethod
+    def _valid_auth_kind_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_auth_kind(v)
+
+    @field_validator("port")
+    @classmethod
+    def _valid_port_update(cls, v: int | None) -> int | None:
+        return None if v is None else _check_port(v)
+
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _floor_interval(cls, v: int | None) -> int | None:
+        # Same floor as Create (#5384): an edit must not store an interval
+        # the create would refuse.
+        if v is not None and v < 30:
+            raise ValueError("sync_interval_seconds must be ≥ 30")
+        return v
 
     _check_api_key = field_validator("api_key")(header_secret)
 
@@ -764,9 +804,11 @@ async def update_controller(
         destination=["mode", "host", "port", "cloud_host_id"],
         secrets={
             "api_key": None if "api_key_encrypted" in unused else c.api_key_encrypted,
+            # The API returns neither half of the login, so both are asked.
+            "username": None if "username_encrypted" in unused else c.username_encrypted,
             "password": None if "password_encrypted" in unused else c.password_encrypted,
         },
-        blank_keeps=("api_key", "password"),
+        blank_keeps=("api_key", "username", "password"),
     )
     new_ipam = changes.get("ipam_space_id", c.ipam_space_id)
     new_dns = changes.get("dns_group_id", c.dns_group_id)
@@ -863,6 +905,16 @@ async def delete_controller(
         armed=c.block_sync_enabled,
         force=force,
     )
+    # #6834 — the controller's Router and its VLANs go with it, and so would
+    # the E911 bindings keyed to them: refused, as Delete Router is (#3891).
+    vlan_ids = (
+        await db.scalars(
+            select(VLAN.id)
+            .join(Router, Router.id == VLAN.router_id)
+            .where(Router.unifi_controller_id == c.id)
+        )
+    ).all()
+    await refuse_if_e911_bound(db, f"UniFi controller '{c.name}'", vlan_ids=vlan_ids)
     # #601 — sweep any active block-sync push rows for this target (polymorphic
     # target_id, no cascade). Disarm the target first if the controller should
     # stop quarantining the MACs (disarm lifts them; delete does not).
@@ -933,6 +985,8 @@ async def test_connection(
         stored = await db.get(UnifiController, body.controller_id)
         if stored is None:
             raise HTTPException(status_code=404, detail="UniFi controller not found")
+        # The stored user name is sent only by a username + password sign-in.
+        unused = _unused_credentials(body.auth_kind or stored.auth_kind)
         require_secret_for_changed_connection(
             stored,
             {
@@ -941,10 +995,17 @@ async def test_connection(
                 "port": body.port,
                 "cloud_host_id": body.cloud_host_id,
                 "api_key": body.api_key,
+                "username": body.username,
                 "password": body.password,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
             },
             destination=("mode", "host", "port", "cloud_host_id"),
-            secrets={"api_key": stored.api_key_encrypted, "password": stored.password_encrypted},
+            secrets={
+                "api_key": stored.api_key_encrypted,
+                "username": (None if "username_encrypted" in unused else stored.username_encrypted),
+                "password": stored.password_encrypted,
+            },
         )
         mode = mode or stored.mode
         host = host or stored.host

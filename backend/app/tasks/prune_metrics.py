@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.celery_app import celery_app
 from app.config import settings
 from app.db import task_session
-from app.models.metrics import DHCPMetricSample, DNSMetricSample
+from app.models.metrics import DHCPMetricSample, DNSMetricSample, DNSZoneMetricSample
 from app.models.settings import PlatformSettings
 
 logger = structlog.get_logger(__name__)
@@ -43,11 +43,15 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, int]:
     cutoff = datetime.now(UTC) - timedelta(days=retention_days)
 
     dns_del = await db.execute(delete(DNSMetricSample).where(DNSMetricSample.bucket_at < cutoff))
+    zone_del = await db.execute(
+        delete(DNSZoneMetricSample).where(DNSZoneMetricSample.bucket_at < cutoff)
+    )
     dhcp_del = await db.execute(delete(DHCPMetricSample).where(DHCPMetricSample.bucket_at < cutoff))
     await db.commit()
 
     return {
         "dns_removed": dns_del.rowcount or 0,
+        "dns_zone_removed": zone_del.rowcount or 0,
         "dhcp_removed": dhcp_del.rowcount or 0,
         "retention_days": retention_days,
     }

@@ -176,7 +176,7 @@ describe("API token Revoke confirms first", () => {
       update,
     };
     show(<ApiTokensPage />);
-    const revoke = await screen.findByTitle("Revoke");
+    const revoke = await screen.findByLabelText("Revoke");
     revoke.focus();
     fireEvent.click(revoke);
     const dialog = await screen.findByRole("dialog");

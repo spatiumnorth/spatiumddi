@@ -29,6 +29,7 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace
@@ -42,6 +43,32 @@ router = APIRouter(
 
 
 # ── Pydantic schemas ─────────────────────────────────────────────────
+
+
+def _clean_host(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("host is required")
+    # Strip any scheme + trailing slash the operator may have
+    # pasted — we always use https and the fixed /api2/json path.
+    if "://" in v:
+        v = v.split("://", 1)[1]
+    return v.rstrip("/")
+
+
+def _check_port(v: int) -> int:
+    if v < 1 or v > 65535:
+        raise ValueError("port must be in 1..65535")
+    return v
+
+
+def _clean_token_id(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("token_id is required (e.g. root@pam!spatiumddi)")
+    if "@" not in v or "!" not in v:
+        raise ValueError("token_id must be 'user@realm!tokenid' (e.g. root@pam!spatiumddi)")
+    return v
 
 
 class NodeBase(BaseModel):
@@ -64,31 +91,17 @@ class NodeBase(BaseModel):
     @field_validator("host")
     @classmethod
     def _strip_host(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("host is required")
-        # Strip any scheme + trailing slash the operator may have
-        # pasted — we always use https and the fixed /api2/json path.
-        if "://" in v:
-            v = v.split("://", 1)[1]
-        return v.rstrip("/")
+        return _clean_host(v)
 
     @field_validator("port")
     @classmethod
     def _valid_port(cls, v: int) -> int:
-        if v < 1 or v > 65535:
-            raise ValueError("port must be in 1..65535")
-        return v
+        return _check_port(v)
 
     @field_validator("token_id")
     @classmethod
     def _valid_token_id(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("token_id is required (e.g. root@pam!spatiumddi)")
-        if "@" not in v or "!" not in v:
-            raise ValueError("token_id must be 'user@realm!tokenid' (e.g. root@pam!spatiumddi)")
-        return v
+        return _clean_token_id(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -134,6 +147,32 @@ class NodeUpdate(BaseModel):
     include_stopped: bool | None = None
     infer_vnet_subnets: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(ProxmoxNode)
+
+    @field_validator("host")
+    @classmethod
+    def _strip_host_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_host(v)
+
+    @field_validator("port")
+    @classmethod
+    def _valid_port_update(cls, v: int | None) -> int | None:
+        return None if v is None else _check_port(v)
+
+    @field_validator("token_id")
+    @classmethod
+    def _valid_token_id_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_token_id(v)
+
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _floor_interval(cls, v: int | None) -> int | None:
+        # Same floor as Create (#5384): an edit must not store an interval
+        # the create would refuse.
+        if v is not None and v < 30:
+            raise ValueError("sync_interval_seconds must be ≥ 30")
+        return v
 
     _check_token_id = field_validator("token_id")(header_secret)
     _check_token_secret = field_validator("token_secret")(header_secret)
@@ -218,7 +257,13 @@ def _to_response(n: ProxmoxNode) -> NodeResponse:
         pve_version=n.pve_version,
         cluster_name=n.cluster_name,
         node_count=n.node_count,
-        last_discovery=n.last_discovery,
+        # ``read`` is the sync's own memory (``services.proxmox.held``), not
+        # part of the Discovery report.
+        last_discovery=(
+            None
+            if n.last_discovery is None
+            else {k: v for k, v in n.last_discovery.items() if k != "read"}
+        ),
         created_at=n.created_at,
         modified_at=n.modified_at,
     )
@@ -515,7 +560,13 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="Proxmox endpoint not found")
         require_secret_for_changed_connection(
             stored,
-            {"host": body.host, "port": body.port, "token_secret": body.token_secret},
+            {
+                "host": body.host,
+                "port": body.port,
+                "token_secret": body.token_secret,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("host", "port"),
             secrets={"token_secret": stored.token_secret_encrypted},
         )

@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { Loader2 } from "lucide-react";
+import { ListReadError } from "@/components/ui/list-read-error";
 
 import { authApi, settingsApi, versionApi } from "@/lib/api";
 import { NTPSection } from "@/components/NTPSection";
@@ -19,7 +20,11 @@ export function NTPTab() {
     queryFn: authApi.me,
     staleTime: 60_000,
   });
-  const { data: settings, isLoading } = useQuery({
+  const {
+    data: settings,
+    isLoading,
+    error: settingsError,
+  } = useQuery({
     queryKey: ["settings"],
     queryFn: settingsApi.get,
   });
@@ -28,6 +33,15 @@ export function NTPTab() {
     queryFn: versionApi.get,
     staleTime: 60 * 60 * 1000,
   });
+
+  // A failed read is said, not drawn as a load that never ends (#5654).
+  if (!settings && settingsError) {
+    return (
+      <p role="alert" className="text-sm">
+        <ListReadError error={settingsError} what="the platform settings" />
+      </p>
+    );
+  }
 
   if (isLoading || !settings) {
     return (

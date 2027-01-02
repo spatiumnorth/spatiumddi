@@ -62,6 +62,38 @@ _MATRIX: list[dict] = [
             "dhcp_ha_peer_cidrs": ["1.2.3.4 }, drop; tcp dport 22 accept; #"],
         }
     },
+    # #4625 — the BMP listener, scoped to the configured routers …
+    {
+        "role_assignment": {
+            "roles": ["looking-glass"],
+            "bmp_port": 1790,
+            "bmp_source_cidrs": ["192.168.0.1/32", "2001:db8::1/128"],
+        }
+    },
+    {
+        "role_assignment": {
+            "roles": ["dhcp", "looking-glass"],
+            "dhcp_ha_port": 8000,
+            "dhcp_ha_peer_cidrs": ["192.168.0.12/32"],
+            "bmp_port": 1790,
+            "bmp_source_cidrs": ["192.168.0.1/32"],
+        }
+    },
+    # … never without the role, and never from a junk source.
+    {
+        "role_assignment": {
+            "roles": ["dhcp"],
+            "bmp_port": 1790,
+            "bmp_source_cidrs": ["192.168.0.1/32"],
+        }
+    },
+    {
+        "role_assignment": {
+            "roles": ["looking-glass"],
+            "bmp_port": 1790,
+            "bmp_source_cidrs": ["0.0.0.0 }, drop; tcp dport 22 accept; #"],
+        }
+    },
     # single-node CP: pod/service CIDR, no peers
     {
         "role_assignment": {"roles": []},
@@ -104,6 +136,13 @@ _MATRIX: list[dict] = [
         "cluster_peer_cidrs": ["192.168.0.5/32"],
         "cp_member_count": 3,
         "vip_configured": False,
+    },
+    # single node, dual-stack: IPv6 pod sources are tied to the pod bridge
+    {"role_assignment": {"roles": []}, "pod_cidrs": ["10.42.0.0/16", "2001:cafe:42::/56"]},
+    # an allowlist entry that is also the pod network keeps both rules
+    {
+        "role_assignment": {"roles": [], "kubeapi_expose_cidrs": ["10.42.0.0/16"]},
+        "pod_cidrs": ["10.42.0.0/16"],
     },
     # #1508 — agent appliance in a multi-node fleet: no peers / pod / svc
     {"role_assignment": {"roles": ["dns-bind9", "dhcp"]}, "cp_member_count": 3},
@@ -500,6 +539,22 @@ def test_kubelet_does_not_inherit_the_kubeapi_expose_allowlist() -> None:
     kubeapi = next(ln for ln in body.splitlines() if "kubeapi-v4" in ln)
     assert "10.9.0.0/24" not in kubelet
     assert "10.9.0.0/24" in kubeapi
+
+
+def test_pod_sources_are_tied_to_the_pod_bridge_in_every_renderer() -> None:
+    case = {
+        "role_assignment": {"roles": []},
+        "pod_cidrs": ["10.42.0.0/16"],
+        "service_cidrs": ["10.43.0.0/16"],
+    }
+    bodies = [_call(compile_firewall_body, case), _call_merge(case)]
+    sup = _load_supervisor_renderer()
+    if sup is not None:
+        bodies.append(_call(sup.render_drop_in, case).body)
+    for body in bodies:
+        pods = [ln for ln in body.splitlines() if "10.42.0.0/16" in ln]
+        assert len(pods) == 2, body
+        assert all(ln.startswith('iifname "cni0" ip saddr ') for ln in pods), pods
 
 
 def test_kubelet_rule_is_family_split() -> None:
