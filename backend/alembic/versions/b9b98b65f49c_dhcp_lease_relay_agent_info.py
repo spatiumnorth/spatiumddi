@@ -12,6 +12,11 @@ Every existing row gets NULL, which reads as "no option 82 recorded" — which
 is exactly what is known about it. Nothing is backfilled: the next lease
 event for a relayed lease fills it in.
 
+The indexes are built ``CONCURRENTLY``: every lease event writes to
+``dhcp_lease``, and a plain build would hold those writes up. That commits the
+columns first, so each step may run again after an interrupted build, and an
+index such a build left unfinished is dropped and built anew.
+
 Revision ID: b9b98b65f49c
 Revises: a4c7e1b92d63
 Create Date: 2026-11-21 12:00:00.000000
@@ -25,31 +30,54 @@ down_revision = "a4c7e1b92d63"
 branch_labels = None
 depends_on = None
 
+INDEXES = {
+    "ix_dhcp_lease_relay_circuit": "relay_circuit_id",
+    "ix_dhcp_lease_relay_remote": "relay_remote_id",
+}
+
+
+def _invalid_leftover(index: str) -> bool:
+    if op.get_context().as_sql:
+        return False
+    return bool(
+        op.get_bind()
+        .execute(
+            sa.text(
+                "SELECT 1 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                "WHERE c.relname = :name AND c.relnamespace = to_regnamespace(current_schema()) "
+                "AND NOT i.indisvalid"
+            ),
+            {"name": index},
+        )
+        .first()
+    )
+
 
 def upgrade() -> None:
     for column in ("relay_agent_info", "relay_circuit_id", "relay_remote_id"):
-        op.add_column("dhcp_lease", sa.Column(column, sa.String(length=510), nullable=True))
+        op.execute(f"ALTER TABLE dhcp_lease ADD COLUMN IF NOT EXISTS {column} varchar(510)")
     for column in ("relay_circuit_id", "relay_remote_id"):
-        op.add_column(
-            "dhcp_lease_history", sa.Column(column, sa.String(length=510), nullable=True)
-        )
-    op.create_index(
-        "ix_dhcp_lease_relay_circuit",
-        "dhcp_lease",
-        ["relay_circuit_id"],
-        postgresql_where=sa.text("relay_circuit_id IS NOT NULL"),
-    )
-    op.create_index(
-        "ix_dhcp_lease_relay_remote",
-        "dhcp_lease",
-        ["relay_remote_id"],
-        postgresql_where=sa.text("relay_remote_id IS NOT NULL"),
-    )
+        op.execute(f"ALTER TABLE dhcp_lease_history ADD COLUMN IF NOT EXISTS {column} varchar(510)")
+    with op.get_context().autocommit_block():
+        for index, column in INDEXES.items():
+            if _invalid_leftover(index):
+                op.drop_index(index, table_name="dhcp_lease", postgresql_concurrently=True)
+            op.create_index(
+                index,
+                "dhcp_lease",
+                [column],
+                postgresql_where=sa.text(f"{column} IS NOT NULL"),
+                postgresql_concurrently=True,
+                if_not_exists=True,
+            )
 
 
 def downgrade() -> None:
-    op.drop_index("ix_dhcp_lease_relay_remote", table_name="dhcp_lease")
-    op.drop_index("ix_dhcp_lease_relay_circuit", table_name="dhcp_lease")
+    with op.get_context().autocommit_block():
+        for index in reversed(INDEXES):
+            op.drop_index(
+                index, table_name="dhcp_lease", postgresql_concurrently=True, if_exists=True
+            )
     for column in ("relay_circuit_id", "relay_remote_id"):
         op.drop_column("dhcp_lease_history", column)
     for column in ("relay_agent_info", "relay_circuit_id", "relay_remote_id"):
