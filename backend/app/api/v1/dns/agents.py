@@ -103,7 +103,7 @@ from app.services.appliance.ownership import (
 )
 from app.services.audit_chain import lock_audit_chain
 from app.services.dns import agent_bundle_store as bundle_store
-from app.services.dns import dnssec_signers
+from app.services.dns import config_confirm, dnssec_signers
 from app.services.dns.agent_bundle_render import render_and_store
 from app.services.dns.agent_bundle_store import RENDERED_BY_API, encode_body
 from app.services.dns.agent_config import page_pending_ops
@@ -504,6 +504,19 @@ async def _switch_soa_timers(db: AsyncSession, group_id: uuid.UUID) -> None:
     except Exception:  # noqa: BLE001 — see the docstring
         await db.rollback()
         logger.exception("dns_group_soa_timers_failed", group_id=str(group_id))
+
+
+async def _settle_running_config(
+    db: AsyncSession, server_id: uuid.UUID, report: dict[str, Any]
+) -> None:
+    """``config_confirm.settle_running_config``, never failing the heartbeat:
+    it carries the agent's token and op acks, and the next one settles again."""
+    try:
+        if await config_confirm.settle_running_config(db, server_id, report):
+            await db.commit()
+    except Exception:  # noqa: BLE001 — see the docstring
+        await db.rollback()
+        logger.exception("dns_record_ops_confirm_failed", server_id=str(server_id))
 
 
 async def _warn_if_second_signer(db: DB, group: DNSServerGroup, server: DNSServer) -> None:
@@ -941,6 +954,9 @@ async def agent_register(
     server.last_seen_at = datetime.now(UTC)
     server.agent_renders_soa_timers = renders_soa_timers(agent_features)
     server.agent_reports_served_serials = reports_served_serials(agent_features)
+    server.running_config_etag = config_confirm.running_config_value(
+        agent_features, server.running_config_etag
+    )
     await _set_packed_blocklists(db, server, agent_features)
 
     db.add(
@@ -1591,6 +1607,15 @@ async def agent_heartbeat(
             request.headers.get(AGENT_FEATURES_HEADER)
         )
         await _set_packed_blocklists(db, server, request.headers.get(AGENT_FEATURES_HEADER))
+        # #7660 — which bundle the agent says it runs, when it says.
+        running = config_confirm.running_config_value(
+            request.headers.get(AGENT_FEATURES_HEADER), server.running_config_etag
+        )
+        if running is not None:
+            reported = config_confirm.reported_running_etag(body.config)
+            if reported is not None:
+                running = reported
+        server.running_config_etag = running
 
         # Phase 8f-2 — persist whatever slot state the agent reported. Only
         # overwrite when the agent actually sent a value (older agents
@@ -1723,6 +1748,7 @@ async def agent_heartbeat(
         rotated_expires_at=rotated_exp,
     )
     group_id = server.group_id
+    server_id, pending_approval = server.id, server.pending_approval
     if ops_ack:
         # #5366 — acks free room under the in-flight cap; wake this server's
         # long-poll so it ships the next page now, not at the next tick.
@@ -1732,6 +1758,10 @@ async def agent_heartbeat(
     # now renders the zones' own SOA timers), or brings an older agent back,
     # switches the group and moves the serials.
     await _switch_soa_timers(db, group_id)
+    # #7660 — last, in transactions of its own: the ops waiting for this agent
+    # to run the config that carries them.
+    if not displaced and not pending_approval:
+        await _settle_running_config(db, server_id, body.config)
     return response
 
 

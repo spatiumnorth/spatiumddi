@@ -70,7 +70,7 @@ import {
  * - **Overview** — agent status, last heartbeat, ETag drift, plus the
  *   latest `rndc status` snapshot the agent pushed
  * - **Zones** — per-zone serial drift (target vs. what this server reports)
- * - **Sync** — pending / in-flight / failed `DNSRecordOp` rows
+ * - **Sync** — pending / in-flight / awaiting load / failed `DNSRecordOp` rows
  * - **Events** — recent audit-log rows scoped to this server
  * - **Logs** — last N parsed BIND9 query log lines (kept for the
  *   configurable ``log_retention_hours``, 24 h by default)
@@ -662,6 +662,11 @@ function ZoneRow({ z }: { z: DNSPerServerZoneStateEntry }) {
 
 // ── Sync tab ──────────────────────────────────────────────────────────────
 
+// #7660 — `rendered` alone does not say that the server still has to load it.
+function opStateLabel(state: string): string {
+  return state === "rendered" ? "awaiting load" : state.replace("_", " ");
+}
+
 function SyncTab({ serverId }: { serverId: string }) {
   const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dns-server-pending-ops", serverId],
@@ -676,17 +681,18 @@ function SyncTab({ serverId }: { serverId: string }) {
   const states: Array<[string, "warning" | "good" | "bad" | undefined]> = [
     ["pending", "warning"],
     ["in_flight", "warning"],
+    ["rendered", "warning"],
     ["applied", "good"],
     ["failed", "bad"],
   ];
 
   return (
     <div className="space-y-3">
-      <div className="grid grid-cols-4 gap-2 text-xs">
+      <div className="grid grid-cols-5 gap-2 text-xs">
         {states.map(([state, accent]) => (
           <Stat
             key={state}
-            label={state.replace("_", " ")}
+            label={opStateLabel(state)}
             value={data.counts[state] ?? 0}
             accent={(data.counts[state] ?? 0) > 0 ? accent : undefined}
           />
@@ -725,6 +731,8 @@ function OpRow({ op }: { op: DNSPendingOpEntry }) {
   const stateCls: Record<string, string> = {
     pending: "bg-amber-500/15 text-amber-600",
     in_flight: "bg-blue-500/15 text-blue-600",
+    // #7660 — in a config the server has not yet said it runs.
+    rendered: "bg-violet-500/15 text-violet-600",
     applied: "bg-emerald-500/15 text-emerald-600",
     failed: "bg-red-500/15 text-red-600",
     // #1232 — a newer op for the same RRset delivered this one's change.
@@ -751,7 +759,7 @@ function OpRow({ op }: { op: DNSPendingOpEntry }) {
             stateCls[op.state] ?? "bg-muted text-muted-foreground"
           }`}
         >
-          {op.state.replace("_", " ")}
+          {opStateLabel(op.state)}
         </span>
         {op.state === "pending" && retryIn && (
           <span className="ml-1.5 text-[10px] text-muted-foreground">

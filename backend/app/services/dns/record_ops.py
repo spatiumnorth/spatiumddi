@@ -81,7 +81,13 @@ logger = structlog.get_logger(__name__)
 # not finished with — ``ack_op`` returns a NACKed one to ``pending`` — so any
 # sweep of a zone's queue must cover both (the #934 review finding). The
 # terminal states are ``applied``, ``failed`` and ``superseded`` (#1232).
-QUEUED_OP_STATES: tuple[str, ...] = ("pending", "in_flight")
+#: #7660 — carried by a split-horizon bundle the agent has not said it runs:
+#: queued, but never shipped as an op (``services/dns/config_confirm.py``).
+RENDERED_OP_STATE = "rendered"
+
+#: Queued, and in no config yet.
+UNRENDERED_OP_STATES: tuple[str, ...] = ("pending", "in_flight")
+QUEUED_OP_STATES: tuple[str, ...] = (*UNRENDERED_OP_STATES, RENDERED_OP_STATE)
 
 
 # #1232 — retry policy for an op the agent failed to apply. Exponential,
@@ -363,7 +369,7 @@ async def _successors(db: AsyncSession, ops: Collection[DNSRecordOp]) -> dict[uu
                                 # ``>=``: an op of the earliest op's own
                                 # transaction can follow it (#1489).
                                 DNSRecordOp.created_at >= earliest,
-                                DNSRecordOp.state.in_(("pending", "in_flight", "applied")),
+                                DNSRecordOp.state.in_((*QUEUED_OP_STATES, "applied")),
                             ),
                             keys[i : i + RRSET_KEY_CHUNK],
                         )
@@ -640,7 +646,7 @@ async def queued_op_counts(
     zone_names: Collection[str] | None = None,
 ) -> dict[tuple[uuid.UUID, str], int]:
     """How many ops each ``(server, zone name)`` pair still has unacknowledged
-    — ``pending`` or ``in_flight`` (#2042). Pairs with none are absent.
+    — ``QUEUED_OP_STATES`` (#2042). Pairs with none are absent.
     ``zone_names`` None counts every zone the servers have ops for.
 
     A zone's server-state compares the serial a server reported with the
@@ -1005,6 +1011,36 @@ async def mark_ops_applied(
             continue
         if "attempts" in row.__dict__:
             set_committed_value(row, "attempts", (row.attempts or 0) + 1)
+        for name, value in values.items():
+            set_committed_value(row, name, value)
+
+
+async def mark_ops_rendered(
+    db: AsyncSession,
+    ids: Sequence[uuid.UUID],
+    now: datetime,
+    loaded: dict[uuid.UUID, DNSRecordOp] | None = None,
+) -> None:
+    """``mark_ops_applied`` for ops a bundle carries that the agent has not
+    said it runs (#7660). No attempt is counted: nothing was tried yet."""
+    if not ids:
+        return
+    values = {
+        "state": RENDERED_OP_STATE,
+        "last_error": None,
+        "next_attempt_at": None,
+        "updated_at": now,
+    }
+    await db.execute(
+        update(DNSRecordOp)
+        .where(DNSRecordOp.id.in_(ids))
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    for op_id in ids:
+        row = (loaded or {}).get(op_id)
+        if row is None:
+            continue
         for name, value in values.items():
             set_committed_value(row, name, value)
 
@@ -2403,7 +2439,7 @@ def _qualified_owner(zone: DNSZone, name: str) -> str:
 async def _ptr_delete_queued_last(db: AsyncSession, zone_name: str, ptr_name: str) -> bool:
     """Whether the newest still-relevant op for a PTR RRset is a delete.
 
-    "Still relevant" is queued (``pending`` / ``in_flight``) or written by THIS
+    "Still relevant" is queued (``QUEUED_OP_STATES``) or written by THIS
     transaction (an agentless op is already ``applied`` when we look). A caller
     that queued the PTR's delete before the A's has deliberately removed it; a
     re-assert queued after would bring it back."""
@@ -2412,7 +2448,7 @@ async def _ptr_delete_queued_last(db: AsyncSession, zone_name: str, ptr_name: st
         await db.execute(
             select(DNSRecordOp.op, DNSRecordOp.created_at, DNSRecordOp.seq)
             .where(
-                DNSRecordOp.state.in_(("pending", "in_flight", "applied")),
+                DNSRecordOp.state.in_((*QUEUED_OP_STATES, "applied")),
                 or_(
                     DNSRecordOp.state != "applied",
                     DNSRecordOp.created_at == func.now(),

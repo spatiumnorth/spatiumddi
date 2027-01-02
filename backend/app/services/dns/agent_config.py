@@ -111,8 +111,10 @@ from app.services.dns.powerdns_alias import alias_resolver
 from app.services.dns.record_ops import (
     QUEUED_OP_STATES,
     RRSET_KEY_CHUNK,
+    UNRENDERED_OP_STATES,
     backed_off_match_where,
     mark_ops_applied,
+    mark_ops_rendered,
     op_rrset_key,
     queued_after,
     supersede,
@@ -2683,8 +2685,14 @@ async def retire_queued_ops(
     up_to: datetime | None = None,
     visible_xacts: str | None = None,
     but_removals: bool = False,
+    has_views: bool = True,
 ) -> int:
-    """Split-horizon: retire this server's queued ops as ``applied``.
+    """Split-horizon: take this server's queued ops off the incremental path.
+
+    #7660 — for a server whose agent says what it runs
+    (``running_config_etag``), a split-horizon caller leaves them
+    ``rendered``: they are ``applied`` once the agent runs a bundle carrying
+    them (``config_confirm``). For any other they are ``applied`` here.
 
     The incremental RFC 2136 path can't target a specific view (an nsupdate
     to loopback lands in whichever view matches 127.0.0.1, not necessarily
@@ -2703,9 +2711,12 @@ async def retire_queued_ops(
     records query had ``created_at`` inside the window, and its ops were
     retired unseen — and an ACME DNS-01 wait read them as applied.
     """
+    reports = server.running_config_etag is not None
+    hold = reports and has_views
     conds: list[Any] = [
         DNSRecordOp.server_id == server.id,
-        DNSRecordOp.state.in_(QUEUED_OP_STATES),
+        # Ops already ``rendered`` wait for the agent's word, whoever asks.
+        DNSRecordOp.state.in_(UNRENDERED_OP_STATES if reports else QUEUED_OP_STATES),
         # #1946 — only the kinds the render carries; the rest ship (below).
         DNSRecordOp.op.in_(RECORD_OP_KINDS),
     ]
@@ -2764,7 +2775,10 @@ async def retire_queued_ops(
         )
         if not chunk:
             break
-        await mark_ops_applied(db, chunk, now, loaded)
+        if hold:
+            await mark_ops_rendered(db, chunk, now, loaded)
+        else:
+            await mark_ops_applied(db, chunk, now, loaded)
         retired += len(chunk)
         after = chunk[-1]
         if len(chunk) < RETIRE_CHUNK:

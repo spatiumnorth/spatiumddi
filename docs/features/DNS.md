@@ -511,7 +511,9 @@ op per server in the group (#170), so 2M records on seven servers is about
 views never reads them in a render: they ship a page at a time (5,000 ops,
 about 1.4 s) against the stored bundle that covers them. A group *with* views
 cannot apply a record op incrementally, so its render retires every queued op
-its body covers. That retire used to load the ops as ORM rows, about 4 kB
+its body covers: it leaves them `rendered` until the server reports that it
+runs the config, then marks them `applied`
+([`DNS_AGENT.md`](../deployment/DNS_AGENT.md), #7660). That retire used to load the ops as ORM rows, about 4 kB
 each, and after a load it was the larger half of the render: measured on the
 2,000,000-record group with one view (the scale lab's shape) and 813,000
 queued ops for the server, the render peaked at 1,797 MB and the retire at

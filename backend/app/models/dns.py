@@ -509,6 +509,10 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
     last_config_etag: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # #7660 — the bundle the agent says it RUNS (the column above is what was
+    # sent). NULL: the agent does not say; "": it does, and runs no bundle that
+    # can be named. See ``services/dns/config_confirm.py``.
+    running_config_etag: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     # ── #2044 which agent PROCESS owns this server identity ──
     #
@@ -827,6 +831,9 @@ class DNSRecordOp(UUIDPrimaryKeyMixin, Base):
     op: Mapped[str] = mapped_column(String(20), nullable=False)  # create | update | delete
     record: Mapped[dict] = mapped_column(JSONB, nullable=False)
     target_serial: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # pending | in_flight | rendered | applied | failed | superseded.
+    # ``rendered`` (#7660): in a split-horizon bundle the agent has not said it
+    # runs yet.
     state: Mapped[str] = mapped_column(String(20), nullable=False, default="pending", index=True)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)

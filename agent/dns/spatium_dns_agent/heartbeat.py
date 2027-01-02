@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import threading
+import time
 from typing import Any
 
 import httpx
@@ -74,6 +75,11 @@ class HeartbeatClient:
         # Defaults to an empty ("nothing applied yet", #2258) ApplyStatus so a heartbeat sent before the
         # first sync doesn't report a failure that hasn't happened.
         self.config_apply: ApplyStatus = ApplyStatus()
+        # #7660 — ``running_etag`` / ``unserved_zones``, set by the sync loop
+        # through ``report_running``; merged into the ``config`` field.
+        self.running_report: dict[str, Any] = {}
+        self._noted: tuple[dict[str, Any], dict[str, Any]] | None = None
+        self._last_send = float("-inf")
         self.failed_ops_count = 0
         # #638 — the driver is only used to probe the DNS daemon's version.
         # Optional so tests (and any caller that just wants liveness) can build
@@ -130,6 +136,18 @@ class HeartbeatClient:
                     max_attempts=self._DAEMON_VERSION_MAX_ATTEMPTS,
                 )
         return self._daemon_version_cached
+
+    def report_running(self, report: dict[str, Any]) -> None:
+        """Take what the agent now runs (#7660) and, when that or the apply
+        verdict changed, send the next heartbeat now: a record change of a split-horizon group counts as
+        applied, and an ACME wait ends, only once this arrives. Called from the
+        sync thread."""
+        self.running_report = report
+        noted = (report, self.config_apply.as_dict())
+        if noted == self._noted:
+            return
+        self._noted = noted
+        self._flush.set()
 
     def stop(self) -> None:
         self._stop.set()
@@ -222,7 +240,7 @@ class HeartbeatClient:
             # #882 — last config-apply verdict. Before #882 this field was
             # sent as a literal ``{}``: declared on the server's request
             # model, accepted, and read by nothing.
-            "config": self.config_apply.as_dict(),
+            "config": {**self.config_apply.as_dict(), **self.running_report},
             "ops_ack": acks,
             "failed_ops_count": self.failed_ops_count,
         }
@@ -323,6 +341,7 @@ class HeartbeatClient:
 
     def run(self) -> None:
         while not self._stop.is_set():
+            self._last_send = time.monotonic()
             self.send_once()
             try:
                 # #3757 — repeat a host registration an older control plane
@@ -332,7 +351,9 @@ class HeartbeatClient:
                 log.warning("dns_agent_host_retry_failed", error=str(exc))
             # ±3s jitter on the 30s interval
             interval = self.cfg.heartbeat_interval + random.uniform(-3, 3)
-            # #5366 — woken early when a backlog of acks is queued.
+            # #5366 — woken early when a backlog of acks is queued, and
+            # (#7660) when what the agent runs changed.
             if self._flush.wait(timeout=max(5.0, interval)) and not self._stop.is_set():
                 self._flush.clear()
-                self._stop.wait(timeout=ACK_FLUSH_MIN_GAP)
+                since = time.monotonic() - self._last_send
+                self._stop.wait(timeout=max(0.0, ACK_FLUSH_MIN_GAP - since))

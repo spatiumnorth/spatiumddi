@@ -48,6 +48,8 @@ def test_every_poll_of_one_process_carries_the_same_instance_id(
     loop._boot_hold = None
     loop._boot_report_bundle = None
     loop._current_etag = "sha256:abc"
+    # #7660 — a 304 tells the heartbeat what runs; none is wired here.
+    loop.heartbeat = None
     # #2052 — the re-registration generation the poll compares against.
     loop._reauth_gen = sync.reauth_generation()
     # #5596 — every poll is bracketed by _begin_fetch / _end_fetch.

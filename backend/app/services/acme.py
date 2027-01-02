@@ -377,7 +377,8 @@ async def apply_timeout_for(
     starts after the change committed, and every server's render goes
     through one fleet-wide slot. So the worst case is the render already
     in the slot plus one render per target server: ``servers + 1`` times
-    the slowest render those servers have stored, plus a margin. At a
+    the slowest render those servers have stored, plus a margin (under views
+    plus twice that render, for the load). At a
     million records one render takes about 30 s, which put a fixed 30 s
     wait on the edge.
 
@@ -399,6 +400,15 @@ async def apply_timeout_for(
     if not slowest_ms:
         return DEFAULT_APPLY_TIMEOUT_SECONDS
     scaled = (rendered + 1) * slowest_ms / 1000 + APPLY_TIMEOUT_MARGIN_SECONDS
+    # #7660 — under views the op waits for the agent to LOAD the bundle, and a
+    # load takes about as long as its render or longer.
+    views = await db.scalar(
+        select(DNSAgentBundle.id)
+        .where(DNSAgentBundle.server_id.in_(servers), DNSAgentBundle.ships_ops.is_(False))
+        .limit(1)
+    )
+    if views is not None:
+        scaled += 2 * slowest_ms / 1000
     return min(max(DEFAULT_APPLY_TIMEOUT_SECONDS, scaled), cap)
 
 

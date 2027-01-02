@@ -8226,11 +8226,12 @@ class PendingOpsResponse(BaseModel):
 async def get_server_pending_ops(
     server_id: uuid.UUID, db: DB, current_user: CurrentUser, limit: int = 50
 ) -> PendingOpsResponse:
-    """Pending / in-flight / recently-applied / failed record ops.
+    """Pending / in-flight / rendered / recently-applied / failed record ops.
 
     Drives the Server Detail modal's "Sync" tab. The counts dict has
-    one key per state value (``pending``, ``in_flight``, ``applied``,
-    ``failed``, ``superseded``). Items are ordered by ``created_at DESC`` and capped
+    one key per state value (``pending``, ``in_flight``, ``rendered``,
+    ``applied``, ``failed``, ``superseded``). ``rendered``: in a split-horizon
+    config the server has not yet said it runs (#7660). Items are ordered by ``created_at DESC`` and capped
     at ``limit``.
     """
     from app.models.dns import DNSRecordOp  # noqa: PLC0415
