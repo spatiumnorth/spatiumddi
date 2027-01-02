@@ -13,7 +13,11 @@
 #
 #   * API_UPSTREAM_HOST     — DNS name of the api Service. Defaults to
 #                             ``api`` (Compose). Helm chart overrides
-#                             to ``{{ fullname }}-api``.
+#                             to ``{{ fullname }}-api``. In Kubernetes
+#                             18-api-address.envsh replaces the full name
+#                             of a Service of the pod's own namespace with
+#                             its cluster address, so nginx has no name to
+#                             look up (#7661).
 #   * API_UPSTREAM_PORT     — TCP port the api listens on. Defaults to
 #                             ``8000`` everywhere.
 #   * FRONTEND_HTTP_PORT    — TCP port nginx listens on (#3852). Defaults to
@@ -161,7 +165,8 @@ ${SPATIUM_REAL_IP_FROM}
     # that hands out a new IP doesn't strand nginx on the old one. The
     # nameserver list comes from /etc/resolv.conf at container start —
     # 127.0.0.11 under Docker Compose, the kube-dns Service IP under
-    # Kubernetes, host /etc/resolv.conf under ``--network=host``.
+    # Kubernetes, host /etc/resolv.conf under ``--network=host``. Not used
+    # while API_UPSTREAM_HOST is an address (18-api-address.envsh, #7661).
     resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ${SPATIUM_RESOLVER_IPV6};
 
     # Issue #299 phase 2 — when the api upstream isn't reachable

@@ -519,7 +519,11 @@ The nginx-proxy upstream defaults to this release's api Service
 resolver is auto-detected from `/etc/resolv.conf` at container start. Override
 `frontend.apiUpstream.{host,port}` and `frontend.nginxLocalResolvers` only for
 non-default topologies (separate namespace, custom api Service name, or a
-pinned external resolver). Full details:
+pinned external resolver). nginx reaches a Service of its own namespace by the
+Service's cluster address and not by its name, so no DNS lookup can hold a
+request up ([#7661](https://github.com/spatiumnorth/spatiumddi/issues/7661));
+the address comes from the Service links in the pod's environment, so leave
+`enableServiceLinks` on. Full details:
 [chart README → Exposing the UI](https://github.com/spatiumnorth/spatiumddi/blob/main/charts/spatiumddi/README.md#exposing-the-ui).
 
 Behind an Ingress or any TLS-terminating proxy, also set `frontend.trustedProxyCidrs`

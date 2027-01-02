@@ -90,6 +90,12 @@ COPY frontend/17-ipv6.envsh /docker-entrypoint.d/17-ipv6.envsh
 # image can bind an unprivileged port where the pod may not use :80 (#3852).
 # Numbered below 17 because that script renders the ``listen [::]`` line.
 COPY frontend/14-http-port.envsh /docker-entrypoint.d/14-http-port.envsh
+# In Kubernetes, puts the api Service's cluster address into the config in place
+# of its name, so nginx needs no DNS to reach the api (#7661). The second one
+# gives the name back when the Service was made again and has another address.
+# Docker Compose keeps the name.
+COPY frontend/18-api-address.envsh /docker-entrypoint.d/18-api-address.envsh
+COPY frontend/41-api-address-watch.sh /docker-entrypoint.d/41-api-address-watch.sh
 # Reloads nginx in place when the mounted TLS certificate changes, so a new
 # Web UI certificate never needs the frontend pods replaced (#1173). Without a
 # mounted certificate (Docker Compose) it exits and watches nothing.

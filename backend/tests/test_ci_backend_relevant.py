@@ -229,6 +229,17 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
         "frontend/default.conf.template",
         "frontend/Dockerfile",
     ),
+    # #7661: runs the script that writes the api Service's address into the
+    # config and the watcher that brings the name back, and reads both nginx
+    # templates + both images that ship them.
+    "test_frontend_api_address_7661.py": (
+        "frontend/18-api-address.envsh",
+        "frontend/41-api-address-watch.sh",
+        "frontend/default.conf.template",
+        "frontend/Dockerfile",
+        "frontend/Dockerfile.ubi",
+        "charts/spatiumddi/templates/frontend-tls-config.yaml",
+    ),
     # #1173 — runs the frontend's TLS reload watcher and checks it is copied into
     # the image and that the chart no longer rolls the frontend on a cert change.
     "test_frontend_tls_reload_1173.py": (

@@ -58,7 +58,9 @@ COPY frontend/15-local-resolvers.envsh /docker-entrypoint.d/15-local-resolvers.e
 COPY frontend/16-trusted-proxies.envsh /docker-entrypoint.d/16-trusted-proxies.envsh
 COPY frontend/17-ipv6.envsh /docker-entrypoint.d/17-ipv6.envsh
 COPY frontend/14-http-port.envsh /docker-entrypoint.d/14-http-port.envsh
+COPY frontend/18-api-address.envsh /docker-entrypoint.d/18-api-address.envsh
 COPY frontend/40-tls-reload-watch.sh /docker-entrypoint.d/40-tls-reload-watch.sh
+COPY frontend/41-api-address-watch.sh /docker-entrypoint.d/41-api-address-watch.sh
 RUN chmod 0755 /docker-entrypoint.sh /docker-entrypoint.d/*
 
 # Unprivileged by default: :8080 (a non-root uid cannot bind :80). The chart sets the

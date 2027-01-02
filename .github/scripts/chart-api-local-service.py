@@ -13,6 +13,10 @@ Default: every file must have NO ``*-api-local`` Service. ``--present``: every
 file must have exactly one, with ``internalTrafficPolicy: Local``, the api selector and
 ports 8000 + 8443 (the TLS sidecar, #4430, which is as appliance-only as the Service). Both: the frontend's ``API_UPSTREAM_HOST`` is the plain ``*-api``.
 
+It is that Service's full name, in the pod's own namespace, and the pod keeps
+its Service links: from the two the frontend image takes the Service's cluster
+address, so that nginx needs no DNS to reach the api (#7661).
+
 Usage: chart-api-local-service.py [--present] <manifest.yaml> [...]
 """
 
@@ -88,6 +92,9 @@ def check(path: Path, present: bool) -> list[str]:
     for d in docs:
         if d.get("kind") != "Deployment" or not d["metadata"]["name"].endswith("-frontend"):
             continue
+        if d["spec"]["template"]["spec"].get("enableServiceLinks") is False:
+            problems.append(f"{path}: the frontend needs its Service links (#7661)")
+        full = f"{want}.{d['metadata'].get('namespace')}.svc.cluster.local"
         for c in d["spec"]["template"]["spec"]["containers"]:
             for e in c.get("env", []):
                 if e.get("name") == "API_UPSTREAM_HOST":
@@ -95,6 +102,11 @@ def check(path: Path, present: bool) -> list[str]:
                     if host != want:
                         problems.append(
                             f"{path}: frontend API_UPSTREAM_HOST is {host!r}, expected {want!r}"
+                        )
+                    elif e.get("value") != full:
+                        problems.append(
+                            f"{path}: frontend API_UPSTREAM_HOST is {e.get('value')!r}, not the "
+                            f"full name {full!r} (#7661)"
                         )
     return problems
 

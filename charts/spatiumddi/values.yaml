@@ -688,6 +688,9 @@ frontend:
   # ``api.service.port``. Override if the api lives in a different
   # Service / namespace (``my-api.shared-ns.svc.cluster.local``) or on
   # a non-standard port.
+  # #7661: for a Service of the release's own namespace, given by its full
+  # name as the default is, nginx uses the Service's cluster address and looks
+  # nothing up in DNS. Any other host is looked up by name every 10 s.
   apiUpstream:
     host: ""    # default: "{{ fullname }}-api"
     port: 0     # default: .Values.api.service.port (8000)

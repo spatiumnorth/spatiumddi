@@ -181,6 +181,9 @@ data:
         # see ``map … $spatium_hsts`` above.
         add_header Strict-Transport-Security $spatium_hsts always;
 
+        # Not used while API_UPSTREAM_HOST is an address: the image's
+        # 18-api-address.envsh puts the api Service's cluster address there in
+        # place of its name (#7661).
         resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ${SPATIUM_RESOLVER_IPV6};
 
         # HELD's own "api unavailable" answer (#3679). An RFC 5985 client does not
