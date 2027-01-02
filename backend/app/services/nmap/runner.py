@@ -121,6 +121,8 @@ STREAM_CAP_SECONDS = _SCAN_WALL_SECONDS + 60
 # The others stay queued and ask again this often.
 QUEUE_RETRY_SECONDS = 10
 _QUEUED_NOTICE = "# Waiting for another subnet scan to finish\n"
+# A scan in any other status has ended, and is not run by a job that comes late.
+OPEN_STATUSES = ("queued", "running")
 _CANCEL_CHECK_SECONDS = 1.0
 # How often a running scan looks for a do-not-probe mark (#6363). Less often
 # than for a cancel: the check walks every subnet under the target.
@@ -1130,8 +1132,9 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
                 logger.warning("nmap_run_scan_missing", scan_id=str(scan_id))
                 raise NmapScanRowMissing(str(scan_id))
 
-            # Operator cancelled before we picked it up — bow out.
-            if scan.status == "cancelled":
+            # Cancelled, or ended for want of a job (#7253), before we picked
+            # it up — bow out.
+            if scan.status not in OPEN_STATUSES:
                 return None
 
             # XML lands on disk in parallel to stdout so the operator
@@ -1181,7 +1184,7 @@ async def run_scan(scan_id: uuid.UUID) -> str | None:
 
             # Resolving a name takes time: a cancel since the row was read wins.
             locked = await _lock_scan(db, scan_id)
-            if locked is None or locked.status == "cancelled":
+            if locked is None or locked.status not in OPEN_STATUSES:
                 await db.commit()
                 return None
             scan = locked

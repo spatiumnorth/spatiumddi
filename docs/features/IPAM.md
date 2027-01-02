@@ -1213,6 +1213,11 @@ A /24 is one part, and nmap runs as it always did.
   the scan runs ends it within seconds too, and the scan is marked failed with
   the reason.
 - A killed worker's share of the budget is free again within a minute.
+- A scan whose job was lost, because Redis was restarted for instance, does not
+  stay `queued` for good. Every hour the scans that have waited or run for two
+  days without a result are marked failed, with the reason (#7253). Until then
+  a scan that was started for a lease, or from an address in IPAM, takes one of
+  the four places that the automatic profiling of its subnet has.
 
 **Changing the budget.** `IPAM_SWEEP_NEIGHBOUR_BUDGET` on the worker (`.env` for
 Compose, `worker.env` in the Helm chart) replaces the automatic value. Raise it

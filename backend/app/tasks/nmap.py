@@ -8,6 +8,9 @@ traffic without consent. The **only** retries fire before any scan
 traffic: a not-yet-visible row (``NmapScanRowMissing``, the
 dispatch-before-commit race, #510), and a subnet scan waiting its turn
 behind another (#6130).
+
+``end_lost_scans`` ends, every hour, the scans whose job never came or never
+ended them (#7253).
 """
 
 from __future__ import annotations
@@ -20,7 +23,10 @@ import structlog
 
 from app.celery_app import celery_app
 from app.core.task_lock import single_flight
+from app.db import task_session
+from app.services.nmap.jobs import end_lost_scans
 from app.services.nmap.runner import QUEUE_RETRY_SECONDS, NmapScanRowMissing, run_scan
+from app.tasks.module_gate import module_gated
 
 logger = structlog.get_logger(__name__)
 
@@ -60,3 +66,18 @@ def run_scan_task(self: Any, scan_id_str: str) -> dict[str, str]:
     if outcome == "deferred":
         raise self.retry(countdown=QUEUE_RETRY_SECONDS, max_retries=_MAX_QUEUE_DEFERS)
     return {"scan_id": scan_id_str}
+
+
+async def _end_lost_scans() -> dict[str, int]:
+    async with task_session() as db:
+        ended = await end_lost_scans(db)
+    if ended:
+        logger.warning("nmap_lost_scans_ended", ended=ended)
+    return {"ended": ended}
+
+
+@celery_app.task(name="app.tasks.nmap.end_lost_scans")
+@module_gated("tools.nmap")
+def end_lost_scans_task() -> dict[str, int]:
+    """End the scans whose job was lost, so that they hold no profiling place (#7253)."""
+    return asyncio.run(_end_lost_scans())
