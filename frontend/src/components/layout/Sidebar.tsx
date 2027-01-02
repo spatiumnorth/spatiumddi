@@ -303,17 +303,17 @@ export function Sidebar({
 
   // Pull the running version from the backend so the sidebar always
   // reflects the deployed image, not the value baked in at build time.
-  // Falls back to ``__APP_VERSION__`` (the build-time stamp) if the
-  // API is unreachable — the login screen still renders a version
-  // that way. Refresh hourly; release checks are daily so there's
-  // nothing to gain from polling faster.
+  // The build carries no stamp of its own: the script is served before
+  // sign-in (#6561), so nothing is shown until the API answers. Refresh
+  // hourly; release checks are daily so there's nothing to gain from
+  // polling faster.
   const { data: versionInfo } = useQuery({
     queryKey: ["version"],
     queryFn: versionApi.get,
     staleTime: 60 * 60 * 1000,
     refetchInterval: 60 * 60 * 1000,
   });
-  const displayVersion = versionInfo?.version ?? __APP_VERSION__;
+  const displayVersion = versionInfo?.version;
   const updateAvailable = versionInfo?.update_available ?? false;
   const latestVersion = versionInfo?.latest_version ?? null;
   // From the GitHub API: linked only when http(s) (#1361).
@@ -791,7 +791,7 @@ export function Sidebar({
                 title={displayVersion ? `v${displayVersion}` : undefined}
               >
                 <span className="truncate text-xs font-mono text-sidebar-muted-foreground/80">
-                  v{displayVersion}
+                  {displayVersion && `v${displayVersion}`}
                 </span>
                 {updateAvailable && latestReleaseUrl && (
                   <a

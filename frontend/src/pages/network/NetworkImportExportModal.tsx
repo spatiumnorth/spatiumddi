@@ -10,6 +10,7 @@ import {
   type NetworkDeviceType,
   type NetworkSnmpVersion,
 } from "@/lib/api";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { Modal } from "@/components/ui/modal";
 import { usePreviewResult } from "@/lib/previewResult";
 import { errMsg, inputCls } from "./_shared";
@@ -228,7 +229,11 @@ function buildRow(
 
 export function NetworkImportModal({ onClose }: { onClose: () => void }) {
   const qc = useQueryClient();
-  const { data: spaces = [] } = useQuery({
+  const {
+    data: spaces = [],
+    isSuccess: spacesRead,
+    error: spacesError,
+  } = useQuery({
     queryKey: ["ipam-spaces"],
     queryFn: () => ipamApi.listSpaces(),
   });
@@ -369,12 +374,19 @@ export function NetworkImportModal({ onClose }: { onClose: () => void }) {
             <button
               type="button"
               onClick={handlePreview}
-              disabled={!csvText.trim()}
+              // Rows are checked against the list of spaces, so not before
+              // it has been read (#6984).
+              disabled={!csvText.trim() || !spacesRead}
               className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
             >
               Preview
             </button>
           </div>
+          {!spacesRead && spacesError && (
+            <div className="text-xs">
+              <ListReadError error={spacesError} what="IP spaces" />
+            </div>
+          )}
 
           <textarea
             value={csvText}

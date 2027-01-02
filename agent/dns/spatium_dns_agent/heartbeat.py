@@ -41,6 +41,9 @@ HEARTBEAT_ACK_TIMEOUT = 45.0
 ACK_FLUSH_THRESHOLD = 1000
 # Never two flush-triggered heartbeats closer together than this.
 ACK_FLUSH_MIN_GAP = 2.0
+# #7429 — the goodbye of a stopping agent (``supervisor.GOODBYE_WAIT_SECONDS``
+# bounds the wait for it as a whole).
+GOODBYE_TIMEOUT = 2.0
 
 
 class HeartbeatClient:
@@ -131,6 +134,20 @@ class HeartbeatClient:
     def stop(self) -> None:
         self._stop.set()
         self._flush.set()
+
+    def goodbye(self) -> None:
+        """Tell the control plane that this agent is being stopped (#7429).
+
+        During a Fleet engine switch it lets the new engine's agent register
+        at once. One short call, best effort: a control plane that predates it
+        answers 404, and neither that nor a failure changes anything here (in
+        particular no re-registration from a process that is ending).
+        """
+        try:
+            with self._client(timeout=GOODBYE_TIMEOUT) as c:
+                c.post("/api/v1/dns/agents/goodbye", headers=self._auth_headers())
+        except Exception as exc:  # noqa: BLE001 — never costs the exit
+            log.info("dns_agent_goodbye_failed", error=str(exc))
 
     def queue_ack(self, ack: dict[str, Any]) -> None:
         """Queue one op ack for the next heartbeat (#5366, #5367).

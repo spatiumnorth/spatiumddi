@@ -318,8 +318,8 @@ class FindBackupAuditHistoryArgs(BaseModel):
         description=(
             "Filter by audit action. Useful values: backup_created, "
             "backup_target_run_success, backup_target_run_failed, "
-            "backup_restored, factory_reset_performed. Default = all "
-            "five backup + factory-reset action types."
+            "backup_restored, backup_restore_failed, factory_reset_performed. "
+            "Default = all six backup + factory-reset action types."
         ),
     )
     limit: int = Field(default=100, ge=1, le=1000)
@@ -330,6 +330,7 @@ _DEFAULT_BACKUP_ACTIONS = (
     "backup_target_run_success",
     "backup_target_run_failed",
     "backup_restored",
+    "backup_restore_failed",
     "factory_reset_performed",
 )
 

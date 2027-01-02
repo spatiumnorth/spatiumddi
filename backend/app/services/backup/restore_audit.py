@@ -24,6 +24,11 @@ logger = structlog.get_logger(__name__)
 
 _REASON_LIMIT = 300
 
+# Waits before the further attempts at a row that could not be written: what the
+# failed restore left running on the server can hold ``audit_log`` for a while.
+_RETRY_DELAYS_SECONDS: tuple[float, ...] = (10, 30, 60, 120, 240)
+_retries: set[asyncio.Task[None]] = set()
+
 
 def short_reason(exc: BaseException) -> str:
     """What the audit row says about ``exc``.
@@ -53,6 +58,7 @@ async def record_failed_restore(
     *,
     user_id: uuid.UUID,
     username: str,
+    auth_source: str,
     resource_type: str,
     resource_id: str,
     resource_display: str,
@@ -64,7 +70,8 @@ async def record_failed_restore(
 
     The caller has rolled its own session back first: the insert takes the
     audit chain's lock, and must not wait behind row locks of this request.
-    A row that cannot be written is logged, and never replaces ``exc``.
+    A row that cannot be written is logged, tried again behind the answer,
+    and never replaces ``exc``.
     """
     digest = await asyncio.to_thread(lambda: hashlib.sha256(archive_bytes).hexdigest())
     reason = short_reason(exc)
@@ -74,22 +81,42 @@ async def record_failed_restore(
         "size_bytes": len(archive_bytes),
         "sha256": digest,
     }
+    # The safety dump the restore wrote before it started, if it got that far.
+    dump = getattr(exc, "pre_restore_path", None)
+    if dump:
+        fields["pre_restore_safety_path"] = dump
     logger.warning("backup_restore_not_completed", user=username, reason=reason, **fields)
-    try:
-        async with AsyncSessionLocal() as db:
-            db.add(
-                AuditLog(
-                    action="backup_restore_failed",
-                    resource_type=resource_type,
-                    resource_id=resource_id,
-                    resource_display=resource_display,
-                    user_id=user_id,
-                    user_display_name=username,
-                    result="failure",
-                    error_detail=reason,
-                    new_value=fields,
+
+    async def write() -> bool:
+        try:
+            async with AsyncSessionLocal() as db:
+                db.add(
+                    AuditLog(
+                        action="backup_restore_failed",
+                        resource_type=resource_type,
+                        resource_id=resource_id,
+                        resource_display=resource_display,
+                        user_id=user_id,
+                        user_display_name=username,
+                        auth_source=auth_source,
+                        result="failure",
+                        error_detail=reason,
+                        new_value=fields,
+                    )
                 )
-            )
-            await db.commit()
-    except Exception as audit_exc:  # noqa: BLE001 — the restore's own error wins
-        logger.error("backup_restore_not_completed_unaudited", error=type(audit_exc).__name__)
+                await db.commit()
+        except Exception as audit_exc:  # noqa: BLE001 — the restore's own error wins
+            logger.error("backup_restore_not_completed_unaudited", error=type(audit_exc).__name__)
+            return False
+        return True
+
+    async def try_again() -> None:
+        for delay in _RETRY_DELAYS_SECONDS:
+            await asyncio.sleep(delay)
+            if await write():
+                return
+
+    if not await write():
+        task = asyncio.create_task(try_again())
+        _retries.add(task)
+        task.add_done_callback(_retries.discard)

@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 import structlog
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, field_validator, model_validator
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.api.deps import DB, SuperAdmin
 from app.api.stepup import require_operator_stepup
@@ -18,6 +18,7 @@ from app.core.auth.user_sync import (
     name_keyed_accounts,
 )
 from app.core.demo_mode import forbid_in_demo_mode
+from app.core.line_text import is_storable
 from app.core.permissions import refuse_and_audit
 from app.core.request_meta import clean_user_agent, get_trusted_client_ip
 from app.core.security import hash_password
@@ -292,6 +293,7 @@ def _audit(actor: User, action: str, resource_id: str, summary: str) -> AuditLog
     return AuditLog(
         user_id=actor.id,
         user_display_name=actor.display_name,
+        auth_source=actor.auth_source,
         action=action,
         resource_type="user",
         resource_id=resource_id,
@@ -383,10 +385,12 @@ async def _enforce_policy(db: DB, password: str) -> tuple[PasswordPolicy, str]:
 
 @router.post("", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def create_user(body: CreateUserRequest, current_user: SuperAdmin, db: DB) -> User:
-    # Check uniqueness
-    existing = await db.execute(
-        select(User).where((User.username == body.username) | (User.email == body.email))
-    )
+    # Check uniqueness. A name the database cannot hold has no duplicate to find;
+    # a missing step-up below still writes its row (#7469).
+    taken = User.email == body.email
+    if is_storable(body.username):
+        taken = or_(taken, User.username == body.username)
+    existing = await db.execute(select(User).where(taken))
     # .first(), not scalar_one_or_none(): the username can belong to one row and
     # the email to another, and two matches must still be a 409, not a 500.
     if existing.scalars().first() is not None:

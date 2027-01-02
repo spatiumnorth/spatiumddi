@@ -164,7 +164,7 @@ async def apply_proposal(
     # against the rare case where the model schema changed between
     # propose and apply (a redeploy mid-flight).
     try:
-        args = op.args_model.model_validate(row.args or {})
+        args = op.load_args(row.args)
     except Exception as exc:
         # Surface the validation failure as the proposal's error
         # state so the UI shows the right message.

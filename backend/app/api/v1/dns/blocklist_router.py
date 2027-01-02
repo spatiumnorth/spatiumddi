@@ -486,7 +486,9 @@ class BulkAddRequest(BaseModel):
     domains: list[str]
     entry_type: str = "block"
     target: str | None = None
-    is_wildcard: bool = False
+    # As the single add's default (#6753): a domain added by hand covers what
+    # is under it unless the caller says otherwise.
+    is_wildcard: bool = True
 
     @field_validator("entry_type")
     @classmethod

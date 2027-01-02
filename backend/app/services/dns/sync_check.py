@@ -161,6 +161,8 @@ class DriftReport:
     # while their reverse zone is pinned to one view: the PTR answers there
     # only, and the other views get none. None otherwise.
     reverse_view_gap: str | None = None
+    # #6882 — the reverse zones Sync DNS will create when it is applied.
+    reverse_zones_to_create: list[str] = field(default_factory=list)
     # #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
     # nothing is created or deleted for them, and the operator is told.
     held_back: list[HeldBackItem] = field(default_factory=list)
@@ -865,7 +867,14 @@ async def _aggregate(db: AsyncSession, subnet_ids: Sequence[uuid.UUID]) -> Drift
         sub_ips = ips_by_subnet.get(sid, [])
         sub_recs = {ip.id: recs_by_ip.get(ip.id, []) for ip in sub_ips}
         sub_report = await compute_subnet_dns_drift(
-            db, sid, preloaded_ips=sub_ips, preloaded_recs_by_ip=sub_recs
+            db,
+            sid,
+            preloaded_ips=sub_ips,
+            preloaded_recs_by_ip=sub_recs,
+            honour_reverse_opt_out=True,
+        )
+        agg.reverse_zones_to_create.extend(
+            n for n in sub_report.reverse_zones_to_create if n not in agg.reverse_zones_to_create
         )
         agg.missing.extend(sub_report.missing)
         agg.mismatched.extend(sub_report.mismatched)
@@ -917,12 +926,33 @@ async def cname_names_in_zone(db: AsyncSession, zone_id: uuid.UUID) -> set[str]:
     return {n for (n,) in rows.all()}
 
 
+_NO_REVERSE_ZONE = (
+    "No reverse zone covers this subnet in the DNS groups it is bound to, "
+    "so its PTR records are not written."
+)
+
+
+def _drop_not_written(report: DriftReport) -> None:
+    """Take back "its PTR records are not written" where applying this report
+    creates the reverse zone and writes them (#6882). With nothing to apply,
+    nothing is created and the sentence stands."""
+    reason = report.reverse_zone_skipped_reason
+    if (
+        reason
+        and reason.startswith(_NO_REVERSE_ZONE)
+        and report.reverse_zones_to_create
+        and (report.missing or report.mismatched or report.stale)
+    ):
+        report.reverse_zone_skipped_reason = reason.removeprefix(_NO_REVERSE_ZONE).strip() or None
+
+
 async def compute_subnet_dns_drift(
     db: AsyncSession,
     subnet_id: uuid.UUID,
     *,
     preloaded_ips: list[IPAddress] | None = None,
     preloaded_recs_by_ip: dict[uuid.UUID, list[DNSRecord]] | None = None,
+    honour_reverse_opt_out: bool = False,
 ) -> DriftReport:
     # ``preloaded_*`` let ``_aggregate`` batch the IP + auto-record loads once
     # across a whole block/space instead of re-querying per subnet (#483). When
@@ -1003,10 +1033,7 @@ async def compute_subnet_dns_drift(
                 "records for it."
             )
         if report.reverse_zone_skipped_reason is None and bound_groups:
-            report.reverse_zone_skipped_reason = (
-                "No reverse zone covers this subnet in the DNS groups it is bound to, "
-                "so its PTR records are not written."
-            )
+            report.reverse_zone_skipped_reason = _NO_REVERSE_ZONE
             # #5692 — a subnet re-bound to another group leaves its PTRs in the
             # reverse zone of the group it came from; say where they are.
             elsewhere = await _reverse_zone_groups_elsewhere(db, subnet, bound_groups)
@@ -1017,6 +1044,23 @@ async def compute_subnet_dns_drift(
                     + ", where its existing PTR records stay until they are moved with "
                     "Move on that reverse zone."
                 )
+
+    # #6882 — the zones Apply's reverse-zone backfill will make, by the rule it
+    # follows: Sync DNS on this subnet overrides a create-time opt-out (#2735),
+    # on a block or a space it does not.
+    from app.services.dns.reverse_zone import (  # noqa: PLC0415
+        compute_reverse_zone_names,
+        plan_reverse_zones,
+    )
+
+    try:
+        rev_names = compute_reverse_zone_names(str(subnet.network))
+    except ValueError:
+        rev_names = []
+    if rev_names:
+        _, report.reverse_zones_to_create = await plan_reverse_zones(
+            db, subnet, rev_names, honour_opt_out=honour_reverse_opt_out
+        )
 
     # All live IPs in the subnet (batched by the caller, else loaded here).
     if preloaded_ips is not None:
@@ -1708,6 +1752,7 @@ async def compute_subnet_dns_drift(
 
     report.missing = await _drop_operator_held(db, report.missing)
     _hold_back_released(report, ips, recs_by_ip)
+    _drop_not_written(report)
     return report
 
 

@@ -40,8 +40,15 @@ def _json_serializer(value: Any) -> str:
 # ``k8s_api._PG_BACKEND_BASE_MIB``.
 REQUEST_POOL_RECYCLE_S = 600
 
+#: Rows SQLAlchemy puts into one INSERT (its default is 1,000). A PostgreSQL
+#: backend keeps the memory of the largest statement it has run while its
+#: connection lives: with bulk allocates of 900 the pooled connections grew by
+#: about 90 MiB each until the kernel killed PostgreSQL on an appliance (#6334).
+_INSERT_PAGE_SIZE = 100
+
 engine = create_async_engine(
     settings.database_url,
+    insertmanyvalues_page_size=_INSERT_PAGE_SIZE,
     pool_size=settings.database_pool_size,
     max_overflow=settings.database_max_overflow,
     echo=settings.debug,
@@ -260,6 +267,7 @@ async def task_sessionmaker(
     # in the finally below, releasing that connection at task end (#15).
     task_engine = create_async_engine(
         settings.database_url,
+        insertmanyvalues_page_size=_INSERT_PAGE_SIZE,
         future=True,
         json_serializer=_json_serializer,
         pool_size=1,

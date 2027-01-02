@@ -131,6 +131,7 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.firewall import FirewallApplyState
 from app.models.settings import PlatformSettings
+from app.services import service_loss
 from app.services.agents.container_oom import (
     apply_container_oom,
     carry_restart_history,
@@ -765,9 +766,10 @@ class SupervisorRegisterRequest(BaseModel):
         # (frontend chunks the code as ``1234-5678`` for
         # readability); strip every non-digit before validating so
         # ``1234-5678`` / ``1234 5678`` / ``12345678`` all
-        # resolve to the same canonical hash.
+        # resolve to the same canonical hash. ``isdigit`` is true for
+        # non-ASCII digits too, which no code holds (#6454).
         cleaned = "".join(ch for ch in v if ch.isdigit())
-        if len(cleaned) != 8:
+        if len(cleaned) != 8 or not cleaned.isascii():
             raise ValueError("Pairing code must be 8 decimal digits.")
         return cleaned
 
@@ -5722,6 +5724,7 @@ async def delete_appliance(
         )
     )
     await db.commit()
+    await publish_wake(appliance_channel(row.id))
     await start_dns_removals([s.id for s in dns_servers])
     await start_dhcp_removals([s.id for s in dhcp_servers])
     await db.refresh(row)
@@ -5783,6 +5786,7 @@ async def reauthorize_appliance(
         )
     )
     await db.commit()
+    await publish_wake(appliance_channel(row.id))
     await db.refresh(row)
     logger.info(
         "appliance_reauthorized",
@@ -6075,6 +6079,9 @@ class ApplianceRolesUpdate(BaseModel):
     # drop-in before live-swap, so a syntactically invalid value
     # rejects supervisor-side rather than at this endpoint.
     firewall_extra: str | None = None
+    # #7379 — accept that the change leaves a DNS or DHCP server group
+    # without a working server; without it such a change is a 409.
+    acknowledge_service_loss: bool = False
 
 
 @router.put(
@@ -6217,6 +6224,19 @@ async def update_appliance_roles(
     )
     if refusal is not None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, refusal)
+    # #7379 — judged while the row still says what runs on it; asked for after
+    # every other refusal, before the commit.
+    losses = (
+        []
+        if body.acknowledge_service_loss
+        else await service_loss.appliance_losses(
+            db,
+            row,
+            roles=body.roles if body.roles is not None else list(row.assigned_roles or []),
+            dns_group_id=body.dns_group_id,
+            dhcp_group_id=body.dhcp_group_id,
+        )
+    )
     if body.roles is not None:
         row.assigned_roles = list(body.roles)
 
@@ -6225,6 +6245,12 @@ async def update_appliance_roles(
     # assignment, an omitted field leaves it alone. The downstream
     # role_assignment builder already handles a group-less role (no
     # AGENT_GROUP shipped), so clearing is a supported state.
+    if body.dns_group_id is None:
+        # #7429 / #7454 — a save that names no group, or clears it, can return
+        # to the previous engine too; one that names a group does so in the move.
+        from app.services.appliance.dns_group_move import restore_running_engine
+
+        await restore_running_engine(db, row, current_user)
     if "dns_group_id" in body.model_fields_set:
         if body.dns_group_id is None:
             row.assigned_dns_group_id = None
@@ -6297,12 +6323,12 @@ async def update_appliance_roles(
     if row.assigned_dns_group_id is not None and "dns-powerdns" in (row.assigned_roles or []):
         if "dns-powerdns" not in prev_dns_roles or row.assigned_dns_group_id != prev_dns_group_id:
             from app.models.dns import DNSServerGroup
-            from app.services.dns.server_move import group_powerdns_refusal, group_views_refusal
+            from app.services.dns.server_move import group_views_refusal, group_zone_type_refusal
 
             pdns_group = await db.get(DNSServerGroup, row.assigned_dns_group_id)
             if pdns_group is not None:
                 if pdns_problem := (
-                    await group_powerdns_refusal(db, pdns_group)
+                    await group_zone_type_refusal(db, pdns_group)
                     or await group_views_refusal(db, pdns_group, "powerdns")
                 ):
                     raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, pdns_problem)
@@ -6393,6 +6419,9 @@ async def update_appliance_roles(
         # block. The supervisor renders an empty fragment then; the
         # role-driven mgmt + per-role rules still ship.
         row.firewall_extra = body.firewall_extra if body.firewall_extra else None
+
+    if losses:
+        raise service_loss.refusal(losses)
 
     db.add(
         AuditLog(

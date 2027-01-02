@@ -64,7 +64,7 @@ from app.models.acme_client import (
 from app.models.appliance import CERT_SOURCE_LETSENCRYPT, ApplianceCertificate
 from app.models.audit import AuditLog
 from app.models.settings import PlatformSettings
-from app.services.acme_client.directory import same_directory
+from app.services.acme_client.directory import ON_TRIAL, same_directory
 from app.services.api_token_scopes import read_only_post
 from app.services.audit_chain import lock_audit_chain
 from app.services.nettools.schemas import resolve_checked_target
@@ -180,6 +180,10 @@ class ACMEIssueRequest(BaseModel):
     # nginx, so it needs ``admin`` on ``appliance``; a certificate-store-only
     # caller issuing a DoT / DoH / DoQ cert passes ``false``.
     activate: bool = Field(default=True)
+    # #7582 — the CA settings to order with. Leave out to use the current
+    # account. Another CA does not become the current account, and renewals do
+    # not move to it, until the order succeeds.
+    account: ACMEAccountUpsert | None = None
 
 
 class ACMEDomainResolution(BaseModel):
@@ -332,13 +336,38 @@ async def upsert_account(
     directory_url = await _require_https(body.directory_url)
 
     row = await _get_account(db)
-    hmac_cleared = False
-    kid_cleared = False
-    action = "update" if row is not None else "create"
     if row is not None and (
         row.directory_url != directory_url or row.eab_kid != body.eab_kid or body.eab_hmac_b64
     ):
         await _require_admin_if_account_renews_web_ui(db, user, request, row.directory_url)
+
+    row = await _save_account(db, user, row, body, directory_url)
+    await db.commit()
+    await db.refresh(row)
+    logger.info(
+        "acme_client_account_upserted",
+        account_id=str(row.id),
+        directory_url=row.directory_url,
+    )
+    return _account_summary(row)
+
+
+async def _save_account(
+    db: DB,
+    user: CurrentUser,
+    row: ACMEClientAccount | None,
+    body: ACMEAccountUpsert,
+    directory_url: str,
+    *,
+    on_trial: bool = False,
+) -> ACMEClientAccount:
+    """Write ``body`` onto ``row`` (a new account when None) and audit it.
+
+    The caller has checked the permission, and commits.
+    """
+    hmac_cleared = False
+    kid_cleared = False
+    action = "update" if row is not None else "create"
 
     if row is None:
         # Generate a fresh EC-P256 account key. Done here (not in the
@@ -354,6 +383,8 @@ async def upsert_account(
             eab_kid=body.eab_kid,
             eab_hmac_encrypted=(encrypt_str(body.eab_hmac_b64) if body.eab_hmac_b64 else None),
         )
+        if on_trial:
+            row.created_at = ON_TRIAL
         db.add(row)
     else:
         eab_kid = body.eab_kid
@@ -405,15 +436,35 @@ async def upsert_account(
             result="success",
         )
     )
-    await db.commit()
-    await db.refresh(row)
-    logger.info(
-        "acme_client_account_upserted",
-        account_id=str(row.id),
-        directory_url=row.directory_url,
-        action=action,
-    )
-    return _account_summary(row)
+    return row
+
+
+async def _account_for_issue(
+    db: DB, user: CurrentUser, body: ACMEAccountUpsert, request: Request
+) -> ACMEClientAccount:
+    """The account a request that brings its own CA settings is ordered with.
+
+    At the current CA that is the current account. At another CA it is an
+    account on trial beside it (#7582): the current one, and so the renewals,
+    stay as they are unless the order succeeds.
+    """
+    directory_url = await _require_https(body.directory_url)
+    current = await _get_account(db)
+    at_current = current is not None and same_directory(current.directory_url, directory_url)
+    if current is not None and (
+        not at_current or current.eab_kid != body.eab_kid or body.eab_hmac_b64
+    ):
+        await _require_admin_if_account_renews_web_ui(db, user, request, current.directory_url)
+    if current is None or at_current:
+        return await _save_account(db, user, current, body, directory_url)
+    rows = (
+        await db.execute(select(ACMEClientAccount).order_by(ACMEClientAccount.created_at.desc()))
+    ).scalars()
+    other = next((r for r in rows if same_directory(r.directory_url, directory_url)), None)
+    if other is not None and not body.eab_kid and not body.eab_hmac_b64:
+        # The form is filled from the current account, not from this one.
+        body = body.model_copy(update={"eab_kid": other.eab_kid})
+    return await _save_account(db, user, other, body, directory_url, on_trial=True)
 
 
 @router.delete(
@@ -436,7 +487,9 @@ async def delete_account(db: DB, user: CurrentUser, request: Request) -> None:
         settings.acme_enabled = False
     # Orders FK acme_client_account.id ON DELETE CASCADE — deleting the
     # account sweeps its order history too.
-    await db.delete(row)
+    # With it any account a request at another CA left behind (#7582).
+    for other in (await db.execute(select(ACMEClientAccount))).scalars().all():
+        await db.delete(other)
     db.add(
         AuditLog(
             user_id=user.id,
@@ -560,7 +613,8 @@ async def issue_certificate(
 ) -> ACMEOrderSummary:
     """Create a ``pending`` ACME order + enqueue the issuance task.
 
-    Requires an ACME account to exist first (``PUT /account``). The
+    Requires an ACME account (``PUT /account``) or ``account`` settings in the
+    body, which are written with the order or not at all. The
     Celery task ``app.tasks.acme.run_acme_order`` then drives the full
     DNS-01 flow off the request thread; poll ``GET /orders/{id}`` for
     progress (``processing`` → ``valid`` / ``invalid``). When the task cannot
@@ -589,7 +643,10 @@ async def issue_certificate(
             "at least one non-empty domain is required",
         )
 
-    account = await _get_account(db)
+    if body.account is not None:
+        account = await _account_for_issue(db, user, body.account, request)
+    else:
+        account = await _get_account(db)
     if account is None:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,

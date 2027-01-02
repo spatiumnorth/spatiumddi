@@ -36,18 +36,20 @@ from app.drivers.dns import is_agentless
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSView, DNSZone, servable_ttl
+from app.services.dns.live_zone_check import LiveZoneCheck
 from app.services.dns.named_conf_validation import split_zone_forwarders
 from app.services.dns.new_object_defaults import load_dns_defaults
 from app.services.dns.powerdns_alias import group_can_resolve_alias
 from app.services.dns.record_ops import (
     enqueue_record_ops_bulk,
+    note_zones_seen_at_provider,
     provision_zone_at_agentless_servers,
     record_op_payload,
     resolve_primary_server,
 )
 from app.services.dns.server_move import (
     classless_zone_refusal,
-    powerdns_zone_type_refusal,
+    served_zone_type_refusal,
     views_refusal,
 )
 from app.services.dns.view_collisions import RenderGuard
@@ -202,6 +204,22 @@ async def annotate_overwrites(db: AsyncSession, preview: ImportPreview) -> None:
             db, zone, parsed, preview.source, refused_records=refused_records(parsed, zone.name)
         )
         conflict.overwrite = plan.summary
+
+
+async def annotate_live_zones(
+    db: AsyncSession, preview: ImportPreview, target_group_id: uuid.UUID
+) -> None:
+    """#7266 — say which new zones the commit would refuse as live at a hosted
+    provider of the group. A zone that is here already is not made again."""
+    check = LiveZoneCheck(db, target_group_id, preview.source_server_id)
+    here = {c.zone_name for c in preview.conflicts}
+    for parsed in preview.zones:
+        name = _normalize_fqdn(parsed.name).lower()
+        if name in here:
+            continue
+        refusal = await check.refusal(name, source_name=name)
+        if refusal is not None:
+            preview.provider_refusals[parsed.name] = refusal
 
 
 def _normalize_fqdn(name: str) -> str:
@@ -411,6 +429,7 @@ async def _create_zone_at(
     now: datetime,
     audit_extra: dict[str, Any] | None = None,
     source_server_id: uuid.UUID | None = None,
+    live_check: LiveZoneCheck,
 ) -> CommitZoneResult:
     """Build the DNSZone + DNSRecord rows + audit log for one parsed
     zone and commit them in one transaction.
@@ -460,9 +479,16 @@ async def _create_zone_at(
             raise ValueError(refusal)
     # #4570 — a forward / stub zone is accepted by a PowerDNS group and never
     # served; fails this zone only, not the whole import.
-    refusal = powerdns_zone_type_refusal(group_drivers, parsed.zone_type)
+    refusal = served_zone_type_refusal(group_drivers, parsed.zone_type)
     if refusal is not None:
         raise ValueError(refusal)
+    # #7266 — a zone that is live at a hosted provider of the group is not
+    # written into, as Add Zone does not take it; fails this zone only.
+    refusal = await live_check.refusal(
+        target_name, source_name=_normalize_fqdn(parsed.name).lower()
+    )
+    if refusal is not None:
+        raise ValueError(f"not imported: {refusal}")
     # #2275 — the slot being empty is not enough: a zone with no view renders
     # into every view, so it must not land beside a same-name pinned zone (and
     # vice versa). Raising fails this zone only; the caller rolls it back.
@@ -480,6 +506,7 @@ async def _create_zone_at(
     await provision_zone_at_agentless_servers(
         db,
         zone,
+        imported=True,
         read_from=(
             source_server_id if target_name == _normalize_fqdn(parsed.name).lower() else None
         ),
@@ -646,6 +673,16 @@ async def _overwrite_zone_at(
     created = sum(summary.added.values())
     updated = sum(summary.changed.values())
     deleted = sum(summary.removed.values())
+    source_server = await db.get(DNSServer, source_server_id) if source_server_id else None
+    if (
+        source_server is not None
+        and source_server.group_id == zone.group_id
+        and is_agentless(source_server.driver)
+    ):
+        # The zone was read from that server, so it uses the copy there. Left
+        # waiting for its create, it read as a zone without one, and deleting
+        # another zone of the name took the copy (#7237).
+        await note_zones_seen_at_provider(db, source_server, [(zone, None, False)])
     # The zone row before the audit row, as every record writer takes them.
     await db.flush()
     db.add(
@@ -701,6 +738,7 @@ async def _commit_one_zone(
     current_user: User,
     now: datetime,
     source_server_id: uuid.UUID | None = None,
+    live_check: LiveZoneCheck,
 ) -> CommitZoneResult:
     """Apply one parsed zone with the operator-supplied action.
 
@@ -759,6 +797,7 @@ async def _commit_one_zone(
             now=now,
             source_server_id=source_server_id,
             audit_extra=audit_extra,
+            live_check=live_check,
         )
 
     # The zone may be gone since the conflict check, or never have been there:
@@ -796,6 +835,7 @@ async def _commit_one_zone(
         current_user=current_user,
         now=now,
         source_server_id=source_server_id,
+        live_check=live_check,
     )
 
 
@@ -894,6 +934,8 @@ async def commit_import(
     now = datetime.now(UTC)
     results: list[CommitZoneResult] = []
 
+    live_check = LiveZoneCheck(db, target_group_id, preview.source_server_id)
+
     for parsed in preview.zones:
         if drop_alias:
             kept_records = [r for r in parsed.records if r.record_type != "ALIAS"]
@@ -971,6 +1013,7 @@ async def commit_import(
                 current_user=current_user,
                 now=now,
                 source_server_id=preview.source_server_id,
+                live_check=live_check,
             )
             if zone_sp.is_active:  # skipped, or failed without raising
                 await zone_sp.commit()

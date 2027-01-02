@@ -679,7 +679,7 @@ async def get_current_preview(
             changed=False,
         )
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
         if _can_see_all(current_user):
             preview = await op.preview(db, current_user, args)
         else:

@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import func, select
+from sqlalchemy import func, not_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB
@@ -83,10 +83,15 @@ from app.services.agents.ingest_receipt import (
 )
 from app.services.agents.instance_ownership import (
     end_duplicate_episode,
-    engine_switch_marker,
+    engine_switch_of,
+    forget_goodbye,
+    held_fingerprint,
     lock_agent_name,
     name_in_use_response,
+    note_goodbye,
     refuse_name_takeover,
+    refused_elsewhere,
+    said_goodbye,
 )
 from app.services.agents.memory_status import apply_reported_memory
 from app.services.agents.metric_samples import add_counters
@@ -138,6 +143,7 @@ from app.services.dns.server_move import (
     group_view_names,
     views_unsupported_drivers,
 )
+from app.services.dns.server_resync import awaits_restored_zones, resync_stamp
 from app.services.dns.soa_timers import (
     AGENT_FEATURES_HEADER,
     reconcile_soa_timers,
@@ -703,16 +709,21 @@ async def agent_register(
         )
         server = res.scalar_one_or_none()
         # #7220 — found by name. An appliance's engine switch comes this way
-        # too (#1856, a new state directory), and is let in at once (#7313):
-        # the appliance runs this engine now and the row is another one's, or
-        # the Fleet save marked the row for it.
-        engine_switch = server is not None and (
-            server.agent_fingerprint == engine_switch_marker(body.driver)
-            or (
-                appliance is not None
-                and server.driver != body.driver
-                and server.appliance_id in (None, appliance.id)
+        # too (#1856, a new state directory). It is let in at once (#7313) once
+        # the old engine's agent has said it is stopping (#7429): the appliance
+        # runs this engine now, and the row is another one's or was marked for
+        # it by the Fleet save. Without that goodbye (an older agent, or the
+        # call was lost) it waits like any other identity.
+        engine_switch = (
+            server is not None
+            and appliance is not None
+            and server.appliance_id in (None, appliance.id)
+            and (
+                server.driver != body.driver
+                or (engine_switch_of(server) or ("",))[0] == body.driver
             )
+            and said_goodbye(server)
+            and not refused_elsewhere(server, client_ip)
         )
         if (
             server is not None
@@ -772,6 +783,9 @@ async def agent_register(
             is_primary=not has_primary,
             # ``notes`` is the operator's field; the agent never writes it.
             agent_version=_reported_agent_version(body.version),
+            # #7319 — the agent may hold zones from another row, one that a restore
+            # of an older backup took away. Its first bundle has to differ from them.
+            zone_resync_seq=resync_stamp(),
         )
         pending_approval = require_approval
         db.add(server)
@@ -792,13 +806,13 @@ async def agent_register(
         # don't want to lock the operator out of their own install.
         if (
             require_approval
-            and server.agent_fingerprint
-            and server.agent_fingerprint != body.fingerprint
+            and held_fingerprint(server)
+            and held_fingerprint(server) != body.fingerprint
         ):
             server.pending_approval = True
             pending_approval = True
             logger.warning("dns_agent_fingerprint_mismatch", server_id=str(server.id))
-        elif server.agent_fingerprint != body.fingerprint:
+        elif held_fingerprint(server) != body.fingerprint:
             end_duplicate_episode(server)  # #7313
         server.agent_fingerprint = body.fingerprint
         server.driver = body.driver
@@ -829,6 +843,7 @@ async def agent_register(
             server.agent_version = reported
         if server.agent_id is None:
             server.agent_id = uuid.UUID(body.agent_id) if body.agent_id else uuid.uuid4()
+            server.zone_resync_seq = resync_stamp()  # as for a new row
         elif (
             appliance is not None and body.agent_id and server.agent_id != uuid.UUID(body.agent_id)
         ):
@@ -1531,6 +1546,10 @@ async def agent_heartbeat(
         )
     ):
         displaced = True
+    # An agent that names no process (an older image, after a rollback) is
+    # alive again; the others withdraw a goodbye by taking over (#7429).
+    if instance is None:
+        forget_goodbye(server)
     # #1929 — the ops this heartbeat writes are locked before the server row
     # (``row_locks``): its first write to the server row is flushed by the
     # next statement, so the lock has to come before any of them.
@@ -1689,7 +1708,7 @@ async def agent_heartbeat(
         rotated_token, rotated_exp = mint_agent_token(
             server_id=str(server.id),
             agent_id=str(server.agent_id),
-            fingerprint=server.agent_fingerprint or "",
+            fingerprint=held_fingerprint(server) or "",
         )
         server.agent_jwt_hash = hash_token(rotated_token)
 
@@ -1712,6 +1731,22 @@ async def agent_heartbeat(
     # switches the group and moves the serials.
     await _switch_soa_timers(db, group_id)
     return response
+
+
+@router.post("/goodbye", status_code=status.HTTP_204_NO_CONTENT)
+async def agent_goodbye(
+    db: DB,
+    authorization: str | None = Header(default=None),
+    agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
+    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
+) -> None:
+    """The agent was told to stop (#7429). Noted on the server's row, where it
+    lets the new engine of an open Fleet engine switch register at once; with
+    no switch open it changes nothing."""
+    server, _payload = auth
+    token = (authorization or "").split(None, 1)[-1].strip()
+    if await note_goodbye(db, server, _agent_instance(agent_instance), hash_token(token)):
+        logger.info("dns_agent_goodbye", server_id=str(server.id), server=server.name)
 
 
 @router.get("/record-ops")
@@ -1846,9 +1881,15 @@ async def _bind9_group_floor(
         served = [serial]
         for p in peers:
             st = states.get((p.id, zone_id))
-            if st is None or zone.modified_at is None or st.reported_at <= zone.modified_at:
+            theirs = st.reported_serial if st is not None else None
+            if (
+                st is None
+                or theirs is None
+                or zone.modified_at is None
+                or st.reported_at <= zone.modified_at
+            ):
                 break
-            served.append(int(st.current_serial))
+            served.append(theirs)
         else:
             if all(_serial_ahead(s, ours) for s in served):
                 out[zone_id] = (ours + min((s - ours) % 2**32 for s in served)) % 2**32
@@ -1947,12 +1988,35 @@ async def agent_zone_state(
     # report reads that copy ``behind`` for good after its next change. Drop
     # it: with no stored serial the report falls back to the records.
     if ambiguous_zone_ids:
-        await db.execute(
-            sa_delete(DNSServerZoneState).where(
-                DNSServerZoneState.server_id == server.id,
-                DNSServerZoneState.zone_id.in_(ambiguous_zone_ids),
-            )
+        stale = sa_delete(DNSServerZoneState).where(
+            DNSServerZoneState.server_id == server.id,
+            DNSServerZoneState.zone_id.in_(ambiguous_zone_ids),
         )
+        if server.last_config_etag is None:
+            # #7319 — not yet sent the restored copies: they stay awaited (below).
+            stale = stale.where(not_(DNSServerZoneState.is_awaited()))
+        await db.execute(stale)
+
+    # #7319 — after a restore, what the server served before it wrote the restored
+    # zones says nothing about them: not that it is in sync, and not a serial to
+    # adopt. It has written one when it was sent the restored rows and serves the
+    # serial the restore awaits, or a later one.
+    awaited = await db.scalars(
+        select(DNSServerZoneState).where(
+            DNSServerZoneState.server_id == server.id, DNSServerZoneState.is_awaited()
+        )
+    )
+    early = [
+        st.zone_id
+        for st in awaited
+        if st.zone_id in serial_by_zone
+        and (
+            server.last_config_etag is None
+            or _serial_ahead(st.awaited_serial or 0, serial_by_zone[st.zone_id])
+        )
+    ]
+    for zone_id in early:
+        del serial_by_zone[zone_id]
 
     # #1968 — a PowerDNS server never serves a serial below the one it already
     # held (the agent floors it), so after the upgrade to a build that owns the
@@ -2081,15 +2145,19 @@ async def agent_zone_state(
             row.current_serial = serial
             row.reported_at = now
 
-    if unknown or ambiguous:
+    if unknown or ambiguous or early:
         logger.info(
             "dns_agent_zone_state_skipped",
             server=str(server.id),
             unknown=sorted(set(unknown))[:20],
             ambiguous=sorted(set(ambiguous))[:20],
+            from_before_a_restore=len(early),
         )
     await db.commit()
-    return {"updated": len(serial_by_zone), "skipped": len(unknown) + len(ambiguous)}
+    return {
+        "updated": len(serial_by_zone),
+        "skipped": len(unknown) + len(ambiguous) + len(early),
+    }
 
 
 class SecondaryStateEntry(BaseModel):
@@ -2333,6 +2401,10 @@ async def agent_ingested_records(
         return {"zone": zone_name, "skipped": skipped}
     if not zone.dynamic_update_enabled:
         return {"zone": zone_name, "skipped": "dynamic_update_disabled"}
+    if await awaits_restored_zones(db, server.id, zone.id):
+        # #7319 — it still serves the zone from before the restore, and would bring
+        # those records back. Its report after it wrote the restored one counts.
+        return {"zone": zone_name, "skipped": "awaiting_restored_zone"}
     report_view_id, stamp_view = await _ingest_report_view(db, server, zone, body.view_name)
 
     incoming = [

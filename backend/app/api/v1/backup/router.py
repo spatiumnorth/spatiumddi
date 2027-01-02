@@ -215,6 +215,7 @@ async def create_and_download_backup(
             resource_display=filename,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "filename": filename,
@@ -520,6 +521,7 @@ async def restore_backup(
     sections_list = [s.strip() for s in sections.split(",") if s.strip()] or None
     # Read now: the restore closes ``db`` and replaces the user row behind it.
     user_id, username = current_user.id, current_user.username
+    auth_source = current_user.auth_source
     try:
         if not archive_bytes:
             raise HTTPException(status_code=422, detail="archive is empty")
@@ -550,6 +552,7 @@ async def restore_backup(
             exc,
             user_id=user_id,
             username=username,
+            auth_source=auth_source,
             resource_type="platform",
             resource_id="backup",
             resource_display="uploaded archive",
@@ -588,6 +591,7 @@ async def restore_backup(
                 resource_display=str(outcome.manifest.get("hostname", "unknown-source")),
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 new_value={
                     "stepup_method": method,
@@ -698,13 +702,26 @@ async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreR
     fetchable here after signing in again. ``null`` (200) when no restore
     has been recorded, so a never-restored install does not log a failed
     request on every visit to the Backup page (#5149).
+
+    A restore that failed after it took its safety dump counts too, with
+    ``success`` false and the reason as ``note``: it can have signed everyone
+    out as well (#7476). One refused before that changed nothing and leaves
+    the earlier outcome in place.
     """
-    from sqlalchemy import select  # noqa: PLC0415
+    from sqlalchemy import and_, or_, select  # noqa: PLC0415
 
     row = (
         await db.execute(
             select(AuditLog)
-            .where(AuditLog.action == "backup_restored", AuditLog.result == "success")
+            .where(
+                or_(
+                    and_(AuditLog.action == "backup_restored", AuditLog.result == "success"),
+                    and_(
+                        AuditLog.action == "backup_restore_failed",
+                        AuditLog.new_value["pre_restore_safety_path"].astext.is_not(None),
+                    ),
+                )
+            )
             .order_by(AuditLog.timestamp.desc())
             .limit(1)
         )
@@ -712,6 +729,17 @@ async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreR
     if row is None:
         return None
     v: dict[str, Any] = row.new_value or {}
+    if row.action == "backup_restore_failed":
+        return LastRestoreResponse(
+            success=False,
+            pre_restore_safety_path=v["pre_restore_safety_path"],
+            duration_ms=0,
+            manifest={},
+            secrets_payload_keys=[],
+            note=row.error_detail or "The restore failed.",
+            performed_at=row.timestamp,
+            performed_by=row.user_display_name,
+        )
     return LastRestoreResponse(
         success=True,
         pre_restore_safety_path=v.get("pre_restore_safety_path"),
@@ -877,6 +905,7 @@ async def put_back_pre_upgrade_snapshot(
                     resource_display=plan.filename,
                     user_id=current_user.id,
                     user_display_name=current_user.username,
+                    auth_source=current_user.auth_source,
                     result="success",
                     new_value=summary,
                 )

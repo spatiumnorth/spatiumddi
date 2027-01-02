@@ -28,9 +28,9 @@ from datetime import datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import event, or_, select
-from sqlalchemy.engine import Engine
+from sqlalchemy import or_, select
 
+import app.core.timed_out_statement  # noqa: F401 — registers the error listener
 from app.db import AsyncSessionLocal
 from app.services.dns import sync_job as sj
 
@@ -257,14 +257,6 @@ async def _any_locked(db: Any, model: Any, ids: list[str]) -> bool:
     present = (await db.execute(wanted)).all()
     free = (await db.execute(wanted.with_for_update(skip_locked=True))).all()
     return len(free) < len(present)
-
-
-@event.listens_for(Engine, "handle_error")
-def _note_timed_out_statement(context: Any) -> None:
-    """Keep what a timed-out statement was about, so that a change which waited
-    on some other row is not told it waited on an import. Runs on errors only."""
-    if isinstance(context.original_exception, TimeoutError):
-        context.original_exception.statement_values = repr(context.parameters)
 
 
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")

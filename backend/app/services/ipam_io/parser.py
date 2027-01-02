@@ -58,6 +58,7 @@ _KNOWN_SUBNET_COLUMNS = {
     "status",
     "tags",
     "domain_name",
+    "dns_servers",
     "space",
     "space_name",
     "block",

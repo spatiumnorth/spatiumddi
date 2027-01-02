@@ -82,8 +82,8 @@ from app.services.dns.scheduled_changes import record_fingerprint
 from app.services.dns.server_move import (
     bind_names_refusal,
     classless_zone_refusal,
-    powerdns_zone_type_refusal,
     record_type_refusal,
+    served_zone_type_refusal,
     views_refusal,
     zone_record_types,
 )
@@ -604,12 +604,19 @@ async def shared_zone_copy_servers(
       and the zone counts while in the Trash, because neither re-creates the
       copy on resume or restore.
 
+    One exception (#7237): a zone that never got a copy anywhere and still
+    waits to be made at a server uses nothing there, and its waiting create
+    makes it later. It is not left out where ``zone`` itself still waits to be
+    made and no server is known to have it: nothing then shows that the copy
+    there is SpatiumDDI's.
+
     Names compare without case or the trailing dot, as the provider compares
     them. Erring towards keeping is deliberate: a kept copy is named in the
     caller's audit row; a wrong delete removes a zone another group serves.
     ``ignore`` are zones whose copy the caller looks for itself.
     """
     from app.drivers.dns import get_driver, is_agentless  # noqa: PLC0415
+    from app.services.dns import agentless_held  # noqa: PLC0415
 
     result = SharedProviderResult()
     source_group_id = group_id if group_id is not None else zone.group_id
@@ -617,29 +624,42 @@ async def shared_zone_copy_servers(
     if not sources:
         return result
     bare = zone.name.rstrip(".").lower()
-    other_group_ids = set(
-        (
-            await db.execute(
-                select(DNSZone.group_id)
-                .where(
-                    func.lower(func.rtrim(DNSZone.name, ".")) == bare,
-                    DNSZone.id.not_in([zone.id, *ignore]),
-                )
-                .execution_options(include_deleted=True)
+    same_name = (
+        await db.execute(
+            select(DNSZone)
+            .where(
+                func.lower(func.rtrim(DNSZone.name, ".")) == bare,
+                DNSZone.id.not_in([zone.id, *ignore]),
             )
+            .execution_options(include_deleted=True)
         )
-        .scalars()
-        .all()
-    )
-    if source_group_id in other_group_ids:
+    ).scalars()
+    held = await agentless_held.held_as_ours_by(db, zone)
+
+    def _ours(server_id: uuid.UUID) -> bool:
+        return zone.agentless_create_due_at is None or server_id in held
+
+    # Per group, each zone of the name with the servers it uses no copy at.
+    other_zones: dict[uuid.UUID, list[tuple[DNSZone, set[uuid.UUID]]]] = {}
+    for other in same_name.all():
+        unused = await agentless_held.uses_no_copy_at(db, other)
+        other_zones.setdefault(other.group_id, []).append((other, unused))
+
+    def _users(gid: uuid.UUID, server_id: uuid.UUID, ours_here: bool) -> list[DNSZone]:
+        return [z for z, unused in other_zones[gid] if not (ours_here and server_id in unused)]
+
+    if source_group_id in other_zones:
         for src in sources:
+            users = _users(source_group_id, src.id, _ours(src.id))
+            if not users:
+                continue
+            where = "in the Trash" if all(z.deleted_at for z in users) else "another view"
             result.keep_ids.add(src.id)
             result.notes.append(
                 f"Provider copy kept on '{src.name}': another zone '{zone.name}' in the "
-                "same server group (another view) uses the same provider copy."
+                f"same server group ({where}) uses the same provider copy."
             )
-        return result
-    for gid in other_group_ids:
+    for gid in other_zones.keys() - {source_group_id}:
         others = [
             r
             for r in (
@@ -659,7 +679,7 @@ async def shared_zone_copy_servers(
                 continue
             ident = get_driver(src.driver).provider_identity(src)
             for oth in others:
-                if oth.driver != src.driver:
+                if oth.driver != src.driver or not _users(gid, oth.id, _ours(src.id)):
                     continue
                 oident = get_driver(oth.driver).provider_identity(oth)
                 if ident is None or oident is None or ident == oident:
@@ -1183,7 +1203,7 @@ async def assemble_move_plan(
         plan.classless_refusal = f"Group {target_group.name!r}: {plan.classless_refusal}"
 
     # ── A forward / stub zone a PowerDNS target cannot serve (#4570) ──
-    plan.powerdns_refusal = powerdns_zone_type_refusal(plan.target_drivers, zone.zone_type)
+    plan.powerdns_refusal = served_zone_type_refusal(plan.target_drivers, zone.zone_type)
     if plan.powerdns_refusal:
         plan.powerdns_refusal = f"Group {target_group.name!r}: {plan.powerdns_refusal}"
 

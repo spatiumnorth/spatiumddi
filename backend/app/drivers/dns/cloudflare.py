@@ -219,6 +219,22 @@ class CloudflareDNSDriver(RowDNSDriverBase):
         return name.rstrip(".")
 
     # ── Zone reads ──────────────────────────────────────────────────────
+    async def zone_copy_ids(self, server: Any, zone_name: str) -> frozenset[str] | None:
+        """With an ``account_id``, the zone of that account only, which is the
+        one a delete would take: a token can see several accounts (#7155)."""
+        creds = self._load_credentials(server)
+        account_id = creds.get("account_id")
+        if not account_id:
+            return await super().zone_copy_ids(server, zone_name)
+        async with self._client(self._token(creds)) as client:
+            try:
+                zone_id = await self._resolve_zone_id(
+                    client, normalize_fqdn(zone_name), str(account_id)
+                )
+            except _CloudflareZoneNotFound:
+                return frozenset()
+        return frozenset({zone_id})
+
     async def _list_zones(self, server: Any, creds: dict[str, Any]) -> list[CloudDNSZone]:
         token = self._token(creds)
         zones: list[CloudDNSZone] = []

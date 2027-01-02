@@ -23,9 +23,11 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
 from app.api.stepup import require_stepup_if_granting_superadmin
+from app.core.line_text import is_storable
 from app.core.permissions import caller_can_grant, refuse_and_audit, require_permission
 from app.models.audit import AuditLog
 from app.models.auth import Group, Role, User
+from app.models.auth_provider import AuthGroupMapping, AuthProvider
 from app.models.tenant import Tenant
 from app.services.superadmin_grant import SuperadminModel, leaves_no_active_superadmin
 from app.services.time_bound_grants import load_active_grants_for_groups
@@ -99,6 +101,19 @@ class GroupUpdate(BaseModel):
         if not v:
             raise ValueError("Group name cannot be empty")
         return v
+
+
+class SignInMapping(BaseModel):
+    provider_name: str
+    provider_type: str
+    external_group: str
+
+
+class GroupDeleteImpact(BaseModel):
+    """What goes with a group besides its memberships and roles (#6831)."""
+
+    sign_in_mappings: list[SignInMapping]
+    active_time_bound_grants: int
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -339,12 +354,13 @@ async def list_groups(db: DB, _: CurrentUser) -> list[GroupResponse]:
 async def create_group(
     body: GroupCreate, request: Request, current_user: CurrentUser, db: DB
 ) -> GroupResponse:
-    existing = await db.scalar(
+    # A name the database cannot hold has no duplicate to find; the refusal below
+    # still writes its row (#7469).
+    if is_storable(body.name) and await db.scalar(
         select(Group).where(
             Group.name == body.name, Group.tenant_id.is_not_distinct_from(body.tenant_id)
         )
-    )
-    if existing is not None:
+    ):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail="Group name already in use"
         )
@@ -447,7 +463,9 @@ async def update_group(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="A group bound to a tenant cannot carry a superadmin (* / *) role",
             )
-    if (body.name is not None and body.name != g.name) or tenant_changes:
+    if ((body.name is not None and body.name != g.name) or tenant_changes) and (
+        body.name is None or is_storable(body.name)
+    ):
         dup = await db.scalar(
             select(Group).where(
                 Group.name == (body.name if body.name is not None else g.name),
@@ -563,6 +581,49 @@ async def update_group(
     await db.commit()
     g = await _load_group(db, g.id)
     return _to_response(g)
+
+
+@router.get(
+    "/{group_id}/delete-impact",
+    response_model=GroupDeleteImpact,
+    dependencies=[Depends(require_permission("admin", "group"))],
+)
+async def get_group_delete_impact(
+    group_id: uuid.UUID, request: Request, current_user: CurrentUser, db: DB
+) -> GroupDeleteImpact:
+    """The rows a delete of this group takes with it (``ON DELETE CASCADE``),
+    for the confirmation. A deleted mapping refuses, at their next sign-in,
+    the people no other mapping matches. Only for who may delete the group:
+    the checks are those of :func:`delete_group`."""
+    g = await _load_group(db, group_id)
+    if g.tenant_id is not None:
+        _check_tenant_member_removal(current_user)
+    grants = await load_active_grants_for_groups(db, [g.id])
+    await _enforce_ceiling(
+        db,
+        current_user,
+        request,
+        roles=list(g.roles),
+        extra=grants,
+        reason="delete preview of a group above the caller's privilege ceiling",
+        action="read",
+        resource_id=str(g.id),
+        resource_display=f"delete preview of group {g.name}",
+    )
+    rows = (
+        await db.execute(
+            select(AuthProvider.name, AuthProvider.type, AuthGroupMapping.external_group)
+            .join(AuthGroupMapping, AuthGroupMapping.provider_id == AuthProvider.id)
+            .where(AuthGroupMapping.internal_group_id == g.id)
+            .order_by(AuthProvider.name, AuthGroupMapping.external_group)
+        )
+    ).all()
+    return GroupDeleteImpact(
+        sign_in_mappings=[
+            SignInMapping(provider_name=n, provider_type=t, external_group=x) for n, t, x in rows
+        ],
+        active_time_bound_grants=len(grants),
+    )
 
 
 @router.delete(

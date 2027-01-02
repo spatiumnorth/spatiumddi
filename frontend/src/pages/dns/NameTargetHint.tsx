@@ -1,22 +1,29 @@
 import { isNameTargetType, resolveTarget } from "@/lib/dns-target";
 
-/** Under a record's value box: what a name target (CNAME / MX / ...) will
- * point at in this zone (#5021). The record dialog and the request form. */
+/**
+ * Under a field whose text becomes a name target (#5021): where the name will
+ * point, and a warning with a one-click fix for a dotted name that lacks its
+ * final dot. The record dialog, the request form and the two template dialogs
+ * (#6425).
+ */
 export function NameTargetHint({
   recordType,
   value,
   zoneName,
   onChange,
 }: {
-  recordType: string;
+  /** Omitted where the field is always a name target (the templates). */
+  recordType?: string;
   value: string;
+  /** Empty while the zone is not named yet (From Template). */
   zoneName: string | undefined;
   /** Writes the value back, for "Add the dot". */
   onChange: (value: string) => void;
 }) {
-  const target = isNameTargetType(recordType)
-    ? resolveTarget(value, zoneName)
-    : null;
+  const target =
+    recordType === undefined || isNameTargetType(recordType)
+      ? resolveTarget(value, zoneName)
+      : null;
   if (!target) return null;
   return (
     <div role="status" className="mt-1 space-y-1">

@@ -1,7 +1,8 @@
 """What happens beside an import's Overwrite of a DHCP scope.
 
-An edit of a reservation it replaces no longer deadlocks with it (#6828), one
-added while it runs is kept and named (#6829), and a change that has to wait is
+An edit of a reservation it replaces no longer deadlocks with it (#6828), a
+reservation added while it runs is kept and named (#6829), a pool added while it
+runs waits for it (#7483), and a change that has to wait is
 told it waited on the import. Each request and the import run on connections of
 their own, so the row locks are real."""
 
@@ -223,18 +224,14 @@ async def test_a_pool_added_during_an_overwrite_is_not_dropped(
         json=_body(env, preview.json(), conflict_actions={CIDR: {"action": "overwrite"}}),
     )
 
-    assert (await adds[0]).status_code == 201
-    result = done.json()
-    (scope,) = result["scopes"]
+    # #7483 — the add waits for the import, and is then judged against the
+    # pools the import wrote.
+    added = await adds[0]
+    assert added.status_code == (409 if overlaps else 201), added.text
+    (scope,) = done.json()["scopes"]
+    assert scope["action_taken"] == "overwrote", scope
     pools = sorted(str(p.start_ip) for p in await db_session.scalars(select(DHCPPool)))
-    if overlaps:
-        assert scope["action_taken"] == "failed", scope
-        assert "was added to this scope while this import ran" in scope["error"]
-        assert pools == [start]
-    else:
-        assert scope["action_taken"] == "overwrote", scope
-        assert pools == ["10.71.5.3", start]
-        assert any(f"pool {start}-{end}" in w for w in result["warnings"]), result["warnings"]
+    assert pools == (["10.71.5.3"] if overlaps else ["10.71.5.3", start])
 
 
 @pytest.mark.parametrize("surface", ["rest", "operation"])

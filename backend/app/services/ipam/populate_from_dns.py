@@ -38,6 +38,7 @@ from typing import Any, Literal
 
 import structlog
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dns_names import validate_hostname
@@ -46,6 +47,7 @@ from app.models.audit import AuditLog
 from app.models.dns import DNSRecord, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.dns.sync_check import ptr_address
+from app.services.import_savepoint import entity_savepoint
 from app.services.integration_ownership import dns_record_owned_elsewhere
 from app.services.ipam.address_create_rules import boundary_address_refusal
 from app.services.ipam.operator_edit import edit_snapshot, stamp_operator_edit
@@ -471,6 +473,8 @@ def _classify(
 
 # ── commit ────────────────────────────────────────────────────────────
 
+_TAKEN = "taken by someone else while the import ran, left alone"
+
 
 def _status_for(entry: Entry, opts: PopulateOptions) -> str:
     dyn = bool(entry._chosen is not None and entry._chosen.dynamic is True)
@@ -536,62 +540,73 @@ async def commit_plan(
         sn_id = uuid.UUID(e.subnet_id)
         extras = _extra_zone_ids(e, rec)
         try:
-            if e.category == "new" and e.existing_ip_id is None:
-                row = IPAddress(
-                    subnet_id=sn_id,
-                    address=e.address,
-                    status=_status_for(e, opts),
-                    hostname=e.hostname,
-                    fqdn=rec.fqdn.rstrip("."),
-                    description="",
-                    forward_zone_id=rec.zone_id,
-                    dns_record_id=rec.id,
-                    extra_zone_ids=extras,
-                    reverse_zone_id=e._ptr_zone_id,
-                    import_source=IMPORT_SOURCE,
-                    imported_at=now,
-                    created_by_user_id=user.id,
-                )
-                db.add(row)
-                await db.flush()
-                res.created += 1
-                audit.append(_audit(user, "create", row, e, None))
-            else:
-                row = (
-                    await db.get(IPAddress, uuid.UUID(e.existing_ip_id))
-                    if e.existing_ip_id
-                    else None
-                )
-                if row is None:
-                    res.errors.append(f"{e.address}: row vanished")
-                    continue
-                old = {
-                    "hostname": row.hostname,
-                    "status": row.status,
-                    "dns_record_id": str(row.dns_record_id) if row.dns_record_id else None,
-                }
-                before_edit = edit_snapshot(row)
-                if e.category == "new":  # a free ``available`` slot: take it
-                    row.status = _status_for(e, opts)
-                    row.import_source = IMPORT_SOURCE
-                    row.imported_at = now
-                if not row.hostname or e.address in opts.resolutions:
-                    row.hostname = e.hostname
-                stamp_operator_edit(row, before_edit)  # #6870
-                row.fqdn = rec.fqdn.rstrip(".")
-                row.forward_zone_id = rec.zone_id
-                row.dns_record_id = rec.id
-                if extras:
-                    row.extra_zone_ids = sorted(set(row.extra_zone_ids or []) | set(extras))
-                if e._ptr_zone_id is not None:
-                    row.reverse_zone_id = e._ptr_zone_id
-                await db.flush()
-                if e.category == "new":
-                    res.updated += 1
+            # A SAVEPOINT per address: a row that someone else made meanwhile
+            # costs that address alone, not the whole import (#7586).
+            async with entity_savepoint(db):
+                if e.category == "new" and e.existing_ip_id is None:
+                    row = IPAddress(
+                        subnet_id=sn_id,
+                        address=e.address,
+                        status=_status_for(e, opts),
+                        hostname=e.hostname,
+                        fqdn=rec.fqdn.rstrip("."),
+                        description="",
+                        forward_zone_id=rec.zone_id,
+                        dns_record_id=rec.id,
+                        extra_zone_ids=extras,
+                        reverse_zone_id=e._ptr_zone_id,
+                        import_source=IMPORT_SOURCE,
+                        imported_at=now,
+                        created_by_user_id=user.id,
+                    )
+                    db.add(row)
+                    await db.flush()
+                    res.created += 1
+                    audit.append(_audit(user, "create", row, e, None))
                 else:
-                    res.linked += 1
-                audit.append(_audit(user, "update", row, e, old))
+                    # Read again: a free slot of the plan may be taken by now.
+                    row = (
+                        await db.get(IPAddress, uuid.UUID(e.existing_ip_id), populate_existing=True)
+                        if e.existing_ip_id
+                        else None
+                    )
+                    if row is None:
+                        res.errors.append(f"{e.address}: row vanished")
+                        continue
+                    if e.category == "new" and row.status != "available":
+                        res.errors.append(f"{e.address}: {_TAKEN}")
+                        continue
+                    old = {
+                        "hostname": row.hostname,
+                        "status": row.status,
+                        "dns_record_id": str(row.dns_record_id) if row.dns_record_id else None,
+                    }
+                    before_edit = edit_snapshot(row)
+                    if e.category == "new":  # a free ``available`` slot: take it
+                        row.status = _status_for(e, opts)
+                        row.import_source = IMPORT_SOURCE
+                        row.imported_at = now
+                    if not row.hostname or e.address in opts.resolutions:
+                        row.hostname = e.hostname
+                    stamp_operator_edit(row, before_edit)  # #6870
+                    row.fqdn = rec.fqdn.rstrip(".")
+                    row.forward_zone_id = rec.zone_id
+                    row.dns_record_id = rec.id
+                    if extras:
+                        row.extra_zone_ids = sorted(set(row.extra_zone_ids or []) | set(extras))
+                    if e._ptr_zone_id is not None:
+                        row.reverse_zone_id = e._ptr_zone_id
+                    await db.flush()
+                    if e.category == "new":
+                        res.updated += 1
+                    else:
+                        res.linked += 1
+                    audit.append(_audit(user, "update", row, e, old))
             touched.add(sn_id)
+        except IntegrityError as exc:
+            # The database's own words are the whole INSERT.
+            logger.info("ipam_populate_from_dns_refused", address=e.address, error=str(exc.orig))
+            res.errors.append(f"{e.address}: {_TAKEN}")
         except Exception as exc:  # noqa: BLE001
             res.errors.append(f"{e.address}: {exc}")
         if (i + 1) % _COMMIT_CHUNK == 0:

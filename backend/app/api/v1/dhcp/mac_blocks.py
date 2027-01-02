@@ -3,7 +3,8 @@
 Blocks a MAC address from getting a lease anywhere in the group. Kea
 picks this up via the rendered ``DROP`` class (ConfigBundle → agent);
 Windows DHCP picks it up via a beat-driven ``sync_mac_blocks`` call
-that reconciles the server-level deny filter list.
+that reconciles the server-level deny filter list. A FortiGate is sent
+nothing: the blocks are stored, and not enforced there (#7468).
 
 List reads join OUI vendor lookups and an IPAM cross-reference so the
 UI can surface both the device vendor (if known) and any IPAM row
@@ -29,6 +30,7 @@ from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
 from app.models.dhcp import DHCPMACBlock, DHCPServerGroup
 from app.models.ipam import IPAddress, Subnet
 from app.services.dhcp.deny_filter import server_deny_entries
+from app.services.dhcp.mac_blocks import block_in_force
 from app.services.oui import bulk_lookup_vendors, normalize_mac_key
 
 
@@ -253,8 +255,17 @@ async def create_mac_block(
             DHCPMACBlock.mac_address == body.mac_address,
         )
     )
-    if existing.scalar_one_or_none() is not None:
-        raise HTTPException(status_code=409, detail="This MAC is already blocked in the group")
+    held = existing.scalar_one_or_none()
+    if held is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This MAC is already blocked in the group"
+                if block_in_force(held)
+                else "The group has a block for this MAC that is switched off or has ended; "
+                "edit that block to put it in force again."
+            ),
+        )
 
     block = DHCPMACBlock(
         group_id=group_id,

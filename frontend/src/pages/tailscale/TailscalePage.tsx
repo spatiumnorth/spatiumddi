@@ -1,4 +1,5 @@
 import { useModuleOn } from "@/hooks/useModuleOn";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import { Field } from "@/components/ui/field";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
@@ -461,6 +462,7 @@ function TenantModal({
 
   const saveMut = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       if (editing) {
         const update: TailscaleTenantUpdate = {
           name,
@@ -602,6 +604,7 @@ function TenantModal({
           </Field>
           <Field label="API key">
             <input
+              autoComplete="new-password"
               type="password"
               className={`${inputCls} font-mono text-[11px]`}
               value={apiKey}
