@@ -1053,6 +1053,18 @@ copies were there again a little over two minutes later.
 
 ---
 
+## A restore fails with `out of shared memory`
+
+A full restore takes a lock on every table, index and constraint and keeps them until it is done: about 10,000. PostgreSQL has room for a fixed number, which grows with `max_locks_per_transaction` and `max_connections`. When it runs out, the restore ends with `out of shared memory` and the hint `You might need to increase max_locks_per_transaction`. Nothing was applied then; the data is as before ([#7648](https://github.com/spatiumnorth/spatiumddi/issues/7648)).
+
+The Compose files and the chart's own single PostgreSQL set `max_locks_per_transaction=256`, and the appliance has room through its `max_connections`. On a PostgreSQL you run yourself, set it as a superuser of the server:
+
+```sql
+ALTER SYSTEM SET max_locks_per_transaction = 256;
+```
+
+Then restart PostgreSQL (a reload is not enough) and restore again. On a server with standbys, raise it on the standbys first. A managed database has the setting in its parameter group or server parameters. It costs about 9 MB of memory at 100 connections.
+
 ## `/health/platform` says `celery-beat` is unhealthy
 
 **Read the component name as a symptom, not a diagnosis.** Beat only

@@ -946,7 +946,8 @@ postgresql:
   maxConnections: ""
   # #3932 — standalone only: ``idle_in_transaction_session_timeout`` ("0"
   # turns it off). The CNPG kind sets it in ``cnpg.parameters``. The pod's
-  # args also carry the TCP keepalives, so the first upgrade to this chart
+  # args also carry the TCP keepalives and ``max_locks_per_transaction=256``
+  # (#7648, room for a full restore), so the first upgrade to this chart
   # restarts a standalone Postgres once.
   idleInTransactionSessionTimeout: "1h"
   image:
