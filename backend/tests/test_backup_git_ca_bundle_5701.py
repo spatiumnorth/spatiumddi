@@ -142,12 +142,15 @@ def test_anything_else_is_refused_without_repeating_it(bundle, says: str) -> Non
 # ── the API: add, edit, clear ─────────────────────────────────────────
 
 
+_LOGIN = "Passw0rd!Passw0rd!"
+
+
 async def _headers(db: AsyncSession, *, superadmin: bool = True) -> dict[str, str]:
     user = User(
         username=f"u{uuid.uuid4().hex[:8]}",
         email=f"{uuid.uuid4().hex[:8]}@example.test",
         display_name="u",
-        hashed_password=hash_password("Passw0rd!Passw0rd!"),
+        hashed_password=hash_password(_LOGIN),
         is_superadmin=superadmin,
     )
     user.groups = []
@@ -171,6 +174,7 @@ async def test_add_edit_and_clear_over_the_api(
         "kind": "git",
         "passphrase": "a long enough passphrase",
         "config": _cfg(ca_bundle=first.pem),
+        "stepup_password": _LOGIN,
     }
     url = "/api/v1/backup/targets"
 
@@ -198,31 +202,44 @@ async def test_add_edit_and_clear_over_the_api(
     assert r.status_code == 200, r.text
     assert await stored() == first.pem
     # An edit that leaves the key out keeps it too.
-    r = await client.patch(one, headers=headers, json={"config": {"branch": "main"}})
+    r = await client.patch(
+        one, headers=headers, json={"config": {"branch": "main"}, "stepup_password": _LOGIN}
+    )
     assert r.status_code == 200, r.text
     assert await stored() == first.pem
 
     # Another CA, or none, changes who the token is trusted to reach.
     for value in (second.pem, "", None):
-        r = await client.patch(one, headers=headers, json={"config": {"ca_bundle": value}})
+        r = await client.patch(
+            one, headers=headers, json={"config": {"ca_bundle": value}, "stepup_password": _LOGIN}
+        )
         assert r.status_code == 422, r.text
         assert "trusted certificates" in r.json()["detail"]
     assert await stored() == first.pem
 
     r = await client.patch(
-        one, headers=headers, json={"config": {"ca_bundle": second.pem, "token": "tok"}}
+        one,
+        headers=headers,
+        json={"config": {"ca_bundle": second.pem, "token": "tok"}, "stepup_password": _LOGIN},
     )
     assert r.status_code == 200, r.text
     assert await stored() == second.pem
     r = await client.patch(
         one,
         headers=headers,
-        json={"config": {"ca_bundle": _key_pem(second.key), "token": "tok"}},
+        json={
+            "config": {"ca_bundle": _key_pem(second.key), "token": "tok"},
+            "stepup_password": _LOGIN,
+        },
     )
     assert r.status_code == 422, r.text
     assert await stored() == second.pem
 
-    r = await client.patch(one, headers=headers, json={"config": {"ca_bundle": "", "token": "tok"}})
+    r = await client.patch(
+        one,
+        headers=headers,
+        json={"config": {"ca_bundle": "", "token": "tok"}, "stepup_password": _LOGIN},
+    )
     assert r.status_code == 200, r.text
     assert await stored() == ""
 

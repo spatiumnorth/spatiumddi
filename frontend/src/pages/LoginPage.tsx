@@ -1,11 +1,23 @@
-import { useEffect, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+} from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/hooks/useAuth";
 import { authApi, type PublicAuthProvider } from "@/lib/api";
 import {
   clearRestoreInFlight,
   hasRestoreInFlight,
+  restoreClearedPasswords,
 } from "@/lib/restoreInFlight";
+import {
+  finishSignOut,
+  SIGN_OUT_RETRY_MS,
+  signOutPending,
+  subscribeSignOut,
+} from "@/lib/pendingSignOut";
 import { KeyRound, ShieldCheck } from "lucide-react";
 
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
@@ -65,7 +77,11 @@ function humanizeError(code: string | null): string {
   )
     return "SAML flow state was invalid or expired. Please try again.";
   if (code === "saml_assertion_rejected")
-    return "The SAML assertion was rejected. Check the SP/IdP certificate and entity ID configuration.";
+    return "The sign-in reply from the identity provider was not accepted. Ask your administrator to check the audit log.";
+  if (code === "saml_idp_refused")
+    return "The identity provider did not sign you in. Ask your administrator to check the audit log for its reason.";
+  if (code === "saml_response_unreadable")
+    return "The sign-in reply from the identity provider could not be read. Ask your administrator to check the audit log.";
   if (code === "saml_rejected")
     return "SAML login rejected: your account could not be provisioned (group mapping, username collision, or auto-create disabled).";
   if (code === "saml_build_failed")
@@ -96,7 +112,19 @@ export function LoginPage() {
   const initialError = humanizeError(searchParams.get("error"));
 
   const [step, setStep] = useState<Step>({ kind: "password" });
+  // A sign-out the server has not confirmed: try again until it does.
+  const signOutOpen = useSyncExternalStore(subscribeSignOut, signOutPending);
+  useEffect(() => {
+    if (!signOutOpen) return;
+    void finishSignOut();
+    const again = window.setInterval(
+      () => void finishSignOut(),
+      SIGN_OUT_RETRY_MS,
+    );
+    return () => window.clearInterval(again);
+  }, [signOutOpen]);
   const [restoreApplied] = useState(hasRestoreInFlight);
+  const [passwordsCleared] = useState(restoreClearedPasswords);
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState(initialError);
@@ -239,14 +267,36 @@ export function LoginPage() {
             </p>
           </div>
 
+          {signOutOpen && (
+            <div
+              role="status"
+              className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+            >
+              The server has not confirmed your sign-out yet, so your session
+              may still be open. This page keeps trying; leave it open until
+              this message goes away.
+            </div>
+          )}
+
           {restoreApplied && (
             <div
               role="status"
-              className="rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+              className="rounded-md border bg-muted/40 px-3 py-2 text-xs"
             >
-              Restore applied. A restore signs everyone out; sign in again, then
-              open Backup &amp; Restore to see the outcome and the pre-restore
-              safety dump path.
+              {passwordsCleared ? (
+                <>
+                  A restore signed you out. Its archive was made with Exclude
+                  secrets, so every local password was cleared: reset one by
+                  hand before you sign in (docs/TROUBLESHOOTING.md, Resetting
+                  the admin password).
+                </>
+              ) : (
+                <>
+                  A restore signed you out: sign in again, then open Backup
+                  &amp; Restore to see how it ended and the pre-restore safety
+                  dump path.
+                </>
+              )}
             </div>
           )}
 
@@ -454,6 +504,20 @@ export function LoginPage() {
                         ? `/api/v1/auth/${p.id}/authorize`
                         : undefined
                     }
+                    onClick={(e) => {
+                      if (!signOutPending()) return;
+                      // The provider's answer loads this page afresh, and the
+                      // sign-out still owed would then end the new session.
+                      e.preventDefault();
+                      const href = e.currentTarget.href;
+                      void finishSignOut().then((done) => {
+                        if (done) window.location.assign(href);
+                        else
+                          setError(
+                            "The server has not confirmed your sign-out yet. Try again in a moment.",
+                          );
+                      });
+                    }}
                     aria-disabled={!ackSatisfied}
                     className={
                       ackSatisfied

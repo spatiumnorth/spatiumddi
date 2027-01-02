@@ -68,6 +68,43 @@ Returns the bare type string, or nothing when disabled.
 
 
 {{/*
+#6516: how many nodes are gone, that is not Ready for 5 minutes. A reboot is over
+before that. The DaemonSet controller counts the pod of such a node as the one a
+rolling update may do without, so the pods of the nodes that are left would never
+be replaced.
+
+#6607: with ``image``, a node that does not have it counts as well. Its new pod
+cannot start, and would be that one in the same way.
+
+``spatiumddi.copiesWithoutNode`` in the umbrella chart reads a node the same way.
+``nodes`` stands in for the lookup in .github/scripts/charts-render-check.sh.
+*/}}
+{{- define "spatiumddi-appliance.nodesGone" -}}
+{{- $nodes := default (get (default (dict) (lookup "v1" "Node" "" "")) "items") .nodes -}}
+{{- $image := default "" .image -}}
+{{- $gone := 0 -}}
+{{- range $node := default (list) $nodes -}}
+  {{- $without := false -}}
+  {{- range $cond := default (list) (dig "status" "conditions" (list) $node) -}}
+    {{- if and (eq (toString $cond.type) "Ready") (ne (toString $cond.status) "True") $cond.lastTransitionTime -}}
+      {{- $since := toDate "2006-01-02T15:04:05Z07:00" (toString $cond.lastTransitionTime) -}}
+      {{- if ge (sub (now | unixEpoch) ($since | unixEpoch)) 300 -}}{{- $without = true -}}{{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if $image -}}
+    {{- $names := list -}}
+    {{- range $entry := default (list) (dig "status" "images" (list) $node) -}}
+      {{- $names = concat $names (default (list) $entry.names) -}}
+    {{- end -}}
+    {{- if not (has $image $names) -}}{{- $without = true -}}{{- end -}}
+  {{- end -}}
+  {{- if $without -}}{{- $gone = add1 $gone -}}{{- end -}}
+{{- end -}}
+{{- $gone -}}
+{{- end -}}
+
+
+{{/*
 #1281 — an agent given the EXTERNAL control-plane URL (an off-cluster
 appliance) verifies it against the certificate its supervisor pinned, in
 place of the SPATIUM_INSECURE_SKIP_TLS_VERIFY=1 these pods used to set. That
@@ -125,15 +162,19 @@ longer than the ~2 minutes that left, so a restarted container was killed
 before named was up, every time, and never came back. Same check as
 liveness, so a daemon that never listens is still restarted, once the budget
 (periodSeconds x failureThreshold, 60 min by default) is spent.
+#5968 — the defaults are merged under ``dns.startupProbe`` (and the readiness
+probe's under ``dns.readinessProbe``), so a value that is set is rendered as
+written, as the umbrella chart does: ``default`` would replace a 0.
 */}}
 {{- define "spatiumddi-appliance.dnsStartupProbe" -}}
-{{- $p := (.Values.dns | default dict).startupProbe | default dict -}}
+{{- $p := mergeOverwrite (dict "initialDelaySeconds" 5 "periodSeconds" 10 "failureThreshold" 360 "timeoutSeconds" 5) (deepCopy ((.Values.dns | default dict).startupProbe | default dict)) -}}
 startupProbe:
   exec:
     command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready startup; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
-  periodSeconds: {{ $p.periodSeconds | default 10 }}
-  failureThreshold: {{ $p.failureThreshold | default 360 }}
-  timeoutSeconds: {{ $p.timeoutSeconds | default 5 }}
+  initialDelaySeconds: {{ $p.initialDelaySeconds }}
+  periodSeconds: {{ $p.periodSeconds }}
+  failureThreshold: {{ $p.failureThreshold }}
+  timeoutSeconds: {{ $p.timeoutSeconds }}
 {{- end -}}
 
 {{/*
@@ -144,14 +185,14 @@ apply (BIND9: once named also serves its RPZ policy zones), AND a correct
 reply from the daemon, read from dig's status line (dig exits 0 on SERVFAIL).
 */}}
 {{- define "spatiumddi-appliance.dnsReadinessProbe" -}}
-{{- $p := (.Values.dns | default dict).readinessProbe | default dict -}}
+{{- $p := mergeOverwrite (dict "initialDelaySeconds" 5 "periodSeconds" 10 "failureThreshold" 3 "timeoutSeconds" 5) (deepCopy ((.Values.dns | default dict).readinessProbe | default dict)) -}}
 readinessProbe:
   exec:
     command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready ready; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
-  initialDelaySeconds: {{ $p.initialDelaySeconds | default 5 }}
-  periodSeconds: {{ $p.periodSeconds | default 10 }}
-  failureThreshold: {{ $p.failureThreshold | default 3 }}
-  timeoutSeconds: {{ $p.timeoutSeconds | default 5 }}
+  initialDelaySeconds: {{ $p.initialDelaySeconds }}
+  periodSeconds: {{ $p.periodSeconds }}
+  failureThreshold: {{ $p.failureThreshold }}
+  timeoutSeconds: {{ $p.timeoutSeconds }}
 {{- end -}}
 
 {{/*

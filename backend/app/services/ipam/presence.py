@@ -9,13 +9,28 @@ lifetime after the device leaves. ``present`` is true only when the MAC has an
 *active, unexpired* lease **and** the freshest activity signal for it is within
 ``window_seconds``. The signals, freshest wins:
 
-* ``dhcp``  — the lease's own ``last_seen_at`` (agent / pull report) and a
-  ``dhcp`` stamp on an IPAM row;
+* ``dhcp``  — the lease's own ``last_seen_at`` and a ``dhcp`` stamp on an IPAM
+  row. That is the client's last grant or renewal, not the last report: a
+  lease a Kea agent re-sends unchanged does not move it (#6144), and nor does a
+  poll of a Windows lease whose expiry stayed the same (#6155);
 * ``arp`` / ``ping`` / ``snmp`` — ``IPAddress.last_seen_at`` /
   ``last_seen_method`` for an address carrying the MAC, and ``ip_mac_history``
   sightings (``l2_sniff`` -> ``arp``, ``sweep`` -> ``ping``).
 
-``manual`` stamps are an operator's edit, not activity, and are ignored.
+``manual`` stamps are an operator's edit, not activity, and are ignored. So are
+``ip_mac_history`` rows no path has seen on the network, only written: an
+``ipam`` edit, a ``dhcp_static`` reservation or the ``unifi`` / ``proxmox`` mirrors.
+
+An address's own stamp says that something answered at that address, not which
+MAC (#6100). It counts for the MAC the address carries now only when it is not
+older than that MAC's first history row there, and no other MAC has been recorded
+on the address since. A MAC with no history row on the address keeps the stamp.
+
+**Unknown (#6155).** A polled lease with no expiry or an unlimited one shows no
+renewals (:mod:`app.services.ipam.renewal_blind`). For a MAC holding one, its
+``dhcp`` stamps prove nothing either way: ``present`` is true if another signal
+(or a lease whose renewals show) is inside the window, else **null** with
+``unknown_reason`` — neither present nor away.
 
 **Permission scoping (non-negotiable #3).** Every row is attributed to a
 subnet and only counted if the caller may ``read`` that subnet; a lease with
@@ -38,7 +53,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import null, or_, select
+from sqlalchemy import exists, null, or_, select
 
 from app.core.mac import canonicalize_mac
 from app.core.permissions import is_effective_superadmin, user_has_permission
@@ -47,6 +62,7 @@ from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer
 from app.models.ipam import IPAddress, IpMacHistory, IPSpace, Subnet
 from app.models.settings import PlatformSettings
 from app.services.ipam.new_device import is_locally_administered
+from app.services.ipam.renewal_blind import lease_unknown_reason
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -80,11 +96,19 @@ class PresenceResult:
     leases: list[LeaseHit] = field(default_factory=list)
     last_seen_at: datetime | None = None
     source: str | None = None
+    # #6155 — the freshest signal that says something about presence, and why
+    # a lease's own stamp does not.
+    proof_at: datetime | None = None
+    unknown_reason: str | None = None
 
-    def observe(self, at: datetime | None, source: str) -> None:
-        if at is not None and (self.last_seen_at is None or at > self.last_seen_at):
+    def observe(self, at: datetime | None, source: str, *, proof: bool = True) -> None:
+        if at is None:
+            return
+        if self.last_seen_at is None or at > self.last_seen_at:
             self.last_seen_at = at
             self.source = source
+        if proof and (self.proof_at is None or at > self.proof_at):
+            self.proof_at = at
 
 
 def _ip_str(value: object) -> str:
@@ -110,7 +134,7 @@ async def lookup_presence(
     window_seconds: int = DEFAULT_WINDOW_SECONDS,
     *,
     now: datetime | None = None,
-) -> list[tuple[PresenceResult, bool, int | None]]:
+) -> list[tuple[PresenceResult, bool | None, int | None]]:
     """Resolve ``macs`` (already canonical + unique) to presence rows.
 
     Returns ``(result, present, freshness_s)`` per MAC, in input order.
@@ -172,19 +196,46 @@ async def lookup_presence(
                 polled=is_agentless(driver),
             )
         )
-        res.observe(lease.last_seen_at, "dhcp")
+        reason = lease_unknown_reason(driver, lease.expires_at)
+        res.unknown_reason = res.unknown_reason or reason
+        res.observe(lease.last_seen_at, "dhcp", proof=reason is None)
 
-    # ── IPAM addresses carrying the MAC.
+    # ── IPAM addresses carrying the MAC. The stamp stays on the address when
+    # its MAC changes, so the history says whether it can be this MAC's (#6100).
+    given_at = (
+        select(IpMacHistory.first_seen)
+        .where(
+            IpMacHistory.ip_address_id == IPAddress.id,
+            IpMacHistory.mac_address == IPAddress.mac_address,
+        )
+        .correlate(IPAddress)
+        .scalar_subquery()
+    )
+    another_since = (
+        exists()
+        .where(
+            IpMacHistory.ip_address_id == IPAddress.id,
+            IpMacHistory.mac_address != IPAddress.mac_address,
+            IpMacHistory.last_seen > IPAddress.last_seen_at,
+        )
+        .correlate(IPAddress)
+    )
     addr_stmt = (
         select(IPAddress.mac_address, IPAddress.last_seen_at, IPAddress.last_seen_method)
         .add_columns(IPAddress.subnet_id)
         .join(Subnet, Subnet.id == IPAddress.subnet_id)
         .join(IPSpace, IPSpace.id == Subnet.space_id)
-        .where(IPAddress.mac_address.in_(macs), IPAddress.last_seen_at.is_not(None))
+        .where(
+            IPAddress.mac_address.in_(macs),
+            IPAddress.last_seen_at.is_not(None),
+            or_(given_at.is_(None), IPAddress.last_seen_at >= given_at),
+            ~another_since,
+        )
     )
     for mac, seen, method, subnet_id in (await db.execute(addr_stmt)).all():
         if method in _ADDRESS_METHODS and can_read(subnet_id):
-            results[str(mac).lower()].observe(seen, method)
+            res = results[str(mac).lower()]
+            res.observe(seen, method, proof=method != "dhcp" or res.unknown_reason is None)
 
     # ── ip_mac_history sightings.
     hist_stmt = (
@@ -198,7 +249,8 @@ async def lookup_presence(
     for mac, seen, source, subnet_id in (await db.execute(hist_stmt)).all():
         signal = _HISTORY_SOURCE.get(source)
         if signal is not None and can_read(subnet_id):
-            results[str(mac).lower()].observe(seen, signal)
+            res = results[str(mac).lower()]
+            res.observe(seen, signal, proof=signal != "dhcp" or res.unknown_reason is None)
 
     # Windows DHCP (agentless) leases arrive by polling, so their state can lag
     # by one poll interval; say so rather than let a consumer assume real time.
@@ -208,11 +260,13 @@ async def lookup_presence(
         poll_s = max(10, ps.dhcp_pull_leases_interval_seconds) if ps is not None else None
 
     cutoff = now - timedelta(seconds=window_seconds)
-    out: list[tuple[PresenceResult, bool, int | None]] = []
+    out: list[tuple[PresenceResult, bool | None, int | None]] = []
     for m in macs:
         r = results[m]
         r.leases.sort(key=lambda h: h.last_seen_at, reverse=True)
-        present = bool(r.leases) and r.last_seen_at is not None and r.last_seen_at >= cutoff
+        present: bool | None = bool(r.leases) and r.proof_at is not None and r.proof_at >= cutoff
+        if not present and r.unknown_reason is not None:
+            present = None
         out.append((r, present, poll_s if any(h.polled for h in r.leases) else None))
     return out
 
@@ -257,7 +311,13 @@ class PresenceLease(BaseModel):
 
 class PresenceItem(BaseModel):
     mac: str = Field(description="Canonical lowercase colon form.")
-    present: bool
+    present: bool | None = Field(
+        description=(
+            "Null when it cannot be told: the lease shows no renewals and nothing "
+            "else saw the device inside the window. See unknown_reason."
+        )
+    )
+    unknown_reason: str | None = Field(description="Why present is null; else null.")
     randomized: bool = Field(
         description="Locally-administered bit set: a privacy-randomised MAC that may rotate."
     )
@@ -282,11 +342,12 @@ class PresenceResponse(BaseModel):
     items: list[PresenceItem]
 
 
-def build_item(r: PresenceResult, present: bool, freshness_s: int | None) -> PresenceItem:
+def build_item(r: PresenceResult, present: bool | None, freshness_s: int | None) -> PresenceItem:
     top = r.leases[0] if r.leases else None
     return PresenceItem(
         mac=r.mac,
         present=present,
+        unknown_reason=r.unknown_reason if present is None else None,
         randomized=r.randomized,
         ip=top.ip if top else None,
         hostname=top.hostname if top else None,

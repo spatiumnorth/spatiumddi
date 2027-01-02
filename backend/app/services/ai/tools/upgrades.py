@@ -138,9 +138,10 @@ async def find_upgrade_runs(
 ) -> dict[str, Any]:
     if (err := _superadmin_gate(user)) is not None:
         return err
-    rows = await orchestrator.list_recent_runs(db, limit=args.limit)
+    # A state is looked for in the newest 100 runs, not in the ``limit`` newest.
+    rows = await orchestrator.list_recent_runs(db, limit=100 if args.state else args.limit)
     if args.state:
-        rows = [r for r in rows if r.state == args.state]
+        rows = [r for r in rows if r.state == args.state][: args.limit]
     return {
         "runs": [
             {

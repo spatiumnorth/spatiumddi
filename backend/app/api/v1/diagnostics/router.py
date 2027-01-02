@@ -21,6 +21,8 @@ from app.api.deps import DB, SuperAdmin
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.diagnostics import InternalError, InternalErrorOccurrence
+from app.services import secrets_health
+from app.services.api_token_scopes import token_write
 from app.services.dns_names_report import scan_name_conformance
 from app.services.encrypted_health import undecryptable_secrets
 
@@ -251,6 +253,7 @@ def _audit_error(
         resource_display=f"{row.exception_class} ({row.fingerprint[:12]})",
         user_id=user.id,
         user_display_name=user.username,
+        auth_source=user.auth_source,
         result="success",
         new_value={
             "fingerprint": row.fingerprint,
@@ -384,6 +387,22 @@ class UndecryptableColumn(BaseModel):
 class UndecryptableSecretsReport(BaseModel):
     ok: bool
     columns: list[UndecryptableColumn]
+
+
+@router.get("/secrets-health", response_model=secrets_health.SecretsHealth)
+async def secrets_health_report(db: DB, current_user: SuperAdmin) -> secrets_health.SecretsHealth:
+    """Which stored secrets cannot be read, by name, from the last check
+    (#7259). Runs one only when none is stored. Never a value."""
+    return await secrets_health.current(db)
+
+
+@router.post("/secrets-health/check", response_model=secrets_health.SecretsHealth)
+@token_write("Runs the check and replaces its stored result.")
+async def secrets_health_check_now(
+    db: DB, current_user: SuperAdmin
+) -> secrets_health.SecretsHealth:
+    """Run the check now and keep its result (#7259)."""
+    return await secrets_health.run_check(db)
 
 
 @router.get("/undecryptable-secrets", response_model=UndecryptableSecretsReport)

@@ -83,6 +83,11 @@ const TARGET: AuditForwardTarget = {
   dns_query_sample_percent: 100,
   log_stream_dropped_total: 0,
   log_stream_last_drop_at: null,
+  delivery_state: "not_tried",
+  last_success_at: null,
+  last_failure_at: null,
+  failing_since: null,
+  last_error: null,
   created_at: "2026-10-01T00:00:00Z",
   modified_at: "2026-10-01T00:00:00Z",
 };
@@ -215,6 +220,74 @@ describe("SMTP password in the target form (#3927)", () => {
   });
 });
 
+describe("Email target CA certificate", () => {
+  const SMTP = {
+    ...TARGET,
+    kind: "smtp",
+    url_set: false,
+    auth_header_set: false,
+    smtp_host: "smtp.example.test",
+    smtp_security: "starttls",
+    smtp_username: "u",
+    smtp_password_set: true,
+    smtp_from_address: "a@example.test",
+    smtp_to_addresses: ["b@example.test"],
+  };
+  const CA = /BEGIN CERTIFICATE/;
+
+  async function open(over: Partial<AuditForwardTarget> = {}) {
+    const row = { ...SMTP, ...over } as AuditForwardTarget;
+    api.list.mockResolvedValue([row]);
+    api.update.mockReset();
+    api.update.mockResolvedValue(row);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AuditForwardTargets isSuperadmin />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("collector");
+    fireEvent.click(screen.getByTitle("Edit"));
+    await screen.findByDisplayValue("smtp.example.test");
+  }
+
+  it("is offered for STARTTLS and SSL, not for plain SMTP", async () => {
+    await open();
+    expect(screen.getByPlaceholderText(CA)).toBeTruthy();
+    const security = screen.getByDisplayValue("STARTTLS (587)");
+    fireEvent.change(security, { target: { value: "ssl" } });
+    expect(screen.getByPlaceholderText(CA)).toBeTruthy();
+    fireEvent.change(security, { target: { value: "none" } });
+    expect(screen.queryByPlaceholderText(CA)).toBeNull();
+  });
+
+  it("asks for the password again and sends both", async () => {
+    await open();
+    fireEvent.change(screen.getByPlaceholderText(CA), {
+      target: { value: "PEM" },
+    });
+    expect(screen.getByText(/after changing the CA certificate/)).toBeTruthy();
+    const password = screen.getByPlaceholderText(
+      "re-enter after the CA change",
+    ) as HTMLInputElement;
+    expect(password.required).toBe(true);
+    fireEvent.change(password, { target: { value: "pw" } });
+    await act(async () => {
+      fireEvent.click(screen.getByText("Save"));
+    });
+    const body = api.update.mock.calls[0][1] as Record<string, unknown>;
+    expect(body).toEqual({ ca_cert_pem: "PEM", smtp_password: "pw" });
+  });
+
+  it("does not ask when the stored CA is left alone", async () => {
+    await open({ ca_cert_pem: "PEM" });
+    expect(screen.getByDisplayValue("PEM")).toBeTruthy();
+    expect(screen.queryByText(/Re-enter/)).toBeNull();
+  });
+});
+
 describe("Edit saves only what changed (#3926)", () => {
   it("reads the target fresh and does not put back another client's change", async () => {
     api.list.mockResolvedValue([TARGET]);
@@ -240,6 +313,21 @@ describe("Edit saves only what changed (#3926)", () => {
       fireEvent.click(screen.getByText("Save"));
     });
     expect(api.update).toHaveBeenCalledWith("t1", { enabled: false });
+  });
+
+  it("reads the failure notice again after a save (#6036)", async () => {
+    await openEdit();
+    const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    fireEvent.change(screen.getByDisplayValue("collector"), {
+      target: { value: "collector2" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByText("Save"));
+    });
+    expect(invalidate).toHaveBeenCalledWith({
+      queryKey: ["forwarding-failing"],
+    });
+    invalidate.mockRestore();
   });
 
   it("sends nothing when nothing changed", async () => {

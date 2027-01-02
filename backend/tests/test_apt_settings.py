@@ -27,7 +27,9 @@ from app.services.appliance.apt import (
     unattended_block,
 )
 
-pytestmark = pytest.mark.asyncio
+# The step-up in front of host settings is covered by
+# test_host_settings_confirmation.py.
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("host_change_confirmed")]
 
 
 async def _superadmin(db: AsyncSession) -> tuple[User, str]:

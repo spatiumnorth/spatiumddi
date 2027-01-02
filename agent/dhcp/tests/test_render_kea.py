@@ -257,9 +257,12 @@ def test_render_wire_shape_subnet_and_dynamic_pool(wire_bundle: dict) -> None:
     assert subs[0]["subnet"] == "10.20.0.0/21"
     # id is a stable positive int derived from the CIDR
     assert isinstance(subs[0]["id"], int) and subs[0]["id"] > 0
-    # Only the dynamic pool makes it through — excluded pools are
-    # IPAM-level and must not become Kea lease pools.
-    assert subs[0]["pools"] == [{"pool": "10.20.0.10 - 10.20.7.254"}]
+    # Excluded pools never become Kea lease pools, and the one inside the
+    # dynamic pool is cut out of it (#6198).
+    assert subs[0]["pools"] == [
+        {"pool": "10.20.0.10 - 10.20.0.99"},
+        {"pool": "10.20.0.111 - 10.20.7.254"},
+    ]
 
 
 def test_render_wire_shape_reservation_from_statics(wire_bundle: dict) -> None:
@@ -281,7 +284,9 @@ def test_reservation_omits_client_id_when_absent(wire_bundle: dict) -> None:
 
 
 def test_reservation_emits_client_id_when_present(wire_bundle: dict) -> None:
-    # A present client-id must still round-trip through the wire ScopeDef path.
+    # A present client-id must still round-trip through the wire ScopeDef path,
+    # for a reservation without a MAC (#6199: Kea takes one identifier).
+    wire_bundle["scopes"][0]["statics"][0]["mac_address"] = None
     wire_bundle["scopes"][0]["statics"][0]["client_id"] = "01:aa:bb:cc:dd"
     out = render(wire_bundle)
     resv = out["Dhcp4"]["subnet4"][0]["reservations"]
@@ -599,6 +604,32 @@ def test_v6_separate_socket_and_lease_paths(wire_bundle_v6: dict) -> None:
     assert out["Dhcp6"]["control-socket"]["socket-name"] == "/run/kea/kea6-ctrl-socket"
     assert out["Dhcp4"]["lease-database"]["name"] == "/var/lib/kea/kea-leases4.csv"
     assert out["Dhcp6"]["lease-database"]["name"] == "/var/lib/kea/kea-leases6.csv"
+
+
+@pytest.mark.parametrize("interfaces", [["*"], ["eth0"]])
+def test_dhcp6_retries_a_socket_that_did_not_open(
+    wire_bundle_v6: dict, interfaces: list[str]
+) -> None:
+    """#6330 — kea-dhcp6 binds the link-local address, which the kernel refuses
+    while duplicate address detection runs. Kea tries once unless told to
+    retry, so a fresh container answered no directly attached client."""
+    wire_bundle_v6["server"] = {"interfaces": interfaces}
+    ic = render(wire_bundle_v6, v6_unicast=[("eth0", "fd00::2")])["Dhcp6"][
+        "interfaces-config"
+    ]
+    assert ic["service-sockets-max-retries"] == 5
+    assert ic["service-sockets-retry-wait-time"] == 2000
+    # Exhausted retries must leave the daemon serving what did open.
+    assert "service-sockets-require-all" not in ic
+
+
+def test_dhcp6_socket_retry_leaves_dhcp4_and_the_idle_skeleton_alone(
+    wire_bundle: dict, wire_bundle_v6: dict
+) -> None:
+    for out in (render(wire_bundle), render(wire_bundle_v6)):
+        assert "service-sockets-max-retries" not in out["Dhcp4"]["interfaces-config"]
+    idle = render(wire_bundle)["Dhcp6"]["interfaces-config"]
+    assert idle == {"interfaces": []}
 
 
 def test_dhcp6_idle_skeleton_always_emitted(wire_bundle: dict) -> None:

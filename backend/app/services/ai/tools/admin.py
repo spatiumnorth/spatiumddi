@@ -202,11 +202,11 @@ async def list_groups(db: AsyncSession, user: User, args: ListGroupsArgs) -> lis
         )
     if args.auth_source:
         stmt = stmt.where(Group.auth_source == args.auth_source.lower())
+    if args.has_role:
+        # Before the limit: a group past the first ``limit`` names counts too.
+        stmt = stmt.where(Group.roles.any(func.lower(Role.name) == args.has_role.lower()))
     stmt = stmt.order_by(Group.name.asc()).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().unique().all()
-    if args.has_role:
-        target = args.has_role.lower()
-        rows = [g for g in rows if any(r.name.lower() == target for r in g.roles)]
     return [
         {
             "id": str(g.id),

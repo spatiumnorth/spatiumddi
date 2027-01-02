@@ -12,33 +12,34 @@ recomputes the current bucket and the previous one on every run and
 upserts, which makes it idempotent, self-healing against late-arriving
 log lines (agents batch and can lag), and safe to run far more often
 than the bucket width — the alternative, a trailing rolling window,
-would produce overlapping rows that nothing could sensibly key on.
+would produce overlapping rows that nothing could sensibly key on. Once
+an hour it also looks for older hours that were not scored whole: see
+``run_aggregation``.
 
 Rows are streamed (server-side cursor, ``yield_per`` batches) ordered by
-client so grouping never holds more than one client's queries in
-memory: a busy resolver can put six figures of
-lines into a single hour, and this runs on the worker alongside
-everything else.
+client, and for one client by name, so the scan never holds more than one
+batch and one name: a busy resolver can put seven figures of lines into a
+single hour, one client can have sent them all, and this runs on the
+worker alongside everything else.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns_threat import DNSClientWindow
 from app.models.logs import DNSQueryLogEntry
-from app.services.dns_threat.beaconing import score_beaconing
-from app.services.dns_threat.dga import score_dga
+from app.services.dns_threat.beaconing import BeaconScan
+from app.services.dns_threat.dga import DGACrop, score_crop
 from app.services.dns_threat.scoring import (
     DEFAULT_BENIGN_PARENTS,
-    extract_features,
+    FeatureScan,
     score_tunneling,
 )
 
@@ -78,17 +79,21 @@ BEACON_ALERTING_SCORE = 85.0
 # wake someone is set correspondingly higher.
 DGA_ALERTING_SCORE = 80.0
 
-# How far back the raw query log is kept (``prune_log_entries``). The
-# backfill sweep can't recover anything older, because the evidence is
-# gone.
+# How far back the raw query log is kept (``prune_log_entries``) unless the
+# operator sets another time. ``run_aggregation`` looks for unfinished hours
+# no further back, because older evidence is gone.
 RAW_LOG_RETENTION_HOURS = 24
 
-# Rows fetched per round trip from the server-side cursor in
-# ``aggregate_window``. Memory is one batch plus one client's rows.
-STREAM_BATCH_ROWS = 2000
+# How far back the newest scored hour may have begun for the scores to be up
+# to date. The rollup comes every 15 minutes and scores the running hour and
+# the one before it, so while it runs this is an hour and a quarter at most.
+# The rest is room for three missed runs.
+UP_TO_DATE_WITHIN = timedelta(hours=2)
 
-# Set after the first backfill sweep of this process. See run_aggregation.
-_backfill_attempted = False
+# Rows fetched per round trip from the server-side cursor in
+# ``aggregate_window``. They are all the rows it holds: what it keeps of a
+# client does not grow with the client's queries (#6978).
+STREAM_BATCH_ROWS = 2000
 
 
 def floor_hour(ts: datetime) -> datetime:
@@ -120,10 +125,18 @@ async def aggregate_window(
             DNSQueryLogEntry.ts < window_end,
             DNSQueryLogEntry.client_ip.is_not(None),
         )
-        # Ordering by client is what lets the grouping below stream:
-        # one client's rows arrive together, so only that client's
-        # queries are ever held in memory.
-        .order_by(DNSQueryLogEntry.client_ip)
+        # One client after the other; of one client one name after the
+        # other, in the order of ``scoring.name_order``; of one name the
+        # queries in the order of time. The database sorts on its disk, and
+        # the scans below hold no more than the name they are at.
+        .order_by(
+            DNSQueryLogEntry.client_ip,
+            func.translate(
+                func.reverse(func.rtrim(func.lower(DNSQueryLogEntry.qname), ".")), ".", "\x01"
+            ).collate("C"),
+            DNSQueryLogEntry.qname.endswith("."),
+            DNSQueryLogEntry.ts,
+        )
         # Without ``yield_per`` an ORM-column select drains the whole
         # cursor into a list (``orm/loading.py`` ``_raw_all_rows``) even
         # under ``db.stream`` — the hour's rows all sat in worker memory
@@ -133,50 +146,46 @@ async def aggregate_window(
     )
 
     written = 0
-    current_ip: str | None = None
-    batch: list[tuple[str | None, str | None, Any]] = []
-    # Arrival times per name, for the beaconing measure. Reset with the
-    # batch so only one client's timings are ever held.
-    timings: dict[str, list[datetime]] = defaultdict(list)
+    current_ip: Any = None
+    crop = DGACrop()
+    beacon = BeaconScan()
+    features = FeatureScan(allowlist=allowlist, on_parent=crop.add)
 
     async def _flush() -> None:
-        nonlocal written, batch, timings
-        if current_ip is None or not batch:
+        nonlocal written, crop, beacon, features
+        if current_ip is None:
             return
-        feats = extract_features(batch, allowlist=allowlist)
+        feats = features.finish()
         verdict = score_tunneling(feats)
-        beacon = score_beaconing(timings)
-        # Scores off the parent map ``extract_features`` already built,
-        # so no second walk over the client's rows.
-        dga = score_dga(feats.parent_labels)
         await _upsert(
             db,
-            client_ip=current_ip,
+            client_ip=str(current_ip),
             window_start=window_start,
             window_end=window_end,
             feats=feats,
             score=verdict.score,
             signals=verdict.signals_json(),
-            beacon=beacon,
-            dga=dga,
+            beacon=beacon.verdict(),
+            dga=score_crop(crop),
         )
         written += 1
-        batch = []
-        timings = defaultdict(list)
+        crop = DGACrop()
+        beacon = BeaconScan()
+        features = FeatureScan(allowlist=allowlist, on_parent=crop.add)
 
     result = await db.stream(stmt)
-    async for client_ip, qname, qtype, server_id, ts in result:
-        ip = str(client_ip)
-        if ip != current_ip:
-            await _flush()
-            current_ip = ip
-        batch.append((qname, qtype, server_id))
-        if qname and ts is not None:
-            # Allowlisted names are deliberately INCLUDED here, unlike
-            # the tunneling ratios: a beacon to a CDN-hosted callback is
-            # still a beacon, and the qname in the evidence is what lets
-            # an operator judge it.
-            timings[qname.lower()].append(ts)
+    async for rows in result.partitions():
+        for client_ip, qname, qtype, server_id, ts in rows:
+            if client_ip != current_ip:
+                await _flush()
+                current_ip = client_ip
+            features.add(qname, qtype, server_id)
+            if qname:
+                # Allowlisted names are deliberately INCLUDED here, unlike
+                # the tunneling ratios: a beacon to a CDN-hosted callback is
+                # still a beacon, and the qname in the evidence is what lets
+                # an operator judge it.
+                beacon.add(qname.lower(), ts)
     await _flush()
 
     await db.commit()
@@ -235,92 +244,137 @@ async def _upsert(
     )
 
 
+async def _unfinished_hours(
+    db: AsyncSession, *, oldest: datetime, before: datetime
+) -> list[datetime]:
+    """The hours of which the query log has more than was scored, oldest first.
+
+    That an hour has rows does not say that it was scored whole: the rollup may
+    have stopped while the hour was running, or lines of it came in later. The
+    numbers say it, because ``query_count`` counts every line that was read.
+
+    An hour with fewer lines than were counted is one the log has only a part
+    of left. Its rows know more than the log does, so it is not in the list.
+    """
+    logged = (
+        select(
+            func.date_trunc("hour", DNSQueryLogEntry.ts, "UTC").label("hour"),
+            func.count().label("queries"),
+        )
+        .where(
+            DNSQueryLogEntry.ts >= oldest,
+            DNSQueryLogEntry.ts < before,
+            DNSQueryLogEntry.client_ip.is_not(None),
+        )
+        .group_by("hour")
+        .subquery()
+    )
+    scored = (
+        select(
+            DNSClientWindow.window_start.label("hour"),
+            func.sum(DNSClientWindow.query_count).label("queries"),
+        )
+        .where(DNSClientWindow.window_start >= oldest, DNSClientWindow.window_start < before)
+        .group_by("hour")
+        .subquery()
+    )
+    unfinished = (
+        select(logged.c.hour)
+        .outerjoin(scored, scored.c.hour == logged.c.hour)
+        .where(logged.c.queries > func.coalesce(scored.c.queries, 0))
+        .order_by(logged.c.hour)
+    )
+    return list((await db.execute(unfinished)).scalars().all())
+
+
 async def run_aggregation(
     db: AsyncSession,
     *,
     now: datetime | None = None,
     allowlist: frozenset[str] | set[str] = DEFAULT_BENIGN_PARENTS,
 ) -> dict[str, int]:
-    """Recompute the current and previous hourly buckets, then prune.
+    """Recompute the previous and the current hourly bucket, then prune.
 
     Two buckets rather than one because agents batch their log shipping:
     a line generated at 10:59 can arrive at 11:02, after the 10:00
     bucket was first computed. Recomputing the previous hour picks it
-    up. Anything later than that is lost to the rollup, which is an
-    acceptable trade against unbounded recomputation.
+    up.
+
+    As long as the running hour has no score, a run also finishes the older
+    hours (#7148): those that passed while nobody scored, the one in which the
+    scoring stopped, and those of which lines came in hours later (an agent
+    sends what it could not deliver once it can). That is the first run of an
+    hour, or every run while nobody asks anything. Counting a day of a busy
+    log takes seconds, but reading one hour of it takes up to a minute, so only
+    an hour with lines that were not counted is read again.
+
+    Oldest hour first and the running hour last, each committed by itself.
+    The newest hour with a score therefore says how far the scoring has come,
+    and after a run that was cut short the next one looks back again.
     """
     now = now or datetime.now(UTC)
     current = floor_hour(now)
     previous = current - timedelta(hours=1)
 
-    rows_current = await aggregate_window(db, window_start=current, allowlist=allowlist)
-    rows_previous = await aggregate_window(db, window_start=previous, allowlist=allowlist)
+    hours = [previous, current]
+    if await newest_scored_hour(db) != current:
+        oldest = current - timedelta(hours=RAW_LOG_RETENTION_HOURS - 1)
+        hours = await _unfinished_hours(db, oldest=oldest, before=previous) + hours
 
-    # Backfill. A worker outage longer than two hours (a node drain
-    # during a rolling upgrade, an OOM, a Celery/Redis blip) would
-    # otherwise leave a permanent hole: the raw rows are still on disk
-    # for 24 h but nothing ever looks that far back, and then they are
-    # pruned. Bounded by the raw-log retention and skipped where a
-    # bucket already has rows, so the steady-state cost is one indexed
-    # query per tick.
-    backfilled = 0
-    # Once per process, not every tick. The gap this recovers from is a
-    # worker/beat outage — which means a process restart, so the first
-    # tick after coming back is exactly when it matters. Running it on
-    # every tick instead re-scanned every legitimately-quiet hour
-    # forever, because a bucket with no clients never gets a row and so
-    # can never become "covered".
-    global _backfill_attempted
-    if _backfill_attempted:
-        cutoff = now - timedelta(days=WINDOW_RETENTION_DAYS)
-        pruned = await db.execute(
-            delete(DNSClientWindow).where(DNSClientWindow.window_start < cutoff)
-        )
-        await db.commit()
-        return {
-            "windows_current": rows_current,
-            "windows_previous": rows_previous,
-            "backfilled": 0,
-            "pruned": pruned.rowcount or 0,
-        }
-    _backfill_attempted = True
-    covered = set(
-        (
-            await db.execute(
-                select(DNSClientWindow.window_start)
-                .where(
-                    DNSClientWindow.window_start >= now - timedelta(hours=RAW_LOG_RETENTION_HOURS)
-                )
-                .distinct()
+    written: dict[datetime, int] = {}
+    failure: Exception | None = None
+    for hour in hours:
+        try:
+            written[hour] = await aggregate_window(db, window_start=hour, allowlist=allowlist)
+        except Exception as exc:  # noqa: BLE001 — raised below, after the hours that can be scored
+            await db.rollback()
+            failure = failure or exc
+            logger.warning(
+                "dns_threat_bucket_failed", bucket=hour.isoformat(), error=type(exc).__name__
             )
-        )
-        .scalars()
-        .all()
-    )
-    for back in range(2, RAW_LOG_RETENTION_HOURS):
-        bucket = current - timedelta(hours=back)
-        if bucket in covered:
             continue
-        written = await aggregate_window(db, window_start=bucket, allowlist=allowlist)
-        if written:
-            backfilled += written
+        if hour < previous:
             logger.info(
                 "dns_threat_backfilled_bucket",
-                bucket=bucket.isoformat(),
-                clients=written,
-                note="gap recovered from raw query log — worker was likely down",
+                bucket=hour.isoformat(),
+                clients=written[hour],
+                note="the query log had more of this hour than was scored",
             )
 
     cutoff = now - timedelta(days=WINDOW_RETENTION_DAYS)
     pruned = await db.execute(delete(DNSClientWindow).where(DNSClientWindow.window_start < cutoff))
     await db.commit()
+    if failure is not None:
+        raise failure
 
     return {
-        "windows_current": rows_current,
-        "windows_previous": rows_previous,
-        "backfilled": backfilled,
+        "windows_current": written[current],
+        "windows_previous": written[previous],
+        "backfilled": sum(n for hour, n in written.items() if hour < previous),
         "pruned": pruned.rowcount or 0,
     }
+
+
+async def newest_scored_hour(db: AsyncSession) -> datetime | None:
+    """Start of the newest hour that has a score, or None without any score.
+
+    An hour that nobody scored has no row, so the rows of a period cannot
+    show that its last hours are missing (#7104). This asks for the whole
+    install and leaves no client out: a mute hides what a client did, not
+    that its hour was scored.
+
+    The start and not the end, because the running hour is scored while it
+    goes on. Only what came before its start has been looked at for sure.
+    """
+    newest = select(DNSClientWindow.window_start).order_by(DNSClientWindow.window_start.desc())
+    return (await db.execute(newest.limit(1))).scalar_one_or_none()
+
+
+def is_up_to_date(scored_until: datetime | None, *, now: datetime | None = None) -> bool:
+    """Whether ``newest_scored_hour`` is as new as it is while the rollup runs."""
+    if scored_until is None:
+        return False
+    return (now or datetime.now(UTC)) - scored_until <= UP_TO_DATE_WITHIN
 
 
 async def compute_threat_summary(
@@ -387,6 +441,7 @@ async def compute_threat_summary(
             .limit(1)
         )
     ).scalar_one_or_none()
+    scored_until = await newest_scored_hour(db)
     return {
         "windows_scored": totals.windows or 0,
         "clients_seen": totals.clients or 0,
@@ -400,4 +455,7 @@ async def compute_threat_summary(
         # surface — an idle feature rendering as an all-clear is the
         # failure this whole feature exists to avoid.
         "has_data": (totals.windows or 0) > 0,
+        # Nor may "no threats" stand for hours that nobody has scored.
+        "scored_until": scored_until,
+        "up_to_date": is_up_to_date(scored_until),
     }

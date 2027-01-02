@@ -29,8 +29,8 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 cd "$tmp"
-curl -fsSL -o "$tarball" "${base}/${tarball}"
-curl -fsSL -o CHECKSUMS "${base}/CHECKSUMS"
+curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o "$tarball" "${base}/${tarball}"
+curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -o CHECKSUMS "${base}/CHECKSUMS"
 grep -E " ${tarball}\$" CHECKSUMS | sha256sum -c -
 tar -xzf "$tarball" kubeconform
 install -m 0755 kubeconform "${BIN_DIR}/kubeconform"

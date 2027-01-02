@@ -60,8 +60,10 @@ async def _run_sweep() -> dict[str, Any]:
             errors: list[str] = []
 
             for node_id in node_ids:
-                node = await db.get(ProxmoxNode, node_id)
-                if node is None:
+                # Read again (#7610): the ones before it may have taken a while,
+                # and it may be switched off or point somewhere else by now.
+                node = await db.get(ProxmoxNode, node_id, populate_existing=True)
+                if node is None or not node.enabled:
                     continue
                 if node.last_synced_at is not None:
                     elapsed = now - node.last_synced_at

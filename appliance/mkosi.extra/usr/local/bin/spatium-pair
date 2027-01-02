@@ -35,6 +35,7 @@ fi
 
 ROLE_CONFIG=/etc/spatiumddi/role-config
 ENV_FILE=/etc/spatiumddi/.env
+STATE_CONFIG=/var/lib/spatium-state/spatium-config.yaml
 
 # Strict appliance-only gate — the role-config file is the marker.
 if [ ! -f "$ROLE_CONFIG" ]; then
@@ -43,9 +44,15 @@ if [ ! -f "$ROLE_CONFIG" ]; then
     exit 1
 fi
 
-# Load + check ROLE.
-# shellcheck disable=SC1090
-. "$ROLE_CONFIG"
+# Take one key out of a KEY=value file: last line wins, one layer of quotes
+# removed. Never source these files. They hold what somebody typed, and the
+# shell would run it (#554, the same rule as spatiumddi-firstboot's _rc_get).
+_get() {
+    sed -n "s/^$1=//p" "$2" 2>/dev/null | tail -n1 \
+        | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/"
+}
+
+ROLE=$(_get ROLE "$ROLE_CONFIG")
 case "${ROLE:-}" in
     appliance|application) ;;
     *)
@@ -67,26 +74,54 @@ if [ "${1:-}" = "--reset" ]; then
     RESET_IDENTITY=1
 fi
 
-# Whiptail wizard: current URL + code shown as the defaults so the
-# operator can fix a typo without re-typing the whole thing.
-NEW_URL=$(whiptail --title "Control plane URL" \
-    --inputbox "Where does this Appliance pair against?\n\nFormat: https://<control-plane-host>/" \
-    14 78 "${CONTROL_PLANE_URL:-https://}" 3>&1 1>&2 2>&3) || exit 1
+# Whiptail wizard: the current URL is the default so the operator can fix a
+# typo without re-typing the whole thing. .env comes first: it is what the
+# supervisor uses, and on a box paired before #6827 role-config went back to
+# the installer's URL at every boot.
+URL_DEFAULT=$(_get CONTROL_PLANE_URL "$ENV_FILE")
+[ -n "$URL_DEFAULT" ] || URL_DEFAULT=$(_get CONTROL_PLANE_URL "$ROLE_CONFIG")
 
-if [ -z "$NEW_URL" ] || [ "$NEW_URL" = "https://" ]; then
-    echo "spatium-pair: control-plane URL is required" >&2
-    exit 1
-fi
+while true; do
+    NEW_URL=$(whiptail --title "Control plane URL" \
+        --inputbox "Where does this Appliance pair against?\n\nFormat: https://<control-plane-host>/" \
+        14 78 -- "${URL_DEFAULT:-https://}" 3>&1 1>&2 2>&3) || exit 1
+    NEW_URL="${NEW_URL#"${NEW_URL%%[![:space:]]*}"}"
+    NEW_URL="${NEW_URL%"${NEW_URL##*[![:space:]]}"}"
+    URL_DEFAULT="$NEW_URL"
+
+    # The installer's own URL rule. Exit 0 = fine (a text is advice), 2 =
+    # refused with the reason, anything else = the check did not run. Only a
+    # URL that passed is written: three files get it, unquoted in two.
+    URL_MSG=$(spatium-preseed-parse --check-field control_plane_url "$NEW_URL" 2>/dev/null)
+    case $? in
+        0) ;;
+        2)
+            whiptail --msgbox "$URL_MSG" 10 72 || true
+            continue
+            ;;
+        *)
+            echo "spatium-pair: the control-plane URL could not be checked; nothing was changed" >&2
+            exit 1
+            ;;
+    esac
+    if [ -n "$URL_MSG" ] && ! whiptail --defaultno \
+            --yesno "$URL_MSG\n\nUse $NEW_URL anyway?" 13 72; then
+        continue
+    fi
+    break
+done
 
 while true; do
     NEW_CODE=$(whiptail --title "Pairing code" \
-        --inputbox "Paste the 8-digit pairing code minted at\n\n  $NEW_URL/appliance → Fleet → Pairing codes → New pairing code\n\nSingle-use ephemeral codes expire after the duration set at\nmint time (default 15 min)." \
+        --inputbox "Enter the 8-digit pairing code minted at\n\n  ${NEW_URL%/}/appliance → Fleet → Pairing codes → New pairing code\n\nSingle-use ephemeral codes expire after the duration set at\nmint time (default 15 min)." \
         16 78 "" 3>&1 1>&2 2>&3) || exit 1
-    NEW_CODE=$(echo "$NEW_CODE" | tr -d '[:space:]')
+    # Fleet shows and copies a code as 1234-5678, so only the digits count,
+    # as in the installer (#6826).
+    NEW_CODE=$(printf '%s' "$NEW_CODE" | tr -cd '0-9')
     if [[ "$NEW_CODE" =~ ^[0-9]{8}$ ]]; then
         break
     fi
-    whiptail --msgbox "Pairing code must be exactly 8 decimal digits.\n\nGot: $NEW_CODE" 10 60 || true
+    whiptail --msgbox "Pairing code must be 8 decimal digits (dashes / spaces accepted as separators).\n\nGot after strip: $NEW_CODE" 10 60 || true
 done
 
 # Confirm before writing — visualise the role-config we're about to
@@ -98,7 +133,7 @@ if [ "$RESET_IDENTITY" -eq 1 ]; then
     SUMMARY+="--reset is set — the supervisor's existing Ed25519 keypair\n"
     SUMMARY+="+ appliance_id + session token will be wiped.\n\n"
 fi
-SUMMARY+="The supervisor container will restart and claim the new code.\n\n"
+SUMMARY+="The supervisor container will restart and present the new code.\n\n"
 SUMMARY+="Proceed?"
 whiptail --yesno "$SUMMARY" 18 76 || {
     echo "spatium-pair: cancelled"
@@ -107,7 +142,8 @@ whiptail --yesno "$SUMMARY" 18 76 || {
 
 # Rewrite role-config atomically (temp + rename). Preserve mode 0600
 # (the pairing code is bearer-auth until the supervisor's first
-# successful register call).
+# successful register call). The supervisor runs unprivileged and cannot
+# read this file; its entrypoint passes ROLE= on to it (#6790).
 TMP="$ROLE_CONFIG.new"
 cat > "$TMP" <<EOF
 ROLE=appliance
@@ -126,8 +162,8 @@ if [ -f "$ENV_FILE" ]; then
     ENV_TMP="$ENV_FILE.new"
     # 0600 before the secrets go in, not after (GHSA-h2j9-qrg7-grfw).
     install -m 0600 /dev/null "$ENV_TMP"
-    awk -v url="$NEW_URL" -v code="$NEW_CODE" '
-        BEGIN { url_seen=0; code_seen=0 }
+    url="$NEW_URL" code="$NEW_CODE" awk '
+        BEGIN { url=ENVIRON["url"]; code=ENVIRON["code"]; url_seen=0; code_seen=0 }
         /^CONTROL_PLANE_URL=/ { print "CONTROL_PLANE_URL=" url; url_seen=1; next }
         /^BOOTSTRAP_PAIRING_CODE=/ { print "BOOTSTRAP_PAIRING_CODE=" code; code_seen=1; next }
         { print }
@@ -144,6 +180,30 @@ if [ -f "$ENV_FILE" ]; then
     # su-exec drops privileges.
     chmod 0600 "$ENV_TMP"
     mv "$ENV_TMP" "$ENV_FILE"
+fi
+
+# #6827: role-config is written again from the STATE partition at every boot
+# (spatium-etc-render), so the new values go there too. Without this the next
+# restart brings the installer's URL and code back. Only a file that is there
+# is changed: with STATE not mounted the directory on /var is empty.
+if [ -s "$STATE_CONFIG" ]; then
+    STATE_TMP="$STATE_CONFIG.new"
+    install -m "$(stat -c %a "$STATE_CONFIG")" /dev/null "$STATE_TMP"
+    if url="$NEW_URL" code="$NEW_CODE" awk '
+        BEGIN { url=ENVIRON["url"]; code=ENVIRON["code"]; url_seen=0; code_seen=0 }
+        /^control_plane_url:/ { if (!url_seen) print "control_plane_url: \"" url "\""; url_seen=1; next }
+        /^bootstrap_pairing_code:/ { if (!code_seen) print "bootstrap_pairing_code: \"" code "\""; code_seen=1; next }
+        { print }
+        END {
+            if (!url_seen) print "control_plane_url: \"" url "\""
+            if (!code_seen) print "bootstrap_pairing_code: \"" code "\""
+        }
+    ' "$STATE_CONFIG" > "$STATE_TMP" && [ -s "$STATE_TMP" ] && sync "$STATE_TMP"; then
+        mv "$STATE_TMP" "$STATE_CONFIG"
+    else
+        rm -f "$STATE_TMP"
+        echo "spatium-pair: WARN $STATE_CONFIG not updated; the next restart offers the old URL again"
+    fi
 fi
 
 # Identity reset (--reset) — wipe the supervisor's persisted
@@ -183,8 +243,20 @@ fi
 # triggers the DaemonSet to recreate it, picking up the new values.
 KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 export KUBECONFIG
+# The pod of this node, by name. Its log says what became of the code.
+_supervisor_pod() {
+    kubectl --request-timeout=5s -n spatium get pod \
+        -l app.kubernetes.io/component=supervisor \
+        --field-selector "spec.nodeName=$(hostname | tr 'A-Z' 'a-z')" \
+        --sort-by=.metadata.creationTimestamp -o name 2>/dev/null | tail -n1
+}
+PAIR_WAIT=60
+RESTARTED=0
+OLD_POD=""
 if [ -r "$KUBECONFIG" ] && command -v kubectl >/dev/null 2>&1; then
     echo "spatium-pair: restarting spatium-supervisor pod via kubectl…"
+    OLD_POD=$(_supervisor_pod)
+    RESTARTED=1
     # ``kubectl rollout restart`` on the DaemonSet is the canonical
     # k8s "restart with the current config" gesture — it bumps the
     # pod template's restartedAt annotation, triggering a controlled
@@ -196,25 +268,84 @@ if [ -r "$KUBECONFIG" ] && command -v kubectl >/dev/null 2>&1; then
         # DaemonSet might not exist yet — operator will see the pod
         # show up via the bootstrap HelmChart instead.
         kubectl -n spatium delete pod -l app.kubernetes.io/component=supervisor \
-            2>/dev/null || \
-            echo "spatium-pair: WARN supervisor pod restart failed; reboot to apply"
+            2>/dev/null || {
+                RESTARTED=0
+                echo "spatium-pair: WARN supervisor pod restart failed; reboot to apply"
+            }
     fi
 else
     echo "spatium-pair: WARN kubectl/kubeconfig not available; reboot to apply"
 fi
 
-cat <<EOF
+# #6825: say what the control plane answered, not that the code was claimed.
+# The new pod presents it within seconds; the old one is ignored.
+ANSWER=""
+if [ "$RESTARTED" -eq 1 ]; then
+    echo "spatium-pair: waiting for the control plane's answer (up to $PAIR_WAIT s)…"
+    DEADLINE=$((SECONDS + PAIR_WAIT))
+    while [ "$SECONDS" -lt "$DEADLINE" ]; do
+        POD=$(_supervisor_pod)
+        if [ -n "$POD" ] && [ "$POD" != "$OLD_POD" ]; then
+            SEEN=$(kubectl --request-timeout=5s -n spatium logs "$POD" 2>/dev/null \
+                | grep -oE 'supervisor\.register\.(persisted|cached|code_rejected|revoked|disabled|throttled|proof_refused|fatal|unreachable)\b' \
+                | tail -n1)
+            [ -n "$SEEN" ] && ANSWER="${SEEN##*.}"
+            case "$ANSWER" in persisted|cached|code_rejected|revoked) break ;; esac
+        fi
+        sleep 2
+    done
+fi
 
-spatium-pair: done.
+RC=0
+echo
+echo "  Control plane: $NEW_URL"
+echo
+case "$ANSWER" in
+    persisted)
+        cat <<EOF
+spatium-pair: done. The control plane accepted the code.
 
-  Control plane: $NEW_URL
-  Pairing code:  (claimed by the supervisor)
-
-Watch the supervisor's identity pickup with:
-  kubectl -n spatium logs -f -l app.kubernetes.io/component=supervisor
-
-On the control plane operator's side, the appliance should now appear
-in /appliance → Fleet as pending_approval. Ask them to click Approve
-to issue the cert; the supervisor switches from session-token auth
-to mTLS on the next poll.
+The appliance is now in /appliance → Fleet and waits for approval. Ask the
+control plane's operator to click Approve.
 EOF
+        ;;
+    cached)
+        cat <<EOF
+spatium-pair: the code was not used. This appliance still has the identity
+from its earlier pairing.
+
+If Fleet lists it, nothing more is needed. If it was just revoked or deleted
+there, wait a minute and run spatium-pair again. To pair with another control
+plane, run: sudo spatium-pair --reset
+EOF
+        RC=1
+        ;;
+    code_rejected)
+        cat <<EOF
+spatium-pair: the control plane refused the code. It was mistyped, has expired
+or is already used.
+
+Make a new one in /appliance → Fleet → Pairing codes and run this again.
+EOF
+        RC=1
+        ;;
+    revoked)
+        cat <<EOF
+spatium-pair: the control plane refused this appliance, because it is revoked.
+
+Re-authorize it on Fleet, or delete it there and pair again.
+EOF
+        RC=1
+        ;;
+    *)
+        cat <<EOF
+spatium-pair: the settings are written, but the code is not accepted yet${ANSWER:+
+(last answer: $ANSWER)}.
+
+The supervisor presents it after its restart. When that works, the appliance
+appears in /appliance → Fleet and waits for approval. To follow it, run:
+  sudo k3s kubectl -n spatium logs -f -l app.kubernetes.io/component=supervisor
+EOF
+        ;;
+esac
+exit "$RC"

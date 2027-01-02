@@ -30,6 +30,7 @@ import { IPSpacePicker } from "@/components/ipam/space-picker";
 import { DEVICE_SECONDS_BOUNDS, secondsFieldError } from "@/lib/seconds";
 import { DEVICE_TYPE_OPTIONS, Field, errMsg, inputCls } from "./_shared";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Static option lists ──────────────────────────────────────────────
 
@@ -84,13 +85,18 @@ export function DeviceFormModal({
 }
 
 function DeviceForm({
-  device,
+  device: opened,
   onClose,
 }: {
   device?: NetworkDeviceRead;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
+  // Test Connection in the Add dialog has to store the device first. From then
+  // on the dialog is the edit of that row (#7581): a second Add would be
+  // refused by name, and a corrected value has to reach it.
+  const [stored, setStored] = useState<NetworkDeviceRead>();
+  const device = opened ?? stored;
   const editing = !!device;
 
   // Identity
@@ -141,6 +147,9 @@ function DeviceForm({
     { ip_address: ipAddress.trim(), snmp_port: snmpPort },
     device && { ip_address: device.ip_address, snmp_port: device.snmp_port },
     () => {
+      // What was typed in this same dialog for a device it has just stored is
+      // not emptied: it is sent again with the new address.
+      if (!opened) return;
       setCommunity("");
       setV3AuthKey("");
       setV3PrivKey("");
@@ -212,8 +221,24 @@ function DeviceForm({
 
   // Errors + test results
   const [error, setError] = useState<string | null>(null);
-  const [testResult, setTestResult] =
-    useState<NetworkTestConnectionResult | null>(null);
+  // What the SNMP test reaches the device with; its answer is shown only while
+  // these hold.
+  const [testResult, setTestResult, startTest] =
+    useTestResult<NetworkTestConnectionResult>({
+      ipAddress,
+      snmpVersion,
+      snmpPort,
+      snmpTimeout,
+      snmpRetries,
+      community,
+      v3SecurityName,
+      v3SecurityLevel,
+      v3AuthProtocol,
+      v3AuthKey,
+      v3PrivProtocol,
+      v3PrivKey,
+      v3ContextName,
+    });
 
   // ── Validation helpers ──
 
@@ -340,25 +365,29 @@ function DeviceForm({
 
   // ── Mutations ──
 
+  // Only what the operator changed against the row read when the dialog
+  // opened (#4370), or last stored. The row has null where the form holds "".
+  async function saveChanges(
+    row: NetworkDeviceRead,
+  ): Promise<NetworkDeviceRead> {
+    const body = changedFields(
+      {
+        ...row,
+        hostname: row.hostname ?? "",
+        v3_security_name: row.v3_security_name ?? "",
+        v3_context_name: row.v3_context_name ?? "",
+      },
+      buildUpdatePayload(),
+    );
+    if (Object.keys(body).length === 0) return row;
+    return networkApi.updateDevice(row.id, body);
+  }
+
   const saveMut = useMutation({
-    mutationFn: () => {
-      if (editing) {
-        // Only what the operator changed against the row read when the dialog
-        // opened (#4370). The row has null where the form holds "".
-        const body = changedFields(
-          {
-            ...device!,
-            hostname: device!.hostname ?? "",
-            v3_security_name: device!.v3_security_name ?? "",
-            v3_context_name: device!.v3_context_name ?? "",
-          },
-          buildUpdatePayload(),
-        );
-        if (Object.keys(body).length === 0) return Promise.resolve(device!);
-        return networkApi.updateDevice(device!.id, body);
-      }
-      return networkApi.createDevice(buildCreatePayload());
-    },
+    mutationFn: () =>
+      device
+        ? saveChanges(device)
+        : networkApi.createDevice(buildCreatePayload()),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["network-devices"] });
       qc.invalidateQueries({ queryKey: ["network-device", device?.id] });
@@ -374,14 +403,18 @@ function DeviceForm({
   const [showTestConfirm, setShowTestConfirm] = useState(false);
   const testMut = useMutation({
     mutationFn: async (): Promise<NetworkTestConnectionResult> => {
-      let id = device?.id;
+      let id = opened?.id;
       if (!id) {
-        const created = await networkApi.createDevice(buildCreatePayload());
-        id = created.id;
+        const row = stored
+          ? await saveChanges(stored)
+          : await networkApi.createDevice(buildCreatePayload());
+        setStored(row);
+        id = row.id;
         qc.invalidateQueries({ queryKey: ["network-devices"] });
       }
       return networkApi.testConnection(id);
     },
+    onMutate: startTest,
     onSuccess: (result) => {
       setTestResult(result);
       qc.invalidateQueries({ queryKey: ["network-devices"] });
@@ -872,7 +905,7 @@ function DeviceForm({
             </button>
             <button
               type="submit"
-              disabled={saveMut.isPending || mustEnterAny}
+              disabled={saveMut.isPending || testMut.isPending || mustEnterAny}
               className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
             >
               {saveMut.isPending ? "Saving…" : editing ? "Save" : "Add Device"}

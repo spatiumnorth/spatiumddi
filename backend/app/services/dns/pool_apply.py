@@ -95,8 +95,17 @@ async def pool_name_refusal(
 
 
 async def _note_render_skipped(
-    db: AsyncSession, pool: DNSPool, zone: DNSZone, status_code: int, why: str
+    db: AsyncSession,
+    pool: DNSPool,
+    zone: DNSZone,
+    status_code: int,
+    why: str,
+    *,
+    member: DNSPoolMember | None = None,
 ) -> None:
+    """Log and audit what ``pool`` does not serve: ``member``'s record, or
+    with none every record."""
+    what = "no record" if member is None else f"no record for member {member.address}"
     logger.warning(
         "dns_pool_render_skipped",
         pool=pool.name,
@@ -128,7 +137,7 @@ async def _note_render_skipped(
             # A background task skipping a write, not a request refused: "skipped",
             # as other tasks record it ("denied" belongs to the denial-audit path).
             result="skipped",
-            error_detail=f"Pool {pool.name!r} renders no record: {why}",
+            error_detail=f"Pool {pool.name!r} renders {what}: {why}",
         )
     )
 
@@ -231,7 +240,7 @@ async def apply_pool_state(
                 exclude_id=rec.id if rec is not None else None,
             )
             if over is not None:
-                await _note_render_skipped(db, pool, zone, 422, over)
+                await _note_render_skipped(db, pool, zone, 422, over, member=member)
                 should_render = False
 
         if should_render and rec is None:

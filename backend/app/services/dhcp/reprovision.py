@@ -68,6 +68,7 @@ from app.models.dhcp import (
 )
 from app.models.dns import DNSRecord, DNSZone
 from app.models.ipam import IPAddress, Subnet
+from app.services.dhcp.pool_ranges import served_dynamic
 
 logger = structlog.get_logger(__name__)
 
@@ -146,11 +147,14 @@ def _in_any(ip_int: int, ranges: list[tuple[int, int, DHCPPool]]) -> DHCPPool | 
 async def _taken_addresses(db: AsyncSession, scope: DHCPScope, subnet: Subnet) -> set[str]:
     """Every address something already holds in this subnet.
 
-    An IPAM row of any status (reservations and lease mirrors each have one),
-    plus reservations and live leases directly — a lease the mirror has not
+    The subnet's gateway, with or without an IPAM row (#6489, #6663), an IPAM
+    row of any status (reservations and lease mirrors each have one), plus
+    reservations and live leases directly — a lease the mirror has not
     caught up with yet must not be handed to someone else.
     """
     taken: set[str] = set()
+    if subnet.gateway:
+        taken.add(str(subnet.gateway).split("/")[0])
     rows = await db.execute(select(IPAddress.address).where(IPAddress.subnet_id == subnet.id))
     taken.update(str(r[0]).split("/")[0] for r in rows)
     rows = await db.execute(
@@ -178,7 +182,7 @@ async def _pick_target(
     taken: set[str],
 ) -> tuple[ipaddress.IPv4Address, str, str]:
     """First free address in the scope's reserved pools, else outside every pool."""
-    dynamic = _ranges(pools, "dynamic")
+    dynamic = served_dynamic(pools)
     excluded = _ranges(pools, "excluded")
     for s, e, pool in _ranges(pools, "reserved"):
         for i in range(s, min(e, s + _MAX_SCAN) + 1):
@@ -314,9 +318,12 @@ async def preview_reprovision(
             f"({clash.ip_address}, scope {clash.scope_id}).",
         )
 
-    if hostname is not None and hostname.strip():
+    # A typed name keeps its case (#5335). The dialog's field starts as the
+    # lease's own name and sends it back untouched: that one is a client's name,
+    # folded like any other.
+    if hostname is not None and hostname.strip() not in ("", (lease.hostname or "").strip()):
         try:
-            new_name = validate_hostname(hostname)
+            new_name = validate_hostname(hostname, preserve_case=True)
         except ValueError as exc:
             raise ReprovisionError(422, str(exc)) from exc
     else:
@@ -341,7 +348,7 @@ async def preview_reprovision(
             raise ReprovisionError(
                 422, "The target is the lease's own address; pick an address outside the pool."
             )
-        pool = _in_any(int(target), _ranges(pools, "dynamic"))
+        pool = _in_any(int(target), served_dynamic(pools))
         if pool is not None:
             raise ReprovisionError(
                 422,
@@ -380,10 +387,11 @@ async def preview_reprovision(
     zone = await db.get(DNSZone, zone_id) if zone_id else None
     if new_name and zone is not None:
         zone_name = zone.name.rstrip(".")
-        plan.fqdn = f"{new_name}.{zone_name}"
+        # The reservation keeps the case typed (#5335); DNS names are lowercase.
+        plan.fqdn = f"{new_name.lower()}.{zone_name}"
         clash_q = select(DNSRecord).where(
             DNSRecord.zone_id == zone.id,
-            func.lower(DNSRecord.name) == new_name,
+            func.lower(DNSRecord.name) == new_name.lower(),
             DNSRecord.record_type.in_(("A", "AAAA", "CNAME")),
         )
         for rec in (await db.execute(clash_q)).scalars().all():
@@ -532,7 +540,8 @@ async def commit_reprovision(
     )
     db.add(row)
     await db.flush()
-    result = await sync_static_for_ipam_row(db, row, user=user)
+    # Nothing has published this new row: its A and PTR come from here.
+    result = await sync_static_for_ipam_row(db, row, user=user, publish=True)
     if result.static is None or result.action != "create":
         await db.rollback()
         raise ReprovisionError(

@@ -136,7 +136,7 @@ async def find_time_bound_grants(
         "Prepare a proposal to grant a group temporary, auto-expiring RBAC "
         "access (issue #65). Superadmin only. Returns a kind='proposal' "
         "payload — surface the preview to the operator and wait for them to "
-        "click Apply. Never applies the grant directly."
+        "click Approve. Never applies the grant directly."
     ),
     args_model=GrantTemporaryAccessArgs,
     writes=False,  # the propose tool is read-only; apply is the write.

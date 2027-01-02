@@ -154,6 +154,9 @@ _UNCLASSIFIED_BASELINE: frozenset[str] = frozenset(
         "appliance_upgrade_image",
         "approval_policy",
         "bgp_hijack_detection",
+        # #4625 — same group as the other looking-glass tables: classifying one
+        # of them alone would let a selective restore cascade into the rest.
+        "bgp_lg_bmp_router",
         "bgp_lg_peer",
         "bgp_lg_route",
         "bgp_tracked_prefix",
@@ -192,6 +195,9 @@ _UNCLASSIFIED_BASELINE: frozenset[str] = frozenset(
         "subnet_utilization_history",
         "system_upgrade_run",
         "time_bound_grant",
+        "ct_watch_allowed_issuer",
+        "ct_watch_certificate",
+        "ct_watch_domain",
         "tls_cert_probe",
         "tls_cert_target",
         "wol_calendar",

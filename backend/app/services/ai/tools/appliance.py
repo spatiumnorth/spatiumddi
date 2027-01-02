@@ -10,11 +10,9 @@ Four tools land here:
   appliance row (pending + approved + rejected), with capability
   flags, role assignment, deployment kind, slot info, last-seen.
   Filterable by state / role / tag.
-* ``propose_approve_appliance`` — apply-gated write proposal. The
-  model proposes "approve appliance X"; the operator clicks Apply
-  to actually sign the cert. Cert issuance is irreversible (the
-  CA logs the serial; revoking later means a re-key), so the
-  proposal contract here is load-bearing.
+* ``propose_approve_appliance`` — answers where to approve. Approval
+  asks for the operator's password or authenticator code, which a
+  proposal cannot take, so it never creates one.
 * ``propose_assign_role`` — apply-gated write proposal for role +
   group + tag assignment.
 
@@ -109,6 +107,14 @@ def _row_to_dict(row: Appliance) -> dict[str, Any]:
         "current_slot": row.current_slot,
         "durable_default": row.durable_default,
         "is_trial_boot": row.is_trial_boot,
+        # #6071 — "incomplete" = the last image write to that slot did not
+        # finish; it cannot be booted until an upgrade writes it again.
+        "slot_a_version": row.slot_a_version,
+        "slot_b_version": row.slot_b_version,
+        # #6074 — a default-slot change the node has not carried out yet, and
+        # why its last attempt failed.
+        "desired_default_slot": row.desired_default_slot,
+        "slot_action_failure": (row.cluster_health or {}).get("slot_action_failure"),
         "last_upgrade_state": row.last_upgrade_state,
         "desired_appliance_version": row.desired_appliance_version,
         "reboot_requested": row.reboot_requested,
@@ -237,8 +243,8 @@ class FindApplianceFleetArgs(BaseModel):
         "of applied / default / dropped / n-a, and ``dropped`` means the "
         "operator configured a value the appliance REFUSED, with the "
         "reason in ``mtu_findings``. The result is read-only — write "
-        "actions go through ``propose_approve_appliance`` / "
-        "``propose_assign_role``."
+        "actions go through ``propose_assign_role``; approving is done "
+        "on the Fleet tab."
     ),
     args_model=FindApplianceFleetArgs,
     category="admin",
@@ -346,6 +352,7 @@ class FindApplianceStorageArgs(BaseModel):
     args_model=FindApplianceStorageArgs,
     category="admin",
     default_enabled=True,
+    rows_key="appliances",
 )
 async def find_appliance_storage(
     db: AsyncSession, user: User, args: FindApplianceStorageArgs
@@ -448,6 +455,7 @@ class FindApplianceDiskHealthArgs(BaseModel):
     args_model=FindApplianceDiskHealthArgs,
     category="admin",
     default_enabled=True,
+    rows_key="appliances",
 )
 async def find_appliance_disk_health(
     db: AsyncSession, user: User, args: FindApplianceDiskHealthArgs
@@ -538,6 +546,7 @@ class FindApplianceRemovableArgs(BaseModel):
     args_model=FindApplianceRemovableArgs,
     category="admin",
     default_enabled=True,
+    rows_key="appliances",
 )
 async def find_appliance_removable(
     db: AsyncSession, user: User, args: FindApplianceRemovableArgs
@@ -639,6 +648,7 @@ class FindApplianceNetworkInterfacesArgs(BaseModel):
     args_model=FindApplianceNetworkInterfacesArgs,
     category="admin",
     default_enabled=True,
+    rows_key="appliances",
 )
 async def find_appliance_network_interfaces(
     db: AsyncSession, user: User, args: FindApplianceNetworkInterfacesArgs
@@ -1156,7 +1166,8 @@ class FindClusterMetricsArgs(BaseModel):
         "carries one entry per PostgreSQL instance (node, primary / standby, "
         "Ready, and whether a standby is streaming from the primary per "
         "pg_stat_replication) plus ``findings`` naming any instance that is "
-        "not Ready or not streaming (#2856) — CNPG counts a Ready standby "
+        "not Ready or not streaming (#2856), or kept aside, with what to do "
+        "about it in ``advice`` (#6609) — CNPG counts a Ready standby "
         "that is not replicating as healthy, so ready/total alone can read "
         "3/3 through a replication outage. Appliance control plane only; "
         "read-only — the same data the Appliance → Cluster → Overview dashboard renders."
@@ -1503,16 +1514,10 @@ class ProposeApproveApplianceArgs(BaseModel):
     name="propose_approve_appliance",
     permission="superadmin",
     description=(
-        "Propose approving a pending Application appliance "
-        "(superadmin only). Approval is irreversible cryptographically "
-        "— the control plane's internal CA signs an X.509 cert against "
-        "the supervisor's submitted Ed25519 pubkey + records the "
-        "serial in the audit log. The model proposes the approval "
-        "and the operator must click Apply for the cert to issue. "
-        "Use this when the operator confirms a pending pairing is "
-        "expected; otherwise prefer ``find_pending_appliances`` to "
-        "let the operator inspect the row in the Fleet tab and "
-        "approve from there."
+        "Where a pending Application appliance is approved (superadmin only). "
+        "Approving asks for the operator's password or authenticator code, "
+        "which a proposal cannot take, so this returns where to approve it: "
+        "Appliance > Fleet. Use ``find_pending_appliances`` to inspect the row."
     ),
     args_model=ProposeApproveApplianceArgs,
     category="admin",
@@ -1537,7 +1542,7 @@ async def propose_approve_appliance(
         db,
         user=user,
         operation="approve_appliance",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -1573,6 +1578,14 @@ class ProposeAssignRoleArgs(BaseModel):
             "it unchanged."
         ),
     )
+    acknowledge_service_loss: bool = Field(
+        default=False,
+        description=(
+            "Set true only after the operator has accepted that a DNS or DHCP "
+            "server group is left without a server. The proposal is rejected "
+            "without it when that would happen."
+        ),
+    )
 
 
 @register_tool(
@@ -1581,7 +1594,7 @@ class ProposeAssignRoleArgs(BaseModel):
     description=(
         "Propose role + group assignment for an approved appliance "
         "(superadmin only). The model proposes the assignment + the "
-        "operator clicks Apply for the supervisor to actually start / "
+        "operator clicks Approve for the supervisor to actually start / "
         "stop service containers on the next heartbeat. Server-side "
         "validation rejects roles the supervisor doesn't advertise "
         "capability for, and rejects combining more than one dns-* role "
@@ -1611,10 +1624,9 @@ async def propose_assign_role(
         db,
         user=user,
         operation="assign_appliance_role",
-        # exclude_unset (#1562): an explicit null group id means
-        # "unassign", an omitted one means "leave it" — a full dump
-        # would turn every omitted group into an unassign on apply.
-        args=args.model_dump(exclude_unset=True),
+        # An explicit null group id means "unassign", an omitted one means
+        # "leave it" (#1562); the operation declares both as such.
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)

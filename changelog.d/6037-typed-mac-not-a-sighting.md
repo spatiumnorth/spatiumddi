@@ -1,0 +1,3 @@
+### Fixed
+
+- Correcting a mistyped MAC on an address or a DHCP reservation no longer makes the hygiene report and the "Unknown MAC in static range" alert call the old one a possible squatter: only a MAC seen on the network counts. A MAC that was only typed is no longer listed as a new device or raises `new_mac_seen` (it does when it is first seen), E911 no longer infers a phone's MAC from it, and saving an address no longer moves the time its MAC was last seen. Rows written before the upgrade that recorded each row's source keep `sweep`, so an old correction can still show until it ages out (#6037).

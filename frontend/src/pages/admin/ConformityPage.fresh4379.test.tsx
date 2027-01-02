@@ -68,7 +68,7 @@ vi.mock("@/lib/api", async () => {
         frameworks: [],
       }),
       listCheckKinds: async () => [],
-      listResults: async () => [],
+      listResults: async () => ({ items: [], total: 0 }),
       updatePolicy: (...a: unknown[]) => {
         h.update(...a);
         return Promise.resolve(stored);

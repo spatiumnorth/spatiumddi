@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
+import pytest
+
 from spatium_dhcp_agent.config import AgentConfig
 from spatium_dhcp_agent.metrics import (
     MetricsPoller,
@@ -632,3 +634,94 @@ def test_steady_background_traffic_can_only_lower_the_count(tmp_path, monkeypatc
     out = _simulate(tmp_path, monkeypatch, sim, minutes=10)
     assert sim.evicted > 0
     assert 0 <= sum(out) <= sim.evicted
+
+
+# ── #6297: Kea's own pkt4-queue-full ────────────────────────────────────────
+
+
+def test_parse_snapshot_takes_queue_full_only_where_kea_has_it():
+    """Presence decides, not the version: 3.0.x has no such statistic, and a
+    0 from a Kea that has one is a measurement."""
+    with_it = _parse_snapshot(_snapshot({"pkt4-queue-full": 0, "pkt4-received": 4}))
+    assert with_it["_queue_full4"] == 0
+    assert "_queue_full4" not in _parse_snapshot(_snapshot({"pkt4-received": 4}))
+
+
+def _kea(received: int, dropped: int, full: int) -> dict[str, int]:
+    """A Kea 3.2.1 snapshot: an evicted packet is in all three."""
+    return {
+        "discover": received - dropped,
+        "receive_drop": dropped,
+        "_received4": received,
+        "_queue_full4": full,
+    }
+
+
+def test_run_takes_the_evictions_from_kea_and_out_of_receive_drop(
+    tmp_path, monkeypatch
+):
+    """The measured shape: 8,000 arrive, 3,119 answered, 4,881 evicted and
+    counted by Kea in receive-drop too. Nothing is derived, so no arrivals
+    are read after the tick that found the statistic (a second read would
+    exhaust the script)."""
+    sink = _drive(
+        tmp_path,
+        monkeypatch,
+        [_kea(0, 0, 0), _kea(8000, 4881, 4881), _kea(8010, 4884, 4881)],
+        socket_drops=[None, 0, 0],
+        v4_drops=[None, 0, 0],
+        arrivals=[(None,)],
+    )
+    assert [b["queue_evicted"] for b in sink] == [4881, 0]
+    # What is left is what Kea dropped for another reason.
+    assert [b["receive_drop"] for b in sink] == [0, 3]
+
+
+def test_run_reports_kea_evictions_when_the_socket_drops_are_unmeasured(
+    tmp_path, monkeypatch
+):
+    sink = _drive(
+        tmp_path,
+        monkeypatch,
+        [_kea(0, 0, 0), _kea(100, 40, 40)],
+        socket_drops=[None, None],
+        v4_drops=[None, None],
+        arrivals=[(None,)],
+    )
+    assert [b["queue_evicted"] for b in sink] == [40]
+    assert sink[0]["socket_drop"] is None
+
+
+@pytest.mark.parametrize(
+    "after_reset",
+    [
+        _kea(0, 0, 0),  # statistic-reset-all, or a restart
+        # Traffic since the restart already passed the old totals everywhere
+        # but in queue-full: still a reset.
+        _kea(9000, 600, 10),
+    ],
+)
+def test_a_reset_drops_the_bucket_and_counts_nothing(
+    tmp_path, monkeypatch, after_reset
+):
+    base = _kea(1000, 500, 400)
+    later = dict(after_reset)
+    later["_received4"] += 7
+    later["discover"] += 7
+    sink = _drive(
+        tmp_path,
+        monkeypatch,
+        [base, base, after_reset, later],
+        socket_drops=[None, 0, 0, 0],
+        v4_drops=[None, 0, 0, 0],
+        arrivals=[(None,)],
+    )
+    assert [(b["queue_evicted"], b["receive_drop"]) for b in sink] == [(0, 0), (0, 0)]
+
+
+def test_a_snapshot_between_keas_two_increments_is_not_negative(tmp_path):
+    p = _poller(tmp_path)
+    p._compute_delta(_kea(0, 0, 0))
+    delta = p._compute_delta(_kea(10, 4, 5))
+    assert delta is not None
+    assert (delta["queue_evicted"], delta["receive_drop"]) == (5, 0)

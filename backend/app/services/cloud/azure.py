@@ -44,6 +44,9 @@ from app.services.cloud.base import (
 
 logger = structlog.get_logger(__name__)
 
+#: How many machines a warning names.
+_NAMED = 10
+
 
 class AzureConnector(CloudConnector):
     """Mirror Azure VNets / subnets / VMs / public IPs / load balancers."""
@@ -78,23 +81,6 @@ class AzureConnector(CloudConnector):
         return ComputeManagementClient(self._credential(), subscription_id)
 
     # ── Helpers ────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _rg_from_id(resource_id: str | None) -> str | None:
-        """Extract the ``resourceGroups/<rg>`` segment from an ARM id.
-
-        ARM ids look like
-        ``/subscriptions/<sub>/resourceGroups/<rg>/providers/...``; the
-        resource-group name is the token after the (case-insensitive)
-        ``resourceGroups`` segment. Returns ``None`` when absent.
-        """
-        if not resource_id:
-            return None
-        parts = resource_id.strip("/").split("/")
-        for idx, part in enumerate(parts):
-            if part.lower() == "resourcegroups" and idx + 1 < len(parts):
-                return parts[idx + 1]
-        return None
 
     def _in_region(self, location: str | None) -> bool:
         """``True`` when ``location`` passes the (possibly empty) allow-list."""
@@ -234,20 +220,39 @@ class AzureConnector(CloudConnector):
         except (ClientAuthenticationError, HttpResponseError) as exc:
             raise CloudConnectorError(str(exc)) from exc
 
+        vms = [vm for vm in vms if self._in_region(vm.location)]
+        states, refused = await self._power_states(compute_client) if vms else ({}, None)
+
         # Index NICs + public IPs by ARM id so VM / LB frontends resolve
         # without an extra round-trip per reference.
         nic_by_id = {nic.id: nic for nic in nics}
         pip_by_id = {pip.id: pip for pip in public_ips}
 
         self._collect_networks(vnets, inventory)
-        self._collect_instances(
+        untold = self._collect_instances(
             vms,
             nic_by_id,
             pip_by_id,
-            compute_client,
+            states,
             inventory,
             include_stopped=include_stopped,
         )
+        if refused is not None:
+            warning = (
+                f"subscription {subscription_id}: Azure did not tell which machines run, "
+                f"so the stopped ones are mirrored too: {refused}"
+            )
+            inventory.warnings.append(warning)
+            if not include_stopped:
+                inventory.unanswered.append(warning)
+        elif untold:
+            names = ", ".join(untold[:_NAMED])
+            if len(untold) > _NAMED:
+                names += f" and {len(untold) - _NAMED} more"
+            inventory.warnings.append(
+                f"subscription {subscription_id}: Azure did not tell the power state of {names}; "
+                "mirrored like a running machine"
+            )
         self._collect_public_ips(public_ips, inventory)
         if include_load_balancers:
             self._collect_load_balancers(lbs, pip_by_id, inventory)
@@ -285,23 +290,49 @@ class AzureConnector(CloudConnector):
                     )
                 )
 
+    async def _power_states(self, compute_client: Any) -> tuple[dict[str, bool], str | None]:
+        """``{ARM id in lower case: running}``, and why nothing was told, if so.
+
+        One question for all machines of the subscription. One for each of
+        them, as before, is what Azure answers with "too many requests".
+        A machine whose state is not told is not in the result. A refusal must
+        not end the sync either: the machines themselves are read (#7007).
+        """
+        try:
+            machines = await asyncio.to_thread(
+                lambda: list(compute_client.virtual_machines.list_all(status_only="true"))
+            )
+        except Exception as exc:  # noqa: BLE001 — any failure is "not told", never "stopped"
+            reason = (str(exc).strip() or type(exc).__name__).splitlines()[0]
+            logger.warning("cloud.azure.power_states_failed", error=reason)
+            return {}, reason
+        states: dict[str, bool] = {}
+        for machine in machines:
+            view = getattr(machine, "instance_view", None)
+            for status in getattr(view, "statuses", None) or ():
+                code = getattr(status, "code", "") or ""
+                if code.startswith("PowerState/") and code != "PowerState/unknown":
+                    states[machine.id.lower()] = code == "PowerState/running"
+        return states, None
+
     def _collect_instances(
         self,
         vms: list[Any],
         nic_by_id: dict[Any, Any],
         pip_by_id: dict[Any, Any],
-        compute_client: Any,
+        states: dict[str, bool],
         inventory: CloudInventory,
         *,
         include_stopped: bool,
-    ) -> None:
-        """Normalise VMs into instances, resolving NIC IPs + power state."""
+    ) -> list[str]:
+        """Normalise VMs into instances; returns the names without a power state."""
+        untold: list[str] = []
         for vm in vms:
-            if not self._in_region(vm.location):
-                continue
-            resource_group = self._rg_from_id(vm.id)
-            running = self._vm_running(compute_client, resource_group, vm.name)
-            if not include_stopped and not running:
+            # ARM ids do not differ in case, and two answers may.
+            running = states.get(vm.id.lower())
+            if running is None:
+                untold.append(vm.name)
+            elif not running and not include_stopped:
                 continue
             nics = self._resolve_vm_nics(vm, nic_by_id, pip_by_id)
             inventory.instances.append(
@@ -313,33 +344,7 @@ class AzureConnector(CloudConnector):
                     region=vm.location,
                 )
             )
-
-    def _vm_running(self, compute_client: Any, resource_group: str | None, name: str) -> bool:
-        """Resolve a VM's power state via ``instance_view`` (best-effort).
-
-        A missing resource group or an instance-view error is treated as
-        "not running" rather than failing the whole sync; the running
-        flag is advisory and the reconciler still mirrors the row. Any
-        probe failure (HTTP error, transient network, SDK quirk) is
-        caught — a per-VM power-state lookup must never abort the sweep.
-        """
-        if not resource_group:
-            return False
-        try:
-            view = compute_client.virtual_machines.instance_view(resource_group, name)
-        except Exception as exc:  # noqa: BLE001 — best-effort probe; any failure → "not running"
-            logger.warning(
-                "cloud.azure.instance_view_failed",
-                vm=name,
-                resource_group=resource_group,
-                error=str(exc),
-            )
-            return False
-        for status in getattr(view, "statuses", None) or ():
-            code = getattr(status, "code", "") or ""
-            if code.startswith("PowerState/"):
-                return code == "PowerState/running"
-        return False
+        return untold
 
     def _resolve_vm_nics(
         self,

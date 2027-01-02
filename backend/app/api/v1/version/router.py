@@ -16,6 +16,10 @@ SECURITY (#400 / L6): the appliance-specific fields (``appliance_version`` /
 ``appliance_hostname``) were the first things withheld from anonymous
 callers; #2935 extends the same rule to the product version and the release
 check.
+
+A signed-in tenant user (#4263) gets the version and nothing more (#6317): the
+release check and the appliance fields are about the install, not about their
+tenant.
 """
 
 from __future__ import annotations
@@ -26,10 +30,12 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 
 from app.api.deps import DB, OptionalUser
+from app.api.tenant_binding import tenant_aware
 from app.config import settings
 from app.core.exc_text import check_error_kind
 from app.core.versions import canonical_version, update_offered
 from app.models.settings import PlatformSettings
+from app.services.tenancy import is_tenant_user
 
 router = APIRouter(tags=["version"])
 
@@ -62,7 +68,8 @@ class VersionResponse(BaseModel):
     api_level: int
     # True when the caller is anonymous and every version, release-check and
     # appliance-identity field below is withheld (null / false). Lets a
-    # client tell "withheld" from "no data" without guessing.
+    # client tell "withheld" from "no data" without guessing. False for a
+    # signed-in tenant user, who has the version but not the rest (#6317).
     restricted: bool
     # The running version (the image tag / env var the operator set).
     # ``RESTRICTED_VERSION`` for an anonymous caller (#2935).
@@ -70,6 +77,7 @@ class VersionResponse(BaseModel):
     # GitHub release-check result. All nullable so a deployment with
     # the release check disabled (or that's never successfully checked)
     # reports a clean "no data yet" state rather than misleading zeros.
+    # All null / false for a tenant user (#6317).
     latest_version: str | None
     update_available: bool
     latest_release_url: str | None
@@ -114,7 +122,25 @@ def _appliance_fields(authenticated: bool) -> dict[str, str | bool | None]:
     }
 
 
+def _version_only(running: str) -> VersionResponse:
+    """The version with no release check and no appliance identity."""
+    return VersionResponse(
+        product=PRODUCT,
+        api_level=API_LEVEL,
+        restricted=False,
+        version=running,
+        latest_version=None,
+        update_available=False,
+        latest_release_url=None,
+        latest_checked_at=None,
+        release_check_enabled=False,
+        latest_check_error=None,
+        **_appliance_fields(False),
+    )
+
+
 @router.get("", response_model=VersionResponse)
+@tenant_aware  # a tenant user gets the version alone (#6317)
 async def get_version(db: DB, current_user: OptionalUser) -> VersionResponse:
     if current_user is None:
         # #2935 — the coarse handshake only. No DB read either: nothing an
@@ -133,6 +159,8 @@ async def get_version(db: DB, current_user: OptionalUser) -> VersionResponse:
             **_appliance_fields(False),
         )
     running = canonical_version(settings.version, settings.app_version)
+    if is_tenant_user(current_user):
+        return _version_only(running)
     ps = await db.get(PlatformSettings, _SINGLETON_ID)
     if ps is None:
         # Settings row hasn't been seeded yet (first boot before

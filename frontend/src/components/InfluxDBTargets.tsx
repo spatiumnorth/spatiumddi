@@ -489,6 +489,12 @@ function InfluxTargetModal({
       setClearPassword(false);
       setClearToken(false);
     },
+    existingId
+      ? {
+          stored: { verifyTls: initial.verify_tls },
+          verifyTls: form.verify_tls,
+        }
+      : null,
   );
   const mustEnterPassword =
     form.version === "v1" &&
@@ -646,6 +652,7 @@ function InfluxTargetModal({
                   Password
                 </div>
                 <input
+                  autoComplete="new-password"
                   type="password"
                   className={inputCls}
                   value={form.password ?? ""}
@@ -712,6 +719,7 @@ function InfluxTargetModal({
                   Token
                 </div>
                 <input
+                  autoComplete="new-password"
                   type="password"
                   className={inputCls}
                   value={form.token ?? ""}

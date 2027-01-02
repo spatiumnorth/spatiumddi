@@ -30,8 +30,34 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.auth import User
 from app.models.dns_threat import DNSClientWindow
 from app.services.ai.tools.base import register_tool
-from app.services.dns_threat.aggregate import INTERESTING_SCORE
+from app.services.dns_threat.aggregate import (
+    INTERESTING_SCORE,
+    is_up_to_date,
+    newest_scored_hour,
+)
 from app.services.logs.ip_filter import InvalidLogFilter
+
+# Added to an answer when the newest hours have no score (#7104).
+_NOT_UP_TO_DATE = (
+    "No hour after scored_until has been scored: either no queries were logged "
+    "since, or the scoring stands still. This is NOT an all-clear for that time, "
+    "so say until when the queries were scored. To check: query logging on the "
+    "DNS server groups, and the Celery worker and beat."
+)
+
+
+async def _nothing_found(db: AsyncSession, result: str, note: str) -> list[dict[str, Any]]:
+    """An empty answer, with the time until which it holds."""
+    scored_until = await newest_scored_hour(db)
+    up_to_date = is_up_to_date(scored_until)
+    return [
+        {
+            "result": result,
+            "scored_until": scored_until.isoformat() if scored_until else None,
+            "up_to_date": up_to_date,
+            "note": note if up_to_date or scored_until is None else f"{note} {_NOT_UP_TO_DATE}",
+        }
+    ]
 
 
 class FindSuspiciousDNSClientsArgs(BaseModel):
@@ -114,16 +140,13 @@ async def find_suspicious_dns_clients(
         stmt = stmt.where(DNSClientWindow.tunnel_score >= args.min_score)
     rows = (await db.execute(stmt)).scalars().all()
     if not rows:
-        return [
-            {
-                "result": "no matching client windows",
-                "note": (
-                    "Either nothing is scoring above the threshold, or the rollup "
-                    "has no data — the security.dns_threat module must be enabled "
-                    "AND a DNS server group must have query logging turned on."
-                ),
-            }
-        ]
+        return await _nothing_found(
+            db,
+            "no matching client windows",
+            "Either nothing is scoring above the threshold, or the rollup "
+            "has no data — the security.dns_threat module must be enabled "
+            "AND a DNS server group must have query logging turned on.",
+        )
     return [
         {
             "client_ip": str(w.client_ip),
@@ -157,7 +180,8 @@ class DNSThreatSummaryArgs(BaseModel):
         "threshold, and the worst offender. Answers 'is anything "
         "exfiltrating over DNS right now?' without listing every "
         "client. Reports explicitly when the rollup has no data at all, "
-        "so an idle result is never mistaken for an all-clear."
+        "so an idle result is never mistaken for an all-clear, and until "
+        "when the queries were scored (scored_until, up_to_date)."
     ),
     args_model=DNSThreatSummaryArgs,
     category="dns",
@@ -174,6 +198,8 @@ async def get_dns_threat_summary(
 
     out = await compute_threat_summary(db, hours=args.hours)
     out["since"] = out["since"].isoformat()
+    scored_until = out["scored_until"]
+    out["scored_until"] = scored_until.isoformat() if scored_until else None
     if not out["has_data"]:
         out["note"] = (
             "No client windows have been scored in this period. The rollup "
@@ -181,6 +207,8 @@ async def get_dns_threat_summary(
             "logging on at least one DNS server group — an empty result "
             "here is NOT an all-clear."
         )
+    elif not out["up_to_date"]:
+        out["note"] = _NOT_UP_TO_DATE
     return out
 
 
@@ -300,16 +328,13 @@ async def find_beaconing_clients(
         .all()
     )
     if not rows:
-        return [
-            {
-                "result": "no clients showing periodic callback behaviour",
-                "note": (
-                    "Either nothing is beaconing above the threshold, or the "
-                    "rollup has no data — security.dns_threat must be enabled "
-                    "AND a DNS group must have query logging on."
-                ),
-            }
-        ]
+        return await _nothing_found(
+            db,
+            "no clients showing periodic callback behaviour",
+            "Either nothing is beaconing above the threshold, or the "
+            "rollup has no data — security.dns_threat must be enabled "
+            "AND a DNS group must have query logging on.",
+        )
     return [
         {
             "client_ip": str(w.client_ip),
@@ -378,16 +403,13 @@ async def find_dga_clients(
         .all()
     )
     if not rows:
-        return [
-            {
-                "result": "no clients querying generated-looking domain crops",
-                "note": (
-                    "Either nothing scored above the threshold, or the rollup "
-                    "has no data — security.dns_threat must be enabled AND a "
-                    "DNS group must have query logging on."
-                ),
-            }
-        ]
+        return await _nothing_found(
+            db,
+            "no clients querying generated-looking domain crops",
+            "Either nothing scored above the threshold, or the rollup "
+            "has no data — security.dns_threat must be enabled AND a "
+            "DNS group must have query logging on.",
+        )
     return [
         {
             "client_ip": str(w.client_ip),

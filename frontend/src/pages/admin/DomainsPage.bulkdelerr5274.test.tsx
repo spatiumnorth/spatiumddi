@@ -35,6 +35,7 @@ const base = {
   actual_nameservers: [],
   nameserver_drift: false,
   dnssec_signed: false,
+  dnssec_status: "unknown",
   whois_last_checked_at: "2026-10-01T00:00:00Z",
   whois_state: "ok",
   whois_data: null,
@@ -102,48 +103,49 @@ afterEach(() => {
 });
 
 describe("Domains Bulk delete refusal (#5274)", { timeout: 30000 }, () => {
-  it("shows the server's reason in an alert", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
-    h.bulkDelete = vi.fn().mockRejectedValue(refused);
-    renderPage();
-    await tick("example.com");
+  async function ask() {
     fireEvent.click(
       await screen.findByRole("button", { name: /bulk delete/i }),
     );
+    fireEvent.click(screen.getByRole("button", { name: "Delete 1 domain" }));
+  }
+
+  it("shows the server's reason in the dialog", async () => {
+    h.bulkDelete = vi.fn().mockRejectedValue(refused);
+    renderPage();
+    await tick("example.com");
+    await ask();
     await waitFor(() =>
       expect(screen.getByRole("alert").textContent).toContain(
         "Domain is in use",
       ),
     );
+    expect(screen.getByRole("dialog")).toBeTruthy();
   });
 
-  it("clears the message when the selection changes", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+  it("drops the message with the dialog", async () => {
     h.bulkDelete = vi.fn().mockRejectedValue(refused);
     renderPage();
     await tick("example.com");
-    fireEvent.click(
-      await screen.findByRole("button", { name: /bulk delete/i }),
-    );
+    await ask();
     await screen.findByRole("alert");
-    await tick("example.org");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("clears the message when a retry succeeds", async () => {
-    vi.spyOn(window, "confirm").mockReturnValue(true);
     h.bulkDelete = vi
       .fn()
       .mockRejectedValueOnce(refused)
       .mockResolvedValueOnce({ deleted: 1 });
     renderPage();
     await tick("example.com");
-    const button = await screen.findByRole("button", { name: /bulk delete/i });
-    fireEvent.click(button);
+    await ask();
     await screen.findByRole("alert");
-    fireEvent.click(button);
+    fireEvent.click(screen.getByRole("button", { name: "Delete 1 domain" }));
     await waitFor(() => expect(h.bulkDelete).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("Bulk refresh WHOIS says how many were refused and why", async () => {

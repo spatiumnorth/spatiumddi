@@ -58,8 +58,10 @@ async def _run_sweep() -> dict[str, Any]:
             errors: list[str] = []
 
             for tenant_id in tenant_ids:
-                tenant = await db.get(TailscaleTenant, tenant_id)
-                if tenant is None:
+                # Read again (#7395): the ones before it may have taken a while,
+                # and a changed DNS group decides which zone is released.
+                tenant = await db.get(TailscaleTenant, tenant_id, populate_existing=True)
+                if tenant is None or not tenant.enabled:
                     continue
                 if tenant.last_synced_at is not None:
                     elapsed = now - tenant.last_synced_at
@@ -183,8 +185,10 @@ async def refresh_token_expiry(db: Any) -> dict[str, Any]:
     read_ok = 0
     changed = 0
     unread = 0
-    for tenant in rows:
-        if not tenant.api_key_encrypted:
+    for tenant_id in [t.id for t in rows]:
+        # Read again (#7610): the tenants before it may have taken a while.
+        tenant = await db.get(TailscaleTenant, tenant_id, populate_existing=True)
+        if tenant is None or not tenant.enabled or not tenant.api_key_encrypted:
             continue
         try:
             api_key = decrypt_str(tenant.api_key_encrypted)

@@ -50,6 +50,12 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+import structlog
+
+from app.core.address_text import parse_address, parse_interface, parse_network
+
+logger = structlog.get_logger(__name__)
+
 #: How long the host waits for the control plane to confirm an apply
 #: before it restores the previous profiles. Long enough for NM to bring a
 #: link up and for one heartbeat (long-poll included) to get through; short
@@ -156,6 +162,37 @@ def inventory_nics(cluster_health: Any) -> list[dict[str, Any]]:
     if inv is None:
         return []
     return [nic_fields(e) for e in inv.get("interfaces") or [] if isinstance(e, dict)]
+
+
+def management_networks(cluster_health: Any) -> list[str]:
+    """Networks (CIDR) of the node's primary interface, link-local excluded.
+
+    A node installed to DHCP on any port names no primary interface; the
+    interfaces carrying a default route stand in for it. Empty when the node
+    has not reported an inventory, or has neither.
+    """
+    inv = _inventory(cluster_health)
+    if inv is None:
+        return []
+    primary = _s(inv.get("primary_interface"), 32)
+    if primary:
+        names = {primary}
+    else:
+        devs = inv.get("default_devs")
+        names = {_s(d, 32) for d in devs} if isinstance(devs, list) else set()
+    out: set[str] = set()
+    for nic in inventory_nics(cluster_health):
+        if nic["name"] not in names:
+            continue
+        for a in nic["addresses"]:
+            try:
+                iface = ipaddress.ip_interface(a)
+            except ValueError:
+                continue
+            if iface.ip.is_link_local or iface.ip.is_loopback:
+                continue
+            out.add(str(iface.network))
+    return sorted(out)
 
 
 def inventory_routes(cluster_health: Any) -> list[dict[str, Any]]:
@@ -340,7 +377,7 @@ def _validate_address(text: Any, where: str) -> str:
             f"{where}: {text!r} is not an address with a prefix length, e.g. 10.9.0.2/24"
         )
     try:
-        iface = ipaddress.ip_interface(text.strip())
+        iface = parse_interface(text.strip())
     except ValueError as exc:
         raise NetifError(f"{where}: {text!r} is not a valid address ({exc})") from exc
     ip = iface.ip
@@ -371,7 +408,7 @@ def _validate_route(raw: Any, where: str, addresses: list[str]) -> dict[str, Any
     dest_text = str(raw.get("destination") or "").strip()
     gw_text = str(raw.get("gateway") or "").strip()
     try:
-        dest = ipaddress.ip_network(dest_text, strict=False)
+        dest = parse_network(dest_text)
     except ValueError as exc:
         raise NetifError(f"{where}: {dest_text!r} is not a valid destination network") from exc
     if dest.prefixlen == 0:
@@ -385,7 +422,7 @@ def _validate_route(raw: Any, where: str, addresses: list[str]) -> dict[str, Any
     if not gw_text:
         raise NetifError(f"{where}: a gateway is required for the route to {dest}")
     try:
-        gw = ipaddress.ip_address(gw_text)
+        gw = parse_address(gw_text)
     except ValueError as exc:
         raise NetifError(f"{where}: {gw_text!r} is not a valid gateway address") from exc
     if gw.version != dest.version:
@@ -722,6 +759,8 @@ def netif_bundle_safe(desired: Any) -> dict[str, Any]:
     try:
         return netif_bundle(desired)
     except NetifError as exc:
+        # The node keeps its profiles; the list reads empty until it is saved again.
+        logger.warning("netif_desired_set_not_sent", error=str(exc)[:200])
         return {
             "enabled": False,
             "config_hash": "",

@@ -16,7 +16,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from croniter import CroniterBadCronError, croniter
+from croniter import CroniterBadCronError, CroniterBadDateError, croniter
+
+_NO_DATE = "invalid cron expression: it names a date that never comes"
 
 
 class InvalidCronExpression(ValueError):
@@ -27,15 +29,24 @@ class InvalidCronExpression(ValueError):
 
 
 def validate_cron(expression: str) -> None:
-    """Raise :class:`InvalidCronExpression` if ``expression``
-    isn't a valid 5-field cron string.
+    """Raise :class:`InvalidCronExpression` unless ``expression`` is a
+    five-field cron string (or an ``@daily`` style alias) with a date
+    that comes.
+
+    ``croniter`` also takes six and seven fields, and reads seconds as the
+    sixth where other schedulers put them first (#6598). Only new input is
+    held to five: the next-run helpers still read a stored longer string
+    as before.
     """
     if not expression or not expression.strip():
         raise InvalidCronExpression("cron expression is empty")
-    try:
-        croniter(expression, datetime.now(UTC))
-    except (CroniterBadCronError, ValueError, TypeError) as exc:
-        raise InvalidCronExpression(f"invalid cron expression: {exc}") from exc
+    fields = expression.split()
+    if len(fields) != 5 and not (len(fields) == 1 and fields[0].startswith("@")):
+        raise InvalidCronExpression(
+            "invalid cron expression: use five fields (minute, hour, day, month, weekday); "
+            f"got {len(fields)}"
+        )
+    compute_next_run(expression)
 
 
 def compute_next_run(expression: str, *, after: datetime | None = None) -> datetime:
@@ -44,10 +55,11 @@ def compute_next_run(expression: str, *, after: datetime | None = None) -> datet
     """
     base = (after or datetime.now(UTC)).astimezone(UTC)
     try:
-        it = croniter(expression, base)
+        return croniter(expression, base).get_next(datetime).astimezone(UTC)
+    except CroniterBadDateError as exc:
+        raise InvalidCronExpression(_NO_DATE) from exc
     except (CroniterBadCronError, ValueError, TypeError) as exc:
         raise InvalidCronExpression(f"invalid cron expression: {exc}") from exc
-    return it.get_next(datetime).astimezone(UTC)
 
 
 def compute_prev_run(expression: str, *, before: datetime) -> datetime:
@@ -56,10 +68,11 @@ def compute_prev_run(expression: str, *, before: datetime) -> datetime:
     """
     base = before.astimezone(UTC)
     try:
-        it = croniter(expression, base)
+        return croniter(expression, base).get_prev(datetime).astimezone(UTC)
+    except CroniterBadDateError as exc:
+        raise InvalidCronExpression(_NO_DATE) from exc
     except (CroniterBadCronError, ValueError, TypeError) as exc:
         raise InvalidCronExpression(f"invalid cron expression: {exc}") from exc
-    return it.get_prev(datetime).astimezone(UTC)
 
 
 def is_due(next_run_at: datetime | None, *, now: datetime | None = None) -> bool:

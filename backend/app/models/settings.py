@@ -343,9 +343,10 @@ class PlatformSettings(Base):
     # Scheduled "pull leases from DHCP server" — counterpart to the DNS
     # pull-from-server setting above, but for lease reads (Windows DHCP
     # WinRM today). Beat fires every 60s; task gates on these so the UI can
-    # change cadence without restarting celery-beat. Additive-only: lease
-    # rows are upserted by (server_id, ip_address); mirrored IPAM rows are
-    # removed by the existing lease-cleanup sweep when expires_at passes.
+    # change cadence without restarting celery-beat. Set-reconcile, not
+    # additive: lease rows are upserted by (server_id, ip_address), and what
+    # the server no longer lists is deleted with its IPAM mirror (Windows:
+    # pools and reservations too; see services/dhcp/pull_leases.py).
     dhcp_pull_leases_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # Interval in *seconds* (was minutes pre-b2f7e91d3c48). Beat ticks every
     # 10 s now, so values down to ~10 s take effect as configured; anything
@@ -573,9 +574,9 @@ class PlatformSettings(Base):
     # sweep gate — default OFF so the module ships discoverable (the
     # catalog + settings UI show) but makes NO off-prem DNS queries until
     # the operator opts in and enables at least one list. The
-    # ``interval_hours`` is the daily-ish sweep cadence, read every run so
-    # UI changes take effect without restarting beat; clamped 6..168 in
-    # the task.
+    # ``interval_hours`` is the sweep cadence, read every hourly run so UI
+    # changes take effect without restarting beat; clamped 6..168 in the
+    # task.
     dnsbl_monitoring_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa_text("false")
     )
@@ -1062,6 +1063,15 @@ class PlatformSettings(Base):
     # themselves has closed both doors and is left with the console. The two
     # settings are independent and each warns on its own.
     web_ui_allowed_cidrs: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
+
+    # #6129 — the reverse proxy the appliance's frontend nginx trusts
+    # (FRONTEND_TRUSTED_PROXY_CIDRS): canonical CIDRs, empty = trust none. The
+    # supervisor writes it into the spatium-control HelmChartConfig as
+    # ``frontend.trustedProxyCidrs``. Appliance only; Compose and Kubernetes
+    # installs set it in .env / chart values and ignore this column.
+    trusted_proxy_cidrs: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
     )
 

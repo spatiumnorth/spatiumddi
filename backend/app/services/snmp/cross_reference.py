@@ -94,6 +94,8 @@ async def cross_reference_arp(
     # New-device-watch sightings for rows created in this pass (issue #459);
     # recorded after the loop once the rows have ids.
     newly_discovered: list[tuple[IPAddress, str]] = []
+    # One address can sit in the ARP table of two interfaces; it gets one row.
+    created: set[str] = set()
 
     for arp in arp_list:
         ip_str = arp.ip_address
@@ -140,6 +142,9 @@ async def cross_reference_arp(
             counts["skipped_no_subnet"] += 1
             continue
 
+        if ip_str in created:
+            continue
+        created.add(ip_str)
         new_row = IPAddress(
             subnet_id=matched_subnet.id,
             address=ip_str,

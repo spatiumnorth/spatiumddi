@@ -1,0 +1,2 @@
+Domain: no-such-name-example.de
+Status: free

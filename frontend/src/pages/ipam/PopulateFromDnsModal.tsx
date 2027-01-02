@@ -9,6 +9,7 @@ import {
   type PopulateFromDnsCommit,
   type PopulateFromDnsPreview,
 } from "@/lib/api";
+import { usePreviewResult } from "@/lib/previewResult";
 import { cn } from "@/lib/utils";
 import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { permissionGate } from "@/hooks/usePermissions";
@@ -17,6 +18,7 @@ import {
   MODAL_BACKDROP_CLS,
   useModalDialog,
 } from "@/components/ui/use-draggable-modal";
+import { useTenantRefusal } from "@/hooks/useTenantUser";
 
 type Scope = { space_id?: string; block_id?: string; subnet_id?: string };
 
@@ -41,7 +43,6 @@ function PopulateFromDnsModal({
     useState<NonNullable<PopulateFromDnsBody["status"]>>("allocated");
   const [dynamicAction, setDynamicAction] =
     useState<NonNullable<PopulateFromDnsBody["dynamic_action"]>>("skip");
-  const [preview, setPreview] = useState<PopulateFromDnsPreview | null>(null);
   const [done, setDone] = useState<PopulateFromDnsCommit | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -73,18 +74,26 @@ function PopulateFromDnsModal({
     dynamic_action: dynamicAction,
   });
 
+  // #6913 — the preview lasts only while the request stays as it was.
+  const [previewed, beginPreview] = usePreviewResult<
+    PopulateFromDnsBody,
+    PopulateFromDnsPreview
+  >(body());
+  const preview = previewed?.value ?? null;
+
   async function run(kind: "preview" | "commit") {
+    const req = kind === "preview" ? beginPreview() : null;
     setBusy(true);
     setError(null);
     try {
-      if (kind === "preview") {
-        setPreview(await ipamIoApi.previewPopulateFromDns(body()));
-      } else {
-        setDone(await ipamIoApi.commitPopulateFromDns(body()));
+      if (req) {
+        req.accept(await ipamIoApi.previewPopulateFromDns(req.settings));
+      } else if (previewed) {
+        setDone(await ipamIoApi.commitPopulateFromDns(previewed.settings));
         onCommitted();
       }
     } catch (e) {
-      setError(formatApiError(e, `${kind} failed`));
+      if (!req || req.current()) setError(formatApiError(e, `${kind} failed`));
     } finally {
       setBusy(false);
     }
@@ -157,7 +166,6 @@ function PopulateFromDnsModal({
                         type="checkbox"
                         checked={zoneIds.includes(z.id)}
                         onChange={(e) => {
-                          setPreview(null);
                           setZoneIds((cur) =>
                             e.target.checked
                               ? [...cur, z.id]
@@ -177,7 +185,6 @@ function PopulateFromDnsModal({
                     aria-label="Status"
                     value={status}
                     onChange={(e) => {
-                      setPreview(null);
                       setStatus(e.target.value as typeof status);
                     }}
                     className="rounded border bg-background px-2 py-1"
@@ -195,7 +202,6 @@ function PopulateFromDnsModal({
                     aria-label="Dynamic records"
                     value={dynamicAction}
                     onChange={(e) => {
-                      setPreview(null);
                       setDynamicAction(e.target.value as typeof dynamicAction);
                     }}
                     className="rounded border bg-background px-2 py-1"
@@ -323,7 +329,12 @@ export function PopulateFromDnsButton({
   onCommitted: () => void;
 }) {
   const [open, setOpen] = useState(false);
-  const gate = permissionGate(canWrite, "Requires write permission on subnets");
+  // The API refuses a tenant user the preview and the commit, as the DNS pages.
+  const tenantRefusal = useTenantRefusal();
+  const gate = permissionGate(
+    canWrite && !tenantRefusal,
+    tenantRefusal ?? "Requires write permission on subnets",
+  );
   return (
     <>
       <button

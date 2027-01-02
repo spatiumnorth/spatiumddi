@@ -51,8 +51,9 @@ from typing import Any
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.permissions import user_has_permission
 from app.models.address_set import AddressSet
-from app.models.auth import APIToken, Role
+from app.models.auth import APIToken, Role, User
 from app.models.bacnet import BACnetDevice
 from app.models.circuit import Circuit
 from app.models.dicom import DICOMApplicationEntity
@@ -66,17 +67,18 @@ from app.models.overlay import OverlaySite
 from app.models.time_bound_grant import TimeBoundGrant
 from app.models.wol_schedule import WolSchedule
 from app.services.dns.sync_check import reverse_zone_network
+from app.services.feature_modules import is_module_enabled
 
-# (label, model, column) for every SET NULL link we re-point.
-LINKS: tuple[tuple[str, Any, str], ...] = (
-    ("circuit A-end", Circuit, "a_end_subnet_id"),
-    ("circuit Z-end", Circuit, "z_end_subnet_id"),
-    ("NAT mapping", NATMapping, "internal_subnet_id"),
-    ("BACnet device", BACnetDevice, "subnet_id"),
-    ("DICOM application entity", DICOMApplicationEntity, "subnet_id"),
-    ("LoRaWAN gateway", LoRaWANGateway, "subnet_id"),
-    ("overlay site loopback", OverlaySite, "loopback_subnet_id"),
-    ("auto reverse zone link", DNSZone, "linked_subnet_id"),
+# (label, plural label, model, column) for every SET NULL link we re-point.
+LINKS: tuple[tuple[str, str, Any, str], ...] = (
+    ("circuit A-end", "circuit A-ends", Circuit, "a_end_subnet_id"),
+    ("circuit Z-end", "circuit Z-ends", Circuit, "z_end_subnet_id"),
+    ("NAT mapping", "NAT mappings", NATMapping, "internal_subnet_id"),
+    ("BACnet device", "BACnet devices", BACnetDevice, "subnet_id"),
+    ("DICOM application entity", "DICOM application entities", DICOMApplicationEntity, "subnet_id"),
+    ("LoRaWAN gateway", "LoRaWAN gateways", LoRaWANGateway, "subnet_id"),
+    ("overlay site loopback", "overlay site loopbacks", OverlaySite, "loopback_subnet_id"),
+    ("auto reverse zone link", "auto reverse zone links", DNSZone, "linked_subnet_id"),
 )
 
 
@@ -93,6 +95,12 @@ class Dependents:
     # Grants (role permissions, API-token grants, live time-bound grants) that
     # name the subnet(s) by id, keyed by resource_type.
     subnet_grants: int = 0
+
+
+def _count_links(dep: Dependents) -> str:
+    """The counted links as the split and merge warnings list them, plural and all."""
+    plurals = {label: plural for label, plural, _model, _col in LINKS}
+    return ", ".join(f"{n} {k if n == 1 else plurals[k]}" for k, n in sorted(dep.links.items()))
 
 
 async def load_dependents(db: AsyncSession, subnet_ids: list[uuid.UUID]) -> Dependents:
@@ -128,7 +136,7 @@ async def load_dependents(db: AsyncSession, subnet_ids: list[uuid.UUID]) -> Depe
         if wanted & set(_selector_subnet_ids(sch))
     ]
     out.subnet_grants = await count_grants(db, "subnet", [str(i) for i in subnet_ids])
-    for label, model, col in LINKS:
+    for label, _plural, model, col in LINKS:
         n = (
             await db.scalar(
                 select(func.count()).select_from(model).where(getattr(model, col).in_(subnet_ids))
@@ -142,6 +150,21 @@ async def load_dependents(db: AsyncSession, subnet_ids: list[uuid.UUID]) -> Depe
 def _selector_subnet_ids(sch: WolSchedule) -> list[str]:
     raw = (sch.target_selector or {}).get("subnet_ids")
     return [str(x) for x in raw] if isinstance(raw, list) else []
+
+
+async def may_name_wake_schedules(db: AsyncSession, user: User) -> bool:
+    """Whether a preview may name the Wake-on-LAN schedules it counts: the
+    Wake Scheduler is on, and its own read routes would admit the caller."""
+    if not any(user_has_permission(user, "read", t) for t in ("wol_schedule", "use_network_tools")):
+        return False
+    return await is_module_enabled(db, "tools.wake_scheduler")
+
+
+def _wol_subject(dep: Dependents, named: bool) -> str:
+    """How a preview warning refers to the schedules: the count, with their
+    names for a caller who may read them."""
+    names = f" ({_wol_names(dep)})" if named else ""
+    return f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s){names}"
 
 
 def _wol_names(dep: Dependents, limit: int = 10) -> str:
@@ -262,9 +285,17 @@ def _ip(value: Any) -> Any:
     return ipaddress.ip_address(str(value))
 
 
+def _child_at(value: Any, child_nets: list[Any]) -> int:
+    """The position of an address among a split's children, which are all one
+    size, adjacent and in address order. Out of range for an address outside."""
+    first = child_nets[0]
+    return (int(value) - int(first.network_address)) // int(first.num_addresses)
+
+
 def _set_pieces(aset: AddressSet, child_nets: list[Any]) -> list[tuple[int, dict[str, Any]]]:
     """Per child index, the range fields of this set clipped to that child."""
     pieces: list[tuple[int, dict[str, Any]]] = []
+    version = child_nets[0].version
     if aset.range_kind == "explicit":
         buckets: dict[int, list[str]] = {}
         for raw in aset.explicit_addresses or []:
@@ -272,26 +303,30 @@ def _set_pieces(aset: AddressSet, child_nets: list[Any]) -> list[tuple[int, dict
                 addr = _ip(raw)
             except ValueError:
                 continue
-            for i, net in enumerate(child_nets):
-                if addr.version == net.version and addr in net:
-                    buckets.setdefault(i, []).append(str(raw))
-                    break
+            i = _child_at(addr, child_nets)
+            if addr.version == version and 0 <= i < len(child_nets):
+                buckets.setdefault(i, []).append(str(raw))
         for i in sorted(buckets):
             pieces.append((i, {"explicit_addresses": buckets[i]}))
         return pieces
     if aset.start_address is None or aset.end_address is None:
         return [(0, {})]
     start, end = _ip(aset.start_address), _ip(aset.end_address)
-    for i, net in enumerate(child_nets):
-        if start.version != net.version:
-            continue
+    if start.version != version:
+        return pieces
+    lo_i = max(0, _child_at(start, child_nets))
+    hi_i = min(len(child_nets) - 1, _child_at(end, child_nets))
+    for i in range(lo_i, hi_i + 1):
+        net = child_nets[i]
         lo, hi = max(start, net[0]), min(end, net[-1])
         if lo <= hi:
             pieces.append((i, {"start_address": str(lo), "end_address": str(hi)}))
     return pieces
 
 
-def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
+def split_warnings(
+    dep: Dependents, child_nets: list[Any], *, name_schedules: bool = False
+) -> list[str]:
     out: list[str] = []
     if dep.address_sets:
         multi = sum(1 for a in dep.address_sets if len(_set_pieces(a, child_nets)) > 1)
@@ -323,7 +358,7 @@ def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
         )
     if dep.wol_schedules:
         out.append(
-            f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s) ({_wol_names(dep)}) target "
+            f"{_wol_subject(dep, name_schedules)} target "
             "the parent subnet; "
             "they are re-pointed to every child so they keep waking the same hosts."
         )
@@ -333,7 +368,7 @@ def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
             "copied onto every child so the holders keep their access."
         )
     if dep.links:
-        what = ", ".join(f"{n} {k}" for k, n in sorted(dep.links.items()))
+        what = _count_links(dep)
         out.append(
             f"Links to the parent ({what}) are re-pointed to the first child "
             "(an auto reverse zone goes to the child it covers); review them afterwards."
@@ -444,8 +479,12 @@ async def _split_reverse_zone_links(
         covered = reverse_zone_network(zone_name)
         if covered is None:
             continue
-        for net, child in zip(child_nets, children, strict=True):
-            if net.version == covered.version and net.overlaps(covered):
+        # The first child the zone overlaps: the one holding its first
+        # address, or the first of all when the zone starts below the parent.
+        i = max(0, _child_at(covered.network_address, child_nets))
+        if i < len(children) and child_nets[i].version == covered.version:
+            if child_nets[i].overlaps(covered):
+                child = children[i]
                 # A set-based UPDATE like _repoint_links, not an ORM write: the
                 # audit-chain lock is already held here, and a zone row flushed
                 # after it is the #3503 lock-order violation.
@@ -455,11 +494,10 @@ async def _split_reverse_zone_links(
                     .values(linked_subnet_id=child.id)
                     .execution_options(synchronize_session=False, include_deleted=True)
                 )
-                break
 
 
 async def _repoint_links(db: AsyncSession, old_ids: list[uuid.UUID], new_id: uuid.UUID) -> None:
-    for _label, model, col in LINKS:
+    for _label, _plural, model, col in LINKS:
         await db.execute(
             update(model)
             .where(getattr(model, col).in_(old_ids))
@@ -506,7 +544,7 @@ def merge_conflicts(dep: Dependents) -> list[tuple[str, str]]:
     return out
 
 
-def merge_warnings(dep: Dependents) -> list[str]:
+def merge_warnings(dep: Dependents, *, name_schedules: bool = False) -> list[str]:
     out: list[str] = []
     if dep.address_sets:
         out.append(
@@ -533,7 +571,7 @@ def merge_warnings(dep: Dependents) -> list[str]:
         )
     if dep.wol_schedules:
         out.append(
-            f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s) ({_wol_names(dep)}) target "
+            f"{_wol_subject(dep, name_schedules)} target "
             "a source subnet; "
             "they are re-pointed to the merged subnet."
         )
@@ -545,7 +583,7 @@ def merge_warnings(dep: Dependents) -> list[str]:
             "to it; re-grant on the merged subnet afterwards if intended."
         )
     if dep.links:
-        what = ", ".join(f"{n} {k}" for k, n in sorted(dep.links.items()))
+        what = _count_links(dep)
         out.append(f"Links to the sources ({what}) are re-pointed to the merged subnet.")
     return out
 

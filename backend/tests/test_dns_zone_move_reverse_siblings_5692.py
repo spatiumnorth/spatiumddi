@@ -98,6 +98,9 @@ async def test_sync_dns_says_where_the_ptrs_stayed(
     reason = pv["reverse_zone_skipped_reason"]
     assert "No reverse zone covers this subnet" in reason
     assert "exists in DNS group" in reason
+    # The counts-only summary says it too, for Sync All (#5927).
+    r = await client.get(f"/api/v1/ipam/subnets/{sid}/dns-sync/summary", headers=headers)
+    assert r.json()["reverse_zone_skipped_reason"] == reason
 
 
 async def _commit_move(client: AsyncClient, token: str, zone: DNSZone, dst: DNSServerGroup):

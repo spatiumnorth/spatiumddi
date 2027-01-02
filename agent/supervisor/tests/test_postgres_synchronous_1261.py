@@ -161,7 +161,7 @@ def test_render_clamps_on_the_size_the_cluster_is_moving_to(monkeypatch) -> None
     for target, want in ((1, False), (2, True)):
         written.clear()
         k8s_api.apply_control_plane_overrides(
-            target, "", cnpg_instances=3, postgres_synchronous=cfg
+            target, "", cnpg_instances=3, cnpg_ready=3, postgres_synchronous=cfg
         )
         syn = yaml.safe_load(written["doc"])["postgresql"]["cnpg"].get("synchronous")
         if want:

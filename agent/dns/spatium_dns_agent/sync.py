@@ -52,7 +52,7 @@ from .config_apply import (
     Quarantine,
     truncate_error,
 )
-from .drivers.base import SERIAL_UNREAD, DriverBase, HeldZone
+from .drivers.base import SERIAL_UNREAD, DriverBase, HeldZone, holds_render
 from .fetch import OPS_ONLY_HEADER, get_config
 from .instance import (
     AGENT_INSTANCE,
@@ -248,14 +248,21 @@ def _partial_apply_error(held: Sequence[HeldZone], refused: Sequence[str]) -> st
     # no change to its data will load it, so it is worded apart from the zones
     # named-checkzone refused (#1403).
     for group, lead in (
-        ([h for h in held if not h.name_hold], "named-checkzone refused {count}, held back until the data loads"),
+        ([h for h in held if not h.name_hold and not h.unsigned], "named-checkzone refused {count}, held back until the data loads"),
         ([h for h in held if h.name_hold], "the agent holds back {count} whose name is too long for its files"),
+        ([h for h in held if h.unsigned], "BIND9 cannot sign {count} with a TTL over one day, served unsigned until every TTL is 86400 or less"),
     ):
         if not group:
             continue
         zones = "; ".join(
             f"{h.zone}{f' (view {h.view})' if h.view else ''}: {h.reason} ("
-            + ("still served from its last good copy" if h.served else "not served")
+            + (
+                "served unsigned"
+                if h.unsigned
+                else "still served from its last good copy"
+                if h.served
+                else "not served"
+            )
             + ")"
             for h in group
         )
@@ -292,10 +299,14 @@ class SyncLoop:
     # Class default so a loop built without __init__ (tests) reads "not known".
     _live_etag: str | None = None
     _retire_held = False
+    # #7311 — see ``_bootstrap_apply``.
+    _cache_etag: str | None = None
     # #5025 — see ``_report_served_serials``.
     _draining = False
     _served_deferred_since: float | None = None
     _ops_touched_zones: set[str] | None = None
+    #: #6011 — the BIND9 signature watch; None for every other driver.
+    dnssec_guard: Any = None
 
     def __init__(
         self,
@@ -326,6 +337,14 @@ class SyncLoop:
         # on its etag while the last-known-good serves. See
         # ``_confirm_live_bundle``.
         self._live_etag: str | None = None
+        # #7311 — etag of the cached bundle the daemon was rendered from at
+        # startup, until the control plane says it is current or another one is
+        # rendered. The cache can be any age: an appliance engine switched back
+        # in Fleet (the other engine's agent acked the ops meanwhile, for the
+        # same server row), a rolled-back or restored state directory. A newer
+        # bundle's records then reach the daemon by no op, and in a group
+        # without views they move no structural etag, so it is rendered whole.
+        self._cache_etag: str | None = None
         # structural_etag of the bundle _apply_with_revert is applying, so a
         # failure is quarantined by structure (#2647).
         self._applying_structural: str | None = None
@@ -357,6 +376,12 @@ class SyncLoop:
         # poll must not read the degraded verdict as stale and clear it.
         self._zones_refused = False
         self.heartbeat.config_apply = self.apply_status
+        # #6011 — the warning this loop raised for what the BIND9 signature
+        # watch (set by the supervisor) could not repair.
+        self._unsigned_status: ApplyStatus | None = None
+        self._rerender_wanted = threading.Event()
+        self._resign_wanted: set[tuple[str, str | None]] = set()
+        self._resign_lock = threading.Lock()
         # #1854 — the bundle last applied structurally, so the DNSSEC state
         # (DS + per-key) can be re-read between reloads. BIND moves a key's
         # DS from not-submittable to submittable hours after signing, and
@@ -465,6 +490,7 @@ class SyncLoop:
             self._guarded_apply(bundle, etag)
             self._live_etag = etag
             self._current_structural_etag = self._applied_fingerprint(bundle)
+            self._cache_etag = etag or ""
             if not booting_from_previous:
                 # Zones refused or held back are reported, not reverted —
                 # see ``_report_partial_apply`` — and the bundle is still
@@ -586,6 +612,71 @@ class SyncLoop:
             if reason.startswith("config_apply_"):
                 self.heartbeat.daemon_status = {"status": "ok"}
 
+    def _report_unsigned_zones(self) -> None:
+        """Say on the server row that a signed zone is served unsigned (#6011).
+
+        Same channel as a held retire pass (``reverted`` + the partial prefix),
+        only for zones a re-sign did not repair, and never over a verdict about
+        a config apply."""
+        zones = tuple(getattr(self.dnssec_guard, "unsigned", ()) or ())
+        ours = self._unsigned_status is not None and self.apply_status is self._unsigned_status
+        if zones and (ours or self.apply_status.healthy):
+            error = truncate_error(
+                f"{PARTIAL_APPLY_PREFIX}{len(zones)} signed zone(s) served without DNSSEC "
+                "signatures, and re-signing did not repair them (restart this DNS server): "
+                + ", ".join(zones)
+            )
+            if ours and self.apply_status.error == error:
+                return
+            self.apply_status = self._unsigned_status = ApplyStatus(
+                status=STATUS_REVERTED,
+                etag=self._live_etag,
+                failed_etag=self._live_etag,
+                phase=PHASE_RELOAD,
+                error=error,
+            )
+            self.heartbeat.config_apply = self.apply_status
+            self.heartbeat.daemon_status = {
+                **self.heartbeat.daemon_status,
+                "status": "degraded",
+                "reason": f"config_apply_{STATUS_REVERTED}: {error}",
+            }
+        elif not zones and ours:
+            self.apply_status = ApplyStatus(status=STATUS_OK, etag=self._live_etag)
+            self._unsigned_status = None
+            self.heartbeat.config_apply = self.apply_status
+            reason = str(self.heartbeat.daemon_status.get("reason") or "")
+            if reason.startswith("config_apply_"):
+                self.heartbeat.daemon_status = {"status": "ok"}
+
+    def request_rerender(self) -> None:
+        """Apply the next bundle in full though nothing in it changed (#6011):
+        the render also depends on the keys on disk."""
+        self._rerender_wanted.set()
+
+    def request_resign(self, zones: list[tuple[str, str | None]]) -> None:
+        """Have the next turn of this loop sign ``zones`` again from their raw
+        copies (#6011). Done here, so it cannot run into an apply."""
+        with self._resign_lock:
+            self._resign_wanted.update(zones)
+
+    def _take_resign(self) -> None:
+        with self._resign_lock:
+            zones, self._resign_wanted = self._resign_wanted, set()
+        if not zones:
+            return
+        try:
+            self.driver.resign_from_raw(sorted(zones, key=str))  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 — the watch asks again
+            log.exception("dnssec_resign_failed")
+        finally:
+            if self.dnssec_guard is not None:
+                self.dnssec_guard.resigned(sorted(zones, key=str))
+
+    def applied_zones(self) -> tuple[dict[str, Any] | None, list[str]]:
+        """The zones last applied and the view names, for the signature watch."""
+        return self._dnssec_bundle, [str(v["name"]) for v in self._applied_views]
+
     def _guarded_apply(self, bundle: dict[str, Any], etag: str | None) -> None:
         """``driver.apply_config`` under the #2019 death-during-apply marker.
 
@@ -702,7 +793,9 @@ class SyncLoop:
 
     def _set_aside_live_tree(self) -> None:
         live = self.cfg.state_dir / "rendered"
-        if not live.exists():
+        # The empty one a start makes must not replace a tree already held: a
+        # start killed during a hold left the zones' only copies there (#6147).
+        if not holds_render(live):
             return
         held = self.cfg.state_dir / "rendered.held"
         try:
@@ -948,6 +1041,7 @@ class SyncLoop:
             return
         self._current_etag = prev_etag
         self._current_structural_etag = self._applied_fingerprint(prev_bundle)
+        self._cache_etag = prev_etag or ""
         self._arm_boot_report(prev_bundle)
         self.apply_status = ApplyStatus(
             status=STATUS_REVERTED,
@@ -1189,6 +1283,12 @@ class SyncLoop:
         death. A 401/404 re-registration does not exit (#2052)."""
         self._guard.disarm()
 
+    def _take_rerender(self) -> None:
+        if self._rerender_wanted.is_set():
+            self._rerender_wanted.clear()
+            self._current_etag = None
+            self._current_structural_etag = None
+
     def _poll_once(self) -> None:
         gen = reauth_generation()
         if gen != self._reauth_gen:
@@ -1272,6 +1372,10 @@ class SyncLoop:
         if resp.status_code == 304:
             self._draining = False
             if self._live_etag is not None and self._live_etag == self._current_etag:
+                # #7311 — only a 304 for the cache's own etag says it is current:
+                # ops alone move the live etag past a render that failed.
+                if self._current_etag == self._cache_etag:
+                    self._cache_etag = None
                 self._confirm_live_bundle()
             self._retry_released_zones()
             return
@@ -1379,7 +1483,17 @@ class SyncLoop:
         # Record CRUD bumps the full etag but not structural_etag, so the
         # daemon stays running and ops are applied incrementally below.
         new_structural = bundle.get("structural_etag")
-        if not head_only and new_structural != self._current_structural_etag:
+        # #7311 — a bundle that differs from the cache the daemon was started
+        # from is rendered whatever its structure says, until one render
+        # lands or the control plane confirms the cache, so a plain restart
+        # with nothing changed renders nothing twice. A quarantined structure
+        # keeps to its backoff.
+        if etag == self._cache_etag:
+            self._cache_etag = None
+        cache_stale = self._cache_etag is not None and not self._quarantine.blocks(
+            etag, new_structural
+        )
+        if not head_only and (new_structural != self._current_structural_etag or cache_stale):
             # #882 — a bundle that already failed is not retried on every
             # poll. Advancing ``_current_etag`` parks the long-poll on a 304
             # until either the operator saves something different or the
@@ -1408,6 +1522,7 @@ class SyncLoop:
                 self._return_unapplied_ops(bundle, "the structural apply failed")
                 return
             self._current_structural_etag = self._applied_fingerprint(bundle)
+            self._cache_etag = None
             log.info("structural_reload_applied", structural_etag=new_structural)
 
             # Post the serials we just rendered so the control plane can
@@ -1415,10 +1530,14 @@ class SyncLoop:
             # roll back the apply (we already serve the new config). A zone
             # held back (#1403) is not serving the serial it was rendered
             # with, so it is left out and keeps the serial it last reported.
-            self._report_zone_state(bundle, skip=self._unconverged_zone_keys())
             # This bundle replaces the one applied at startup, and its report
             # covers the same question.
             self._boot_report_bundle = None
+            if not self._report_zone_state(bundle, skip=self._unconverged_zone_keys()):
+                # #7319 — sent again at the next polls. After a restore the control
+                # plane waits for this one, and PowerDNS has no other for a zone that
+                # does not change.
+                self._arm_boot_report(bundle)
 
             # DNSSEC (issue #49): BIND9 signs inline from the rendered
             # config, so after a structural reload we read each signed
@@ -1529,6 +1648,7 @@ class SyncLoop:
             and not self.apply_status.healthy
             and not self.driver.held_back
             and not self._zones_refused
+            and self.apply_status is not self._unsigned_status
         ):
             self.apply_status = ApplyStatus(status=STATUS_OK, etag=etag)
             recovered = True
@@ -1827,6 +1947,9 @@ class SyncLoop:
             etag=etag,
             held_back=[f"{h.zone} ({h.view})" if h.view else h.zone for h in held][:5],
             refused=refused[:5],
+            # The lists above are cut at five; the row's note names them all.
+            held_back_count=len(held),
+            refused_count=len(refused),
         )
         return True
 
@@ -2235,7 +2358,14 @@ class SyncLoop:
 
     def run(self) -> None:
         while not self._stop.is_set():
+            self._take_rerender()
+            self._take_resign()
+            try:
+                self.driver.send_due_notifies()
+            except Exception:  # noqa: BLE001 — the daemon sends them later by itself
+                log.exception("send_due_notifies_failed")
             self._poll_once()
+            self._report_unsigned_zones()
             if time.monotonic() >= self._dnssec_refresh_at:
                 self._refresh_dnssec_state()
             if time.monotonic() >= self._key_prune_at:

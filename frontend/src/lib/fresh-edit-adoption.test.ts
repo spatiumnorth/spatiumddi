@@ -51,6 +51,7 @@ const REQUIRED = [
   "pages/network/BACnetDevicesPage.tsx",
   "pages/network/E911Page.tsx",
   "pages/network/looking-glass/SessionsTab.tsx",
+  "pages/network/looking-glass/BMPRouters.tsx", // #4625
   "pages/admin/DomainsPage.tsx",
   "pages/admin/ChangeRequestsPage.tsx",
   "pages/admin/AlertsPage.tsx",

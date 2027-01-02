@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { SavedNoticeModal } from "@/components/ui/saved-notice-modal";
+import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   dhcpApi,
@@ -8,13 +9,22 @@ import {
 } from "@/lib/api";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
+import {
+  CollisionWarningBanner,
+  parseCollisionWarnings,
+  type CollisionWarning,
+} from "@/components/CollisionWarnings";
 import { hostnameError } from "@/lib/dnsNames";
+import {
+  takeoverWarnings,
+  TakeoverWarningBanner,
+} from "@/components/TakeoverWarnings";
 import {
   staticDuidField,
   staticIdentityMissing,
   staticMacField,
 } from "@/lib/formPayloads";
-import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
+import { Modal, Field, Btns, inputCls, errMsg, isGone } from "./_shared";
 import { FormError } from "@/components/ui/form-error";
 
 type StaticModalProps = {
@@ -66,6 +76,19 @@ function StaticModalForm({
   const isV6 = scope.address_family === "ipv6";
   const [duid, setDuid] = useState(staticAssignment?.duid ?? "");
   const [error, setError] = useState("");
+  // What the person has to confirm: the address is the gateway's or another
+  // host's (#6488, #6489), or the name is in use (#6229). The next Save goes on
+  // anyway.
+  const [takeover, setTakeover] = useState<string[] | null>(null);
+  const [shared, setShared] = useState<CollisionWarning[] | null>(null);
+  const confirming = !!(takeover || shared);
+  // A warning belongs to the reservation it was given for.
+  useEffect(() => {
+    setTakeover(null);
+    setShared(null);
+  }, [ip, mac, duid, hostname]);
+  // #6120 — what the save also changed on the reservation's address.
+  const [notes, setNotes] = useState<string[]>([]);
   // Hostname is optional here — only validate (and block submit) when non-empty.
   const hostnameErr = hostname.trim() ? hostnameError(hostname) : null;
 
@@ -90,7 +113,9 @@ function StaticModalForm({
         client_id: clientId || null,
         ...staticDuidField({ isV6, duid }, editing),
       };
-      if (!editing) return dhcpApi.createStatic(scope.id, data);
+      const force = confirming ? { force: true } : {};
+      if (!editing)
+        return dhcpApi.createStatic(scope.id, { ...data, ...force });
       // Send only what changed (#3076): an untouched Save writes nothing to
       // the reservation, its IPAM address or DNS.
       const st = staticAssignment!;
@@ -107,20 +132,49 @@ function StaticModalForm({
         duid: isV6 ? data.duid : undefined,
       });
       if (Object.keys(diff).length === 0) return Promise.resolve(st);
-      return dhcpApi.updateStatic(scope.id, st.id, diff);
+      return dhcpApi.updateStatic(scope.id, st.id, { ...diff, ...force });
     },
-    onSuccess: () => {
+    onSuccess: (saved) => {
       qc.invalidateQueries({ queryKey: ["dhcp-statics", scope.id] });
       // Static upserts an IPAM row (status=static_dhcp) — refresh IPAM views.
       qc.invalidateQueries({ queryKey: ["addresses", scope.subnet_id] });
       // The mirror row moves the subnet's and its blocks' counts (#2533).
       qc.invalidateQueries({ queryKey: ["subnets"] });
       qc.invalidateQueries({ queryKey: ["blocks"] });
-      qc.invalidateQueries({ queryKey: ["subnet-dns-sync", scope.subnet_id] });
+      qc.invalidateQueries({
+        queryKey: ["dns-sync-summary", scope.subnet_id],
+      });
+      qc.invalidateQueries({
+        queryKey: ["dns-sync-preview", "subnet", scope.subnet_id],
+      });
+      if (saved?.warnings?.length) {
+        setNotes(saved.warnings);
+        return;
+      }
       onClose();
     },
-    onError: (e) => setError(errMsg(e, "Conflict or validation error")),
+    onError: (e) => {
+      if (isGone(e))
+        qc.invalidateQueries({ queryKey: ["dhcp-statics", scope.id] });
+      const lines = takeoverWarnings(e);
+      const names = parseCollisionWarnings(e)?.filter(
+        (w) => w.kind === "fqdn_collision",
+      );
+      const found = names?.length ? names : null;
+      setTakeover(lines);
+      setShared(found);
+      setError(lines || found ? "" : errMsg(e, "Conflict or validation error"));
+    },
   });
+
+  if (notes.length > 0)
+    return (
+      <SavedNoticeModal
+        title="Reservation saved"
+        notes={notes}
+        onClose={onClose}
+      />
+    );
 
   return (
     <Modal
@@ -189,7 +243,7 @@ function StaticModalForm({
           </Field>
           <Field
             label="Client ID"
-            hint="Optional DHCP client identifier override"
+            hint="Optional, kept for reference. Kea matches on the MAC address (or the DUID on IPv6)."
           >
             <input
               className={inputCls}
@@ -223,8 +277,11 @@ function StaticModalForm({
             {error}
           </FormError>
         )}
+        {takeover && <TakeoverWarningBanner messages={takeover} />}
+        {shared && <CollisionWarningBanner warnings={shared} />}
         <Btns
           onClose={onClose}
+          label={confirming ? "Save anyway" : undefined}
           pending={mut.isPending}
           disabled={!!hostnameErr || staticIdentityMissing({ isV6, mac, duid })}
         />

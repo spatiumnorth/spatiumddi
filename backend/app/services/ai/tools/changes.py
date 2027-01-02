@@ -23,7 +23,7 @@ Apply, and the backing ``approve_change_request`` / ``reject_change_request``
 Operations enforce the full two-person spine server-side (approver !=
 requester, approver holds ``{approve, change_request}`` AND the underlying
 operation's ``required_permission``, plus a stale-state re-preview). The
-human who clicks Apply becomes the approver, so the second-person
+human who clicks Approve becomes the approver, so the second-person
 constraint the feature exists to enforce is preserved end-to-end.
 """
 
@@ -48,7 +48,7 @@ from app.services.ai.operations import (
     RejectChangeRequestArgs,
 )
 from app.services.ai.tools.base import register_tool
-from app.services.approvals.service import approval_refusal
+from app.services.approvals.service import approval_refusal, not_made_reason
 
 MODULE = "governance.approvals"
 
@@ -78,6 +78,10 @@ def _cr_to_dict(cr: ChangeRequest, user: User) -> dict[str, Any]:
         "resource_id": cr.resource_id,
         "resource_display": cr.resource_display,
         "state": cr.state,
+        # An ``executed`` row need not have changed anything (#7424).
+        "not_made": not_made_reason(cr.result),
+        "nothing_left_to_change": bool((cr.result or {}).get("idempotent"))
+        and not_made_reason(cr.result) is None,
         "risk_reason": cr.risk_reason,
         "requested_by": cr.requested_by_display,
         "decided_by": cr.decided_by_display,
@@ -117,6 +121,8 @@ class FindChangeRequestsArgs(BaseModel):
         "(deletes, etc.) a policy queued for a second operator's approval. "
         "Each row carries the operation, frozen target, state, who "
         "requested it, who decided it, the rendered preview, and the TTL. "
+        "An executed row with not_made set was approved but its change was "
+        "not made. "
         "Use to answer 'what's waiting for approval?' or 'show pending "
         "subnet deletes'. Read-only."
     ),
@@ -198,7 +204,7 @@ async def count_change_requests(
 # Operation, run preview(), persist an AIOperationProposal on success,
 # return the kind="proposal" card the chat drawer renders. The tool is
 # read-only (writes=False); the mutation only lands when a human clicks
-# Apply. Default-enabled (NN #13): no secrets, no off-prem call — and the
+# Approve. Default-enabled (NN #13): no secrets, no off-prem call — and the
 # blast radius is *narrowed* by the two-person spine, since the apply step
 # re-enforces approver != requester + the underlying op's permission. The
 # module gate (governance.approvals, default-off) keeps them invisible
@@ -246,7 +252,7 @@ async def _propose_decision(
     description=(
         "Prepare an approval proposal for a pending two-person change "
         "request (#62). Pass change_request_id (UUID) and an optional note. "
-        "The proposal must be applied by a human operator clicking Apply — "
+        "The proposal must be applied by a human operator clicking Approve — "
         "that operator becomes the approver, the underlying operation's "
         "preview re-runs as a stale-state guard, and it executes under the "
         "approver's identity. You can never self-approve. The server "
@@ -274,7 +280,7 @@ async def propose_approve_change_request(
     description=(
         "Prepare a rejection proposal for a pending two-person change "
         "request (#62). Pass change_request_id (UUID) and an optional note. "
-        "On Apply the request is rejected and the underlying operation does "
+        "On Approve the request is rejected and the underlying operation does "
         "NOT run. The rejecter may not be the requester (a self-reject is a "
         "cancel). Returns a kind='proposal' card; never call twice for the "
         "same id."

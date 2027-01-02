@@ -8,7 +8,7 @@ Two endpoints today, both superadmin-only:
 * ``POST /backup/restore`` — multipart upload (zip file +
   passphrase + confirmation phrase). Validates the archive, takes
   a pre-restore safety dump, replays the SQL via
-  ``psql --single-transaction``, returns a JSON outcome summary.
+  ``psql`` in one transaction, returns a JSON outcome summary.
 
 Phase 1b will add backup-target rows + scheduled remote
 destinations (S3 / SCP / Azure / etc.) under the same router
@@ -17,7 +17,7 @@ prefix.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 import structlog
@@ -26,6 +26,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Request,
     UploadFile,
 )
 from fastapi.responses import StreamingResponse
@@ -33,25 +34,39 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import DB, SuperAdmin
 from app.api.pre_body_auth import PreBodyAuthRoute
+from app.api.stepup import require_operator_stepup
 from app.config import settings
 from app.core.content_disposition import content_disposition
+from app.core.request_meta import get_trusted_client_ip
 from app.core.responses import ZipResponse
 from app.models.audit import AuditLog
+from app.models.settings import PlatformSettings
 from app.services.api_token_scopes import token_write
 from app.services.backup import (
     BackupArchiveError,
     BackupCryptoError,
     BackupRestoreError,
+    access_restrictions,
     apply_backup_restore,
     build_backup_archive,
 )
 from app.services.backup.crypto import HINT_REVEALS_PASSPHRASE, hint_reveals_passphrase
+from app.services.backup.restore_audit import record_failed_restore
 from app.services.backup.sections import SECTIONS, SECTIONS_BY_KEY, also_restored_by_section
+
+
+class _ArrivalStampedRoute(PreBodyAuthRoute):
+    """Also notes when a request began to arrive, so an authenticator code sent
+    with an upload is judged at that moment and not when the upload ends."""
+
+    async def before_body(self, request: Request) -> None:
+        request.state.received_at = datetime.now(UTC)
+
 
 # nginx admits up to 2 GiB on /api/v1/backup/ with request buffering off,
 # so every body here is authorised from its headers before it is read
 # (app.api.pre_body_auth).
-router = APIRouter(route_class=PreBodyAuthRoute)
+router = APIRouter(route_class=_ArrivalStampedRoute)
 logger = structlog.get_logger(__name__)
 
 # Hard ceiling on uploaded backup archives. SpatiumDDI installs are
@@ -136,6 +151,8 @@ async def create_and_download_backup(
     passphrase: str = Form(..., min_length=8, max_length=512),
     passphrase_hint: str = Form(default="", max_length=200),
     exclude_secrets: bool = Form(default=False),
+    stepup_password: str | None = Form(default=None),
+    stepup_totp_code: str | None = Form(default=None),
 ) -> StreamingResponse:
     """Build a backup archive synchronously and stream it as a
     zip download. Operator passphrase is required (min 8 chars) so
@@ -147,9 +164,14 @@ async def create_and_download_backup(
     drives pg_dump, then roll back. The dumped archive contains
     no decryptable credentials — operators can share it with
     support / consultants without leaking integration creds /
-    auth-provider secrets / TSIG keys / etc. Restoring such an
-    archive yields an install with empty credential fields; the
-    operator re-enters them by hand.
+    auth-provider secrets / TSIG keys / etc. A login or token typed
+    inside an address or header line is masked, the host kept.
+    Restoring such an archive yields an install with empty credential
+    fields and masked addresses; the operator re-enters them by hand.
+
+    Unless ``exclude_secrets`` is set, the archive carries the install's own
+    keys, so it needs the operator step-up: ``stepup_password``, or
+    ``stepup_totp_code`` for an account with no local password.
     """
     if hint_reveals_passphrase(passphrase, passphrase_hint):
         raise HTTPException(status_code=422, detail=HINT_REVEALS_PASSPHRASE)
@@ -162,6 +184,18 @@ async def create_and_download_backup(
     )
 
     await assert_no_upgrade_in_flight(db, operation_hint="backup creation")
+    method: str | None = None
+    if not exclude_secrets:
+        method = await require_operator_stepup(
+            db,
+            current_user,
+            password=stepup_password,
+            totp_code=stepup_totp_code,
+            action="backup_created",
+            resource_type="platform",
+            resource_id="backup",
+            resource_display="full backup download",
+        )
     try:
         archive_bytes, filename = await build_backup_archive(
             db,
@@ -181,12 +215,14 @@ async def create_and_download_backup(
             resource_display=filename,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "filename": filename,
                 "bytes": len(archive_bytes),
                 "passphrase_hint": passphrase_hint or None,
                 "secrets_excluded": exclude_secrets,
+                **({"stepup_method": method} if method else {}),
             },
         )
     )
@@ -284,7 +320,19 @@ def _restore_note(outcome: Any) -> str:
     """The operator-facing summary line(s) of a restore outcome."""
     migration = outcome.migration
     rewrap = outcome.rewrap
-    if rewrap is None or rewrap.same_install:
+    # An Exclude-secrets archive cleared every password, so none of the
+    # "credentials are usable, sign in again" wording holds for it (#6695).
+    excluded = bool(outcome.manifest.get("secrets_excluded"))
+    if excluded:
+        note = (
+            "Restore complete. The archive was made with Exclude secrets and held no "
+            "credentials: every local password and API token is cleared, so no local "
+            "user can sign in until an account is recovered on the host with "
+            "python -m app.core.recover_admin in the api container or pod (Resetting "
+            "the admin password in docs/TROUBLESHOOTING.md). Then enter the credentials "
+            "of integrations and auth providers again."
+        )
+    elif rewrap is None or rewrap.same_install:
         note = (
             "Restore complete. Source archive came from this install — " "no key rewrap was needed."
         )
@@ -348,7 +396,9 @@ def _restore_note(outcome: Any) -> str:
         note += f" Schema-version skew check skipped: {migration.error or 'unknown reason'}."
 
     if outcome.sessions_ended is not None and outcome.sessions_ended >= 0:
-        note += " Every session was ended; sign in again."
+        note += (
+            " Every session was ended." if excluded else " Every session was ended; sign in again."
+        )
 
     if outcome.pre_restore_path is None:
         note += (
@@ -360,8 +410,60 @@ def _restore_note(outcome: Any) -> str:
     return note
 
 
+class RestorePreflightRequest(BaseModel):
+    """The operator step-up, checked before an archive is uploaded."""
+
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
+
+
+async def _assert_restore_possible_now(db: DB) -> None:
+    """The refusals a restore makes whatever archive it is given."""
+    # #296 Phase H — restoring a backup mid-upgrade would rip the
+    # schema + data state out from under the orchestrator. Refuse.
+    from app.services.upgrades.safety import (  # noqa: PLC0415
+        assert_no_upgrade_in_flight,
+    )
+
+    await assert_no_upgrade_in_flight(db, operation_hint="backup restore")
+
+    # #4678 — not while the booted slot and the serving api are different releases.
+    from app.services.upgrades.schema_rollback import (  # noqa: PLC0415
+        assert_restore_allowed_for_release,
+    )
+
+    assert_restore_allowed_for_release()
+
+
+@router.post("/restore/preflight", status_code=204)
+@token_write(
+    "Checks the operator's password or code ahead of a restore upload; it spends the attempt budget and audits a refusal"
+)
+async def restore_preflight(
+    db: DB, current_user: SuperAdmin, body: RestorePreflightRequest | None = None
+) -> None:
+    """Check the step-up of a restore before its archive is uploaded.
+
+    ``POST /backup/restore`` asks for the same answer again, so this grants
+    nothing. It only spares an operator an upload that would be refused.
+    """
+    await _assert_restore_possible_now(db)
+    body = body or RestorePreflightRequest()
+    await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="backup_restored",
+        resource_type="platform",
+        resource_id="backup",
+        resource_display="restore from an uploaded archive",
+    )
+
+
 @router.post("/restore", response_model=RestoreOutcomeResponse)
 async def restore_backup(
+    request: Request,
     db: DB,
     current_user: SuperAdmin,
     archive: UploadFile = File(...),
@@ -369,9 +471,15 @@ async def restore_backup(
     confirmation_phrase: str = Form(...),
     sections: str = Form(default=""),
     allow_newer_schema: bool = Form(default=False),
+    stepup_password: str | None = Form(default=None),
+    stepup_totp_code: str | None = Form(default=None),
 ) -> RestoreOutcomeResponse:
     """Apply a backup archive — hard overwrite OR selective per
-    sections. The operator must type the literal phrase
+    sections. It needs the operator step-up (``stepup_password``, or
+    ``stepup_totp_code`` for an account with no local password). The answer
+    is a form field, so the server has already received the upload when it
+    checks it (the console asks ``/restore/preflight`` first); without it the
+    archive is never opened. The operator must type the literal phrase
     ``RESTORE-FROM-BACKUP`` so accidental drag-and-drops don't
     nuke the install. A pre-restore safety dump is taken before
     any destructive change so botched restores have a recovery
@@ -396,32 +504,32 @@ async def restore_backup(
     override is audited, and the response warns that the api's
     schema-head readiness gate may now fail.
     """
-    # #296 Phase H — restoring a backup mid-upgrade would rip the
-    # schema + data state out from under the orchestrator. Refuse.
-    from app.services.upgrades.safety import (  # noqa: PLC0415
-        assert_no_upgrade_in_flight,
+    await _assert_restore_possible_now(db)
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=stepup_password,
+        totp_code=stepup_totp_code,
+        action="backup_restored",
+        resource_type="platform",
+        resource_id="backup",
+        resource_display="restore from an uploaded archive",
+        totp_at=getattr(request.state, "received_at", None),
     )
-
-    await assert_no_upgrade_in_flight(db, operation_hint="backup restore")
-
-    # #4678 — not while the booted slot and the serving api are different releases.
-    from app.services.upgrades.schema_rollback import (  # noqa: PLC0415
-        assert_restore_allowed_for_release,
-    )
-
-    assert_restore_allowed_for_release()
 
     archive_bytes = await archive.read()
-    if not archive_bytes:
-        raise HTTPException(status_code=422, detail="archive is empty")
-    if len(archive_bytes) > _MAX_UPLOAD_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"archive exceeds {_MAX_UPLOAD_BYTES} bytes",
-        )
-
     sections_list = [s.strip() for s in sections.split(",") if s.strip()] or None
+    # Read now: the restore closes ``db`` and replaces the user row behind it.
+    user_id, username = current_user.id, current_user.username
+    auth_source = current_user.auth_source
     try:
+        if not archive_bytes:
+            raise HTTPException(status_code=422, detail="archive is empty")
+        if len(archive_bytes) > _MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"archive exceeds {_MAX_UPLOAD_BYTES} bytes",
+            )
         outcome = await apply_backup_restore(
             db,
             archive_bytes=archive_bytes,
@@ -430,20 +538,36 @@ async def restore_backup(
             db_url=str(settings.database_url),
             sections=sections_list,
             allow_newer_schema=allow_newer_schema,
+            restorer_ip=get_trusted_client_ip(request),
         )
-    except (BackupArchiveError, BackupCryptoError, BackupRestoreError) as exc:
-        # Same shape for archive / crypto / restore errors — the
-        # message is enough for the operator to know whether to
-        # re-export, retype the passphrase, or upgrade the
-        # destination install. Surfacing class names would just
-        # confuse non-engineers without adding info.
+    except Exception as exc:
         logger.warning(
             "backup_restore_failed",
             error=str(exc),
             error_class=type(exc).__name__,
             archive_bytes=len(archive_bytes),
         )
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        await db.rollback()
+        await record_failed_restore(
+            exc,
+            user_id=user_id,
+            username=username,
+            auth_source=auth_source,
+            resource_type="platform",
+            resource_id="backup",
+            resource_display="uploaded archive",
+            source="upload",
+            filename=(archive.filename or "")[:255],
+            archive_bytes=archive_bytes,
+        )
+        # Same shape for archive / crypto / restore errors — the
+        # message is enough for the operator to know whether to
+        # re-export, retype the passphrase, or upgrade the
+        # destination install. Surfacing class names would just
+        # confuse non-engineers without adding info.
+        if isinstance(exc, (BackupArchiveError, BackupCryptoError, BackupRestoreError)):
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise
 
     # The restore replayed the archive's SQL, which means the
     # ``audit_log`` table is now whatever was in the archive — our
@@ -467,8 +591,10 @@ async def restore_backup(
                 resource_display=str(outcome.manifest.get("hostname", "unknown-source")),
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 new_value={
+                    "stepup_method": method,
                     "manifest": outcome.manifest,
                     "pre_restore_safety_path": outcome.pre_restore_path,
                     "duration_ms": outcome.duration_ms,
@@ -511,6 +637,7 @@ async def restore_backup(
                     "reconciled_backup_targets": outcome.reconciled_backup_targets,
                     "sessions_ended": outcome.sessions_ended,
                     "adopted_appliances": outcome.adopted_appliances,
+                    "set_aside_appliances": outcome.set_aside_appliances,
                 },
             )
         )
@@ -575,13 +702,26 @@ async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreR
     fetchable here after signing in again. ``null`` (200) when no restore
     has been recorded, so a never-restored install does not log a failed
     request on every visit to the Backup page (#5149).
+
+    A restore that failed after it took its safety dump counts too, with
+    ``success`` false and the reason as ``note``: it can have signed everyone
+    out as well (#7476). One refused before that changed nothing and leaves
+    the earlier outcome in place.
     """
-    from sqlalchemy import select  # noqa: PLC0415
+    from sqlalchemy import and_, or_, select  # noqa: PLC0415
 
     row = (
         await db.execute(
             select(AuditLog)
-            .where(AuditLog.action == "backup_restored", AuditLog.result == "success")
+            .where(
+                or_(
+                    and_(AuditLog.action == "backup_restored", AuditLog.result == "success"),
+                    and_(
+                        AuditLog.action == "backup_restore_failed",
+                        AuditLog.new_value["pre_restore_safety_path"].astext.is_not(None),
+                    ),
+                )
+            )
             .order_by(AuditLog.timestamp.desc())
             .limit(1)
         )
@@ -589,6 +729,17 @@ async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreR
     if row is None:
         return None
     v: dict[str, Any] = row.new_value or {}
+    if row.action == "backup_restore_failed":
+        return LastRestoreResponse(
+            success=False,
+            pre_restore_safety_path=v["pre_restore_safety_path"],
+            duration_ms=0,
+            manifest={},
+            secrets_payload_keys=[],
+            note=row.error_detail or "The restore failed.",
+            performed_at=row.timestamp,
+            performed_by=row.user_display_name,
+        )
     return LastRestoreResponse(
         success=True,
         pre_restore_safety_path=v.get("pre_restore_safety_path"),
@@ -656,6 +807,8 @@ class PutBackRequest(BaseModel):
         ...,
         description="Must be true: every change made since the snapshot's created_at is lost.",
     )
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
 
 
 class PutBackResponse(BaseModel):
@@ -676,9 +829,12 @@ class PutBackResponse(BaseModel):
     "Replaces the whole database with the pre-upgrade snapshot after a schema rollback; a write by any measure, SuperAdmin only, never for a read token"
 )
 async def put_back_pre_upgrade_snapshot(
-    body: PutBackRequest, db: DB, current_user: SuperAdmin
+    body: PutBackRequest, request: Request, db: DB, current_user: SuperAdmin
 ) -> PutBackResponse:
     """Replace the database with the pre-upgrade snapshot (#5101).
+
+    A restore like any other, so it needs the operator step-up
+    (``stepup_password`` / ``stepup_totp_code``).
 
     Only for the state after an acknowledged schema rollback: the database is
     at the snapshot's ``to_head`` and the host has booted the release built
@@ -699,8 +855,18 @@ async def put_back_pre_upgrade_snapshot(
     except PutBackRefused as exc:
         logger.warning("pre_upgrade_put_back_refused", code=exc.code, message=exc.message)
         raise HTTPException(status_code=exc.status, detail=exc.detail()) from exc
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="pre_upgrade_put_back",
+        resource_type="platform",
+        resource_id="backup",
+        resource_display=plan.filename,
+    )
     try:
-        outcome = await put_back(db, plan)
+        outcome = await put_back(db, plan, restorer_ip=get_trusted_client_ip(request))
     except (BackupArchiveError, BackupCryptoError, BackupRestoreError) as exc:
         logger.warning(
             "pre_upgrade_put_back_failed", error=str(exc), error_class=type(exc).__name__
@@ -713,6 +879,7 @@ async def put_back_pre_upgrade_snapshot(
     # after the commit, into the database that is now live. The structured line
     # is the record that does not depend on that table.
     summary = {
+        "stepup_method": method,
         "snapshot": plan.filename,
         "snapshot_created_at": plan.created_at,
         "from_head": plan.from_head,
@@ -738,6 +905,7 @@ async def put_back_pre_upgrade_snapshot(
                     resource_display=plan.filename,
                     user_id=current_user.id,
                     user_display_name=current_user.username,
+                    auth_source=current_user.auth_source,
                     result="success",
                     new_value=summary,
                 )
@@ -769,13 +937,17 @@ async def put_back_pre_upgrade_snapshot(
     "Parses manifest.json from an uploaded platform backup, no write and no outbound call; kept write-scoped because it takes a whole archive and is a step of the SuperAdmin-only restore flow"
 )
 async def preview_archive_manifest(
+    request: Request,
+    db: DB,
     current_user: SuperAdmin,
     archive: UploadFile = File(...),
 ) -> dict[str, Any]:
     """Pull just ``manifest.json`` from an uploaded archive without
     applying anything. Lets the restore UI show the operator
     "you're about to restore from <hostname> @ <created_at>" before
-    they commit to the typed-confirmation step.
+    they commit to the typed-confirmation step. ``access_warnings`` names
+    any Web UI or SSH source restriction of the archive's that does not
+    include the caller's address (#7376).
     """
     archive_bytes = await archive.read()
     if not archive_bytes:
@@ -790,6 +962,10 @@ async def preview_archive_manifest(
     )
 
     try:
-        return manifest_preview_payload(archive_bytes)
+        payload = manifest_preview_payload(archive_bytes)
     except BackupArchiveError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    payload["access_warnings"] = await access_restrictions.preview_warnings(
+        archive_bytes, await db.get(PlatformSettings, 1), get_trusted_client_ip(request)
+    )
+    return payload

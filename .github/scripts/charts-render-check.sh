@@ -55,16 +55,35 @@
 #                      limits must each be at least the api's (#1174). Below
 #                      the api it is OOMKilled before it serves a byte, and
 #                      helm, kubeconform and the posture gates all pass it.
+#   api-startup-probe - every render, k8s/base/api.yaml and a values pass:
+#                      an api or slot-image mirror with a liveness probe on
+#                      /health/live carries a startup probe of at least
+#                      10 min (#6289), or a start slowed by a busy node is
+#                      killed every time.
 #   rollout-strategy — every render: a Deployment with required pod
 #                      anti-affinity must retire an old pod first, or its
 #                      rollout wedges once replicas == nodes (#590); plus a
 #                      dedicated pass asserting the appliance's api / worker /
 #                      frontend retire first at one replica too, where the
 #                      blocking term rides on the OUTGOING pods (#1541),
-#                      and a scratch-chart pass over the helper itself: a
+#                      and a scratch-chart pass over the helper itself: the
+#                      render that demotes the api to one node surges first
+#                      (#5582), so the api keeps serving, and a
 #                      ROLLBACK at one replica surges first, so the newer
 #                      release keeps serving (#3780; ``lookup`` decides it,
-#                      which ``helm template`` cannot answer).
+#                      which ``helm template`` cannot answer); and another
+#                      for the copies that have no node, which may be missing
+#                      on top (#6516).
+#   frontend-drain   - every render, plus a --require pass over the
+#                      appliance's three-node render: a frontend with more
+#                      than one replica drains before it stops (a preStop
+#                      mark that makes /nginx-health answer 503, then a
+#                      sleep), so its node leaves the VIP while nginx still
+#                      serves (#5722). The hook is in the pod template at
+#                      every replica count and reads its length from the
+#                      frontend-drain ConfigMap: 0 s with one replica, where
+#                      it does nothing, so the template never changes with
+#                      the replica count (#2450).
 #   hpa-replicas     — every render, plus --require passes, a control and
 #                      negative controls: a workload an autoscaler scales
 #                      renders no ``spec.replicas`` (#3111), while the
@@ -88,6 +107,11 @@
 #                      rolls the seed's one frontend pod, which holds the
 #                      node's ports 80 and 443, before its replacement can
 #                      start: the seed refuses connections mid-promotion.
+#   demote-placement — dedicated pass over the appliance renders at one replica
+#                      and at three, with a negative control: the api pod a
+#                      demote leaves behind must not keep its successor off the
+#                      only node, while the several-node pods still keep to one
+#                      per node (#5582).
 #   shared-env       — dedicated umbrella render: api, worker and beat all carry
 #                      every variable in ``sharedEnv``, and APPLIANCE_VERSION
 #                      from ``applianceVersion`` (#2176); api and worker carry
@@ -120,12 +144,25 @@
 #                      ``dnsBind9.memory`` (sized from node RAM by the
 #                      supervisor, #2223) and an explicit memory in
 #                      ``dnsBind9.resources`` wins over it.
+#   api-drain        - every render, plus --require passes over the appliance
+#                      renders at one replica and at three, and negative
+#                      controls: the api Deployment's tls-proxy and api
+#                      containers sleep in preStop until the pod's endpoint
+#                      has left every node, the proxy first, and the grace
+#                      counts the api's sleep (#5763). Each api pod stop
+#                      failed page loads (the boot gate's 503) for 2 to 7 s.
 #
 # Runs anywhere helm + kubeconform + python3 (with PyYAML) are on PATH; the
 # CI job and ``make charts-lint`` both call it. Rendered manifests are left
 # in $OUT for inspection.
 
 set -euo pipefail
+
+# ``… | grep -q`` stops reading at the first match, so a producer that is still
+# writing dies of SIGPIPE, and under pipefail a match reads as "no match". That
+# fails a good render now and then, and lets a bad one through where the match
+# is the error. This reads to the end.
+grepq() { grep "$@" >/dev/null; }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT="${OUT:-$(mktemp -d)}"
@@ -162,6 +199,64 @@ mkdir -p "$KUBECONFORM_CACHE"
 # Word-split on purpose (simple flags only).
 POSTURE_ARGS=""
 
+# kubeconform asks the schema locations in turn, and a "not found" is never
+# cached: with both locations given, every custom resource asks GitHub raw again
+# on every run, cache or not. So a render is split by API group and each half
+# asks only the location that has it. The split copies the text, so -strict
+# still sees a repeated key.
+split_by_group() { # file builtin-out custom-out
+    python3 - "$@" <<'PY'
+import re
+import sys
+
+source, builtin, custom = sys.argv[1:]
+halves = {builtin: [], custom: []}
+for doc in re.split(r"(?m)^---.*\n", open(source, encoding="utf-8").read()):
+    found = re.search(r"(?m)^apiVersion:\s*[\"']?([^\s\"']+)", doc)
+    group = found.group(1).rpartition("/")[0] if found else ""
+    # Kubernetes' own groups: "", apps, batch, ... and *.k8s.io. A document
+    # without an apiVersion goes there too, and is refused.
+    own = "." not in group or group.endswith(".k8s.io")
+    halves[builtin if own else custom].append(doc)
+for path, docs in halves.items():
+    with open(path, "w", encoding="utf-8") as out:
+        out.write("---\n".join(["", *docs]))
+PY
+}
+
+# A download can still fail when a schema is not in the cache yet. Only such a
+# failure is tried again; a finding is not.
+schema_check_half() { # file schema-location
+    local out rc try
+    for try in 1 2 3; do
+        rc=0
+        out="$(kubeconform -strict -summary \
+            -kubernetes-version "$K8S_VERSION" \
+            -schema-location "$2" \
+            -skip CustomResourceDefinition,Route,SecurityContextConstraints \
+            -cache "$KUBECONFORM_CACHE" \
+            "$1" 2>&1)" || rc=$?
+        [ "$rc" -ne 0 ] && [ "$try" -lt 3 ] \
+            && grep -q "failed downloading schema" <<<"$out" || break
+        echo "   schema download failed, trying again ($try)"
+        sleep $((try * 10))
+    done
+    printf '%s\n' "$out"
+    return "$rc"
+}
+
+schema_check() { # file
+    local name dir="$OUT/.by-group" rc=0
+    name="$(basename "$1" .yaml)"
+    mkdir -p "$dir"
+    split_by_group "$1" "$dir/$name.builtin.yaml" "$dir/$name.custom.yaml" || return 1
+    schema_check_half "$dir/$name.builtin.yaml" default || rc=1
+    if grep -q '^kind:' "$dir/$name.custom.yaml"; then
+        schema_check_half "$dir/$name.custom.yaml" "$CRD_SCHEMAS" || rc=1
+    fi
+    return "$rc"
+}
+
 render() { # name chart [helm --set args...]
     local name="$1" chart="$2"; shift 2
     local file="$OUT/$name.yaml"
@@ -176,13 +271,7 @@ render() { # name chart [helm --set args...]
     # the kind. Every CR *instance* (the ``Cluster``) is still checked.
     # Route and SecurityContextConstraints (#3852, OpenShift only) have no schema
     # in either location above; chart-openshift.py asserts on them instead.
-    kubeconform -strict -summary \
-        -kubernetes-version "$K8S_VERSION" \
-        -schema-location default \
-        -schema-location "$CRD_SCHEMAS" \
-        -skip CustomResourceDefinition,Route,SecurityContextConstraints \
-        -cache "$KUBECONFORM_CACHE" \
-        "$file" || failures=$((failures + 1))
+    schema_check "$file" || failures=$((failures + 1))
     python3 "$ROOT/.github/scripts/chart-no-besteffort.py" "$file" || failures=$((failures + 1))
     # #4648 — a repeated env name renders fine and is refused at apply time.
     python3 "$ROOT/.github/scripts/chart-env-unique.py" "$file" || failures=$((failures + 1))
@@ -231,6 +320,9 @@ render() { # name chart [helm --set args...]
         || failures=$((failures + 1))
     python3 "$ROOT/.github/scripts/chart-slot-image-mirror.py" "$file" \
         || failures=$((failures + 1))
+    # #6289 — the api's liveness probe must wait for a startup probe.
+    python3 "$ROOT/.github/scripts/chart-api-startup-probe.py" "$file" \
+        || failures=$((failures + 1))
     # #2955 — the api / worker / beat pools must fit max_connections.
     python3 "$ROOT/.github/scripts/chart-postgres-connections.py" "$file" \
         || failures=$((failures + 1))
@@ -238,9 +330,16 @@ render() { # name chart [helm --set args...]
     # re-clone a stuck instance.
     python3 "$ROOT/.github/scripts/chart-cnpg-recovery.py" "$file" \
         || failures=$((failures + 1))
+    # #5763: an api pod keeps answering until its endpoint has left every node.
+    python3 "$ROOT/.github/scripts/chart-api-drain.py" "$file" \
+        || failures=$((failures + 1))
     # #590 / #1541 — required anti-affinity with a surge-first rollout
     # wedges once replicas == nodes.
     python3 "$ROOT/.github/scripts/chart-rollout-strategy.py" "$file" \
+        || failures=$((failures + 1))
+    # #5722: a frontend with more than one replica drains before it stops
+    # (its node leaves the VIP while nginx still serves); one replica does not.
+    python3 "$ROOT/.github/scripts/chart-frontend-drain.py" "$file" \
         || failures=$((failures + 1))
     # #3111 — an autoscaled workload must leave spec.replicas to the
     # autoscaler, or helm upgrade fails on it under server-side apply.
@@ -297,6 +396,7 @@ UMBRELLA_HA=(
 UMBRELLA_HA_AUTH=(
     "${UMBRELLA_HA[@]}"
     --set redis.auth.enabled=true
+    --set redis.auth.supervisorRBAC.enabled=true
 )
 UMBRELLA_EXTERNAL=(
     --set postgresql.enabled=false --set externalDatabase.host=pg.example
@@ -354,6 +454,70 @@ if missing:
     print("FAIL #2873: sentinel.conf.tmpl lacks", missing)
     sys.exit(1)
 print("ok #2873: sentinel.conf.tmpl requires the password")
+PYEOF
+# #7103 — Celery's two settings name each Sentinel that REDIS_URL names, with and
+# without a password, and the one of a single node.
+render umbrella-ha-one-redis "$UMBRELLA" "${UMBRELLA_HA[@]}" --set redis.sentinel.replicas=1
+echo "── Celery knows every Sentinel (#7103)"
+for name in umbrella-ha umbrella-ha-auth umbrella-ha-one-redis; do
+    python3 "$ROOT/.github/scripts/chart-celery-sentinels.py" "$OUT/$name.yaml" \
+        || failures=$((failures + 1))
+done
+echo "── negative control: Celery behind the Sentinel Service must fail"
+sed -E '/name: CELERY_BROKER_URL/{n;s#sentinel://.*/1"#sentinel://redis-sentinel:26379/1"#;}' \
+    "$OUT/umbrella-ha.yaml" > "$OUT/neg-celery-sentinels.yaml"
+neg_out="$(python3 "$ROOT/.github/scripts/chart-celery-sentinels.py" \
+    "$OUT/neg-celery-sentinels.yaml" 2>&1)" && neg_rc=0 || neg_rc=$?
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grepq "worker: CELERY_BROKER_URL is"; then
+    echo "   ok: one address for all Sentinels refused by the #7103 guard"
+else
+    echo "   FAIL: expected the #7103 guard to refuse one address for all Sentinels (rc=$neg_rc)" >&2
+    printf '%s\n' "$neg_out" | tail -5 >&2
+    failures=$((failures + 1))
+fi
+# #6907 — with a password on Redis the appliance's supervisor reads it, to ask the
+# Sentinels: ``get`` on the Secret that the copies themselves take it from, also when
+# that is the operator's own. No role without a password, and none on other installs.
+render umbrella-ha-auth-own "$UMBRELLA" "${UMBRELLA_HA_AUTH[@]}" \
+    --set redis.auth.existingSecret=my-redis
+render umbrella-ha-auth-elsewhere "$UMBRELLA" "${UMBRELLA_HA[@]}" \
+    --set redis.auth.enabled=true
+render umbrella-ha-no-password "$UMBRELLA" "${UMBRELLA_HA[@]}" \
+    --set redis.auth.supervisorRBAC.enabled=true
+python3 - "$OUT" <<'PYEOF' || failures=$((failures + 1))
+import sys, yaml
+def docs(name):
+    return [d for d in yaml.safe_load_all(open(f"{sys.argv[1]}/{name}.yaml")) if d]
+def may(docs):
+    """Every rule of a role that is bound to the supervisor."""
+    roles = {d["metadata"]["name"]: d["rules"] for d in docs if d["kind"] == "Role"}
+    return [
+        rule for d in docs if d["kind"] in ("RoleBinding", "ClusterRoleBinding")
+        if any(s["name"] == "spatium-supervisor" for s in d["subjects"])
+        for rule in roles[d["roleRef"]["name"]]
+    ]
+def secret(docs):
+    """The Secret that the copies take their password from."""
+    sts = next(d for d in docs if d["kind"] == "StatefulSet" and d["metadata"]["name"].endswith("-redis"))
+    refs = {
+        env["valueFrom"]["secretKeyRef"]["name"]
+        for c in sts["spec"]["template"]["spec"]["initContainers"]
+        for env in c.get("env") or [] if env["name"] == "REDIS_PASSWORD"
+    }
+    return refs.pop() if len(refs) == 1 else refs
+bad = 0
+for name, own in (("umbrella-ha-auth", None), ("umbrella-ha-auth-own", "my-redis")):
+    found = docs(name)
+    of_the_copies = secret(found)
+    want = [{"apiGroups": [""], "resources": ["secrets"], "resourceNames": [of_the_copies], "verbs": ["get"]}]
+    if may(found) != want or (own or of_the_copies) != of_the_copies:
+        print(f"FAIL #6907: {name}: copies use {of_the_copies}, the supervisor may {may(found)}"); bad = 1
+for name in ("umbrella-ha-auth-elsewhere", "umbrella-ha-no-password", "umbrella-defaults"):
+    if may(docs(name)):
+        print(f"FAIL #6907: {name}: the supervisor may {may(docs(name))}"); bad = 1
+if not bad:
+    print("ok #6907: the supervisor may read the one Secret with the password of Redis")
+sys.exit(bad)
 PYEOF
 # #3852 — OpenShift. ``helm template`` has no cluster to detect the platform
 # from, so the render is told with --api-versions (the same answer a real
@@ -428,7 +592,7 @@ for img in spatiumddi-api spatiumddi-frontend dns-bind9 dhcp-kea; do
     fi
 done
 if grep -E "image: \"?ghcr\.io/[a-z]+/(spatiumddi-api|spatiumddi-frontend|dns-bind9|dhcp-kea):" "$CERT" \
-        | grep -qv -- '-ubi'; then
+        | grepq -v -- '-ubi'; then
     echo "   FAIL #3913: the certified profile renders a non-UBI image of the four" >&2
     failures=$((failures + 1))
 fi
@@ -438,7 +602,7 @@ for ref in registry.redhat.io/rhel9/postgresql-16 registry.redhat.io/rhel9/redis
         failures=$((failures + 1))
     fi
 done
-if ! grep -q 'name: POSTGRESQL_PASSWORD' "$CERT" || grep -q 'name: PGDATA$' "$CERT"; then
+if ! grep -q 'name: POSTGRESQL_PASSWORD' "$CERT" || grepq 'name: PGDATA$' "$CERT"; then
     echo "   FAIL #3913: the rhel PostgreSQL flavor must set POSTGRESQL_* and not the official image's PGDATA" >&2
     failures=$((failures + 1))
 fi
@@ -503,7 +667,7 @@ neg3852() { # label expected-substring [helm --set args...]
     local label="$1" want="$2"; shift 2
     local out rc
     out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "$@" 2>&1)" && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "$want"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "$want"; then
         echo "   ok: $label refused"
     else
         echo "   FAIL: expected $label to be refused with '$want' (rc=$rc)" >&2
@@ -560,6 +724,166 @@ for n in 1 3; do
         --retire-first api --retire-first worker --retire-first frontend \
         "$OUT/umbrella-appliance-cp-$n.yaml" || failures=$((failures + 1))
 done
+# #5722: the appliance's three web pods each drain before they stop, so the
+# VIP leaves a node before its nginx does (the per-render check above also
+# holds the one-replica render to no drain at all).
+echo "── frontend drains before it stops at 3 replicas (umbrella, #5722)"
+python3 "$ROOT/.github/scripts/chart-frontend-drain.py" --require \
+    "$OUT/umbrella-appliance-cp-3.yaml" || failures=$((failures + 1))
+
+# #6516: a copy no node can take is missing before a rollout starts, and must
+# not use up the one the rollout may do without: no old pod could stop, and the
+# new one would wait for ever. The same goes for the supervisor's pod on a node
+# that is gone. Each chart's helper counts the nodes through ``lookup``, which
+# ``helm template`` cannot answer (the renders above say 1, as with a node per
+# copy, and must), so both are rendered here in a scratch chart against given
+# nodes. In a case, a node is ``up`` or the seconds since it was last Ready.
+# #6607: a node without the supervisor's image is not the one it may do without
+# either; ``OLD`` marks a node that has only the release before.
+echo "── a rollout does without the copies that have no node (both charts' helpers, #6516)"
+SN_CHART="$OUT/short-of-nodes-chart"
+rm -rf "$SN_CHART"
+mkdir -p "$SN_CHART/templates"
+cp "$UMBRELLA/templates/_helpers.tpl" "$SN_CHART/templates/_umbrella.tpl"
+cp "$APPLIANCE/templates/_helpers.tpl" "$SN_CHART/templates/_appliance.tpl"
+printf 'apiVersion: v2\nname: spatiumddi\nversion: 0.0.0\n' > "$SN_CHART/Chart.yaml"
+cat > "$SN_CHART/templates/cases.yaml" <<'EOF'
+{{- range $c := .Values.cases }}
+---
+{{ include "spatiumddi.deploymentStrategy" (dict "mode" $c.mode "replicas" $c.copies "nodes" $c.nodes) }}
+gone: {{ include "spatiumddi-appliance.nodesGone" (dict "nodes" $c.nodes) }}
+without: {{ include "spatiumddi-appliance.nodesGone" (dict "nodes" $c.nodes "image" "supervisor:new") }}
+case: {{ $c.name | quote }}
+want: {{ $c.want }}
+{{- end }}
+EOF
+cat > "$SN_CHART/cases.py" <<'EOF'
+import datetime
+import json
+import sys
+
+UP = "up"
+
+
+class OLD:
+    def __init__(self, state=UP):
+        self.state = state
+
+
+CASES = [
+    # name, copies, nodes, how many copies may be missing, how many nodes are gone
+    ("a node per copy", 3, [UP, UP, UP], 1, 0),
+    ("a node reboots", 3, [UP, UP, 40], 1, 0),
+    ("a node reboots slowly", 3, [UP, UP, 280], 1, 0),
+    ("two nodes come up after a power cut", 3, [UP, 120, 120], 1, 0),
+    ("a node lost for good", 3, [UP, UP, 320], 2, 1),
+    ("a node lost for a month", 3, [UP, UP, 2592000], 2, 1),
+    ("two of five nodes lost", 5, [UP, UP, UP, 900, 900], 3, 2),
+    ("a node lost, one more reboots", 3, [UP, 60, 900], 2, 1),
+    ("a backup of two copies on one node", 2, [UP], 2, 0),
+    ("a backup of three copies on one node", 3, [UP], 3, 0),
+    ("one copy, one node", 1, [UP], 1, 0),
+    ("one copy, its node just back", 1, [900], 1, 1),
+    ("a demote, the nodes not gone yet", 1, [UP, UP, UP], 1, 0),
+    ("a clock that is ahead", 3, [UP, UP, -7200], 1, 0),
+    ("no answer", 3, [], 1, 0),
+    # Last: how many nodes are gone or do not have the supervisor's image.
+    ("the seed upgraded first", 3, [UP, OLD(), OLD()], 1, 0, 2),
+    ("a node lost before its upgrade", 3, [UP, UP, OLD(900)], 2, 1, 1),
+    ("a node lost before its upgrade, just now", 3, [UP, UP, OLD(60)], 1, 0, 1),
+    ("a node lost, another not upgraded", 3, [UP, OLD(), 900], 2, 1, 2),
+]
+
+
+def node(state):
+    old, state = isinstance(state, OLD), getattr(state, "state", state)
+    age = 86400 if state == UP else state
+    since = datetime.datetime.now(datetime.UTC) - datetime.timedelta(seconds=age)
+    ready = {
+        "type": "Ready",
+        "status": "True" if state == UP else "Unknown",
+        "lastTransitionTime": since.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    # The kubelet's other conditions read True when something is wrong.
+    pressure = {"type": "MemoryPressure", "status": "False", "lastTransitionTime": "2026-01-01T00:00:00Z"}
+    images = [{"names": ["other@sha256:0", "other:new"]}, {"names": ["supervisor@sha256:0", "supervisor:old"]}]
+    images += [] if old else [{"names": ["supervisor@sha256:1", "supervisor:new"]}]
+    return {"kind": "Node", "status": {"conditions": [pressure, ready], "images": images}}
+
+
+cases = [
+    {
+        "name": name,
+        "mode": "hard",
+        "copies": copies,
+        "nodes": [node(n) for n in nodes],
+        "want": f"0/{missing} gone {gone} without {without[0] if without else gone}",
+    }
+    for name, copies, nodes, missing, gone, *without in CASES
+]
+# Surge-first installs never wait for a node to come free: nothing changes there.
+cases.append({"name": "soft", "mode": "soft", "copies": 3, "nodes": [node(UP)], "want": "1/0 gone 0 without 0"})
+json.dump({"cases": cases}, sys.stdout)
+EOF
+if python3 "$SN_CHART/cases.py" > "$SN_CHART/values.yaml" \
+    && helm template sn "$SN_CHART" > "$OUT/short-of-nodes.yaml"; then
+    python3 - "$OUT/short-of-nodes.yaml" <<'EOF' || failures=$((failures + 1))
+import sys
+
+import yaml
+
+cases = [doc for doc in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if doc]
+bad = 0
+for case in cases:
+    rolling = case["strategy"]["rollingUpdate"]
+    got = f"{rolling['maxSurge']}/{rolling['maxUnavailable']} gone {case['gone']} without {case['without']}"
+    if got != case["want"]:
+        print(f"   FAIL: {case['case']}: surge/unavailable {got}, expected {case['want']}", file=sys.stderr)
+        bad += 1
+if len(cases) != 20:
+    print(f"   FAIL: {len(cases)} cases rendered, expected 20", file=sys.stderr)
+    bad += 1
+print(f"   {len(cases) - bad}/{len(cases)} cases hold")
+sys.exit(1 if bad else 0)
+EOF
+else
+    echo "   FAIL: the #6516 case chart did not render" >&2
+    failures=$((failures + 1))
+fi
+# Whether the templates ask the helpers, which no render without a cluster shows.
+# And the web UI at one copy on the host network retires first like the rest:
+# under Recreate, a count that changes in the middle of a rollout stops it for good.
+python3 - "$UMBRELLA/templates" "$APPLIANCE/templates/supervisor.yaml" "$OUT/umbrella-appliance-cp-1.yaml" <<'EOF' || failures=$((failures + 1))
+import pathlib
+import re
+import sys
+
+import yaml
+
+umbrella, supervisor, render = map(pathlib.Path, sys.argv[1:])
+bad = []
+for name in ("api", "worker", "frontend"):
+    calls = re.findall(r'include "spatiumddi.deploymentStrategy" .*', (umbrella / f"{name}.yaml").read_text())
+    if len(calls) != 1 or '"cluster" $' not in calls[0]:
+        bad.append(f"{name}.yaml does not let its rollout strategy see the nodes: {calls}")
+if "maxUnavailable: {{ add1 (int (include \"spatiumddi-appliance.nodesGone\" (dict \"image\" $image))) }}" not in supervisor.read_text():
+    bad.append("supervisor.yaml does not count the nodes that are gone or have no image")
+want = {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 0, "maxUnavailable": 1}}
+got = [
+    doc["spec"]["strategy"]
+    for doc in yaml.safe_load_all(render.read_text())
+    if isinstance(doc, dict)
+    and doc.get("kind") == "Deployment"
+    and doc["metadata"]["labels"].get("app.kubernetes.io/component") == "frontend"
+]
+if got != [want]:
+    bad.append(f"the web UI at one copy on the host network rolls out with {got}")
+for line in bad:
+    print(f"   FAIL: {line}", file=sys.stderr)
+if not bad:
+    print("   the api, the worker, the web UI and the supervisor ask, and the web UI has no Recreate")
+sys.exit(1 if bad else 0)
+EOF
 
 # #3780 — at one replica under ``hard`` a ROLLBACK surges first, so the
 # newer release's only api / worker pod keeps serving while the older
@@ -568,7 +892,9 @@ done
 # renders above therefore retire first, and must). So the helper is rendered
 # here in a scratch chart against given ReplicaSets, one Deployment per case,
 # and each case's strategy is checked against the expected one.
-echo "── rollback keeps the newer release serving at one replica (umbrella helpers, #3780)"
+# #5582 — so does a demote from several nodes to one: the live pod's term names
+# the one-per-node label, which the one-node pod does not carry.
+echo "── a rollback and a demote keep the old pod serving at one replica (umbrella helpers, #3780, #5582)"
 RB_CHART="$OUT/rollback-strategy-chart"
 rm -rf "$RB_CHART"
 mkdir -p "$RB_CHART/templates"
@@ -589,7 +915,7 @@ metadata:
   labels:
     expect: {{ $c.expect }}
 spec:
-  {{- $root := dict "Values" (dict "image" (dict "tag" $c.ours)) "Chart" $.Chart "Release" $.Release }}
+  {{- $root := dict "Values" (dict "image" (dict "tag" $c.ours "tagSuffix" (default "" $c.suffix))) "Chart" $.Chart "Release" $.Release }}
   {{- include "spatiumddi.deploymentStrategy" (dict "mode" (default "hard" $c.mode) "replicas" (default 1 $c.replicas) "root" $root "deployment" "x-api" "container" "api" "replicaSets" (default (list) $c.rs)) | nindent 2 }}
 {{- end }}
 EOF
@@ -751,6 +1077,83 @@ cases:
     rs:
       - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
          spec: {template: {spec: {containers: [{name: api, image: "o/spatiumddi-api:1.0.0-rc.1"}]}}}}
+  # #5582 — the several-node render's pod, as a demote to one node finds it.
+  - name: demote-keeps-the-old-pod
+    expect: surge
+    ours: 1.2.0
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 3, readyReplicas: 1},
+         spec: {template: {spec: {affinity: &one_per_node {podAntiAffinity: {requiredDuringSchedulingIgnoredDuringExecution: [
+                                    {topologyKey: kubernetes.io/hostname, labelSelector: {matchLabels: {app.kubernetes.io/component: api, spatiumddi.org/one-per-node: "true"}}}]}},
+                                  containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  - name: demote-of-a-nightly-build
+    expect: surge
+    ours: 0.0.0-nightly-20261216
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "reg:5000/o/spatiumddi-api:0.0.0-nightly-20261216"}]}}}}
+  - name: demote-of-a-suffixed-image
+    expect: surge
+    ours: 1.2.0
+    suffix: -ubi
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0-ubi"}]}}}}
+  - name: demote-later-render-new-pod-not-ready
+    expect: surge
+    ours: 1.2.0
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1},
+         spec: {template: {spec: {containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  - name: demote-complete-one-node-pod-serving
+    expect: retire
+    ours: 1.2.0
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 0},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  # A second pod needs room on the node. An upgrade must not wait for it, so it
+  # retires first over a demote that never got that room.
+  - name: upgrade-over-a-demote-that-never-finished
+    expect: retire
+    ours: 1.2.1
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1},
+         spec: {template: {spec: {containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  - name: demote-while-an-older-charts-pod-is-left
+    expect: retire
+    ours: 1.2.0
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: {podAntiAffinity: {requiredDuringSchedulingIgnoredDuringExecution: [
+                                    {topologyKey: kubernetes.io/hostname, labelSelector: {matchLabels: {app.kubernetes.io/component: api}}}]}},
+                                  containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  - name: several-nodes-still-retire-first
+    expect: retire
+    ours: 1.2.0
+    replicas: 3
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 3, readyReplicas: 3},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  - name: several-node-pod-of-another-deployment
+    expect: retire
+    ours: 1.2.0
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-worker}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  - name: rollback-over-a-newer-several-node-pod
+    expect: surge
+    ours: 1.2.0
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.1"}]}}}}
   - name: empty-lookup-hard-retires
     expect: retire
     ours: 1.0.0
@@ -781,7 +1184,7 @@ for doc in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")):
 if seen == 0:
     print("   FAIL: the #3780 case render produced no Deployment", file=sys.stderr)
     bad += 1
-print(f"   {seen - bad}/{seen} rollback-strategy cases hold")
+print(f"   {seen - bad}/{seen} rollback and demote strategy cases hold")
 sys.exit(1 if bad else 0)
 EOF
 else
@@ -831,7 +1234,7 @@ neg1805() { # label manifest [chart-api-node-local.py flags...]
     local out rc
     out="$(python3 "$ROOT/.github/scripts/chart-api-node-local.py" "$@" "$file" 2>&1)" \
         && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "#1805"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "#1805"; then
         echo "   ok: $label refused by the #1805 guard"
     else
         echo "   FAIL: expected the #1805 guard to refuse $label (rc=$rc)" >&2
@@ -881,7 +1284,7 @@ neg3111() { # label manifest [chart-hpa-replicas.py flags...]
     local out rc
     out="$(python3 "$ROOT/.github/scripts/chart-hpa-replicas.py" "$@" "$file" 2>&1)" \
         && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "#3111"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "#3111"; then
         echo "   ok: $label refused by the #3111 guard"
     else
         echo "   FAIL: expected the #3111 guard to refuse $label (rc=$rc)" >&2
@@ -901,7 +1304,9 @@ neg3111 "an appliance api without its count" "$OUT/neg-hpa-replicas-dropped.yaml
 # holds its working set; the api and worker limits leave the sizing guide's
 # headroom. On the default render only: the appliance sizes the limits from
 # the node's RAM. --require so the pass cannot succeed on a render with no api.
-echo "── api and worker sizing hold their measured use (umbrella, #3110)"
+# #5807: the same pass refuses a CPU limit on the frontend, whose nginx a CFS
+# quota held for seconds at a time under a steady stream of new connections.
+echo "── api and worker sizing hold their measured use, the frontend has no CPU limit (umbrella, #3110, #5807)"
 python3 "$ROOT/.github/scripts/chart-control-plane-footprint.py" --require \
     --expect-metrics cpu "$OUT/umbrella-defaults.yaml" || failures=$((failures + 1))
 # The opt-in memory metric renders, and at the 512Mi request 80 % aims above
@@ -920,7 +1325,7 @@ neg3110() { # label expected-message [helm --set args...]
     out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "$@" \
         | python3 "$ROOT/.github/scripts/chart-control-plane-footprint.py" --require - 2>&1)" \
         && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qF "$expect"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq -F "$expect"; then
         echo "   ok: $label refused by the #3110 guard"
     else
         echo "   FAIL: expected the #3110 guard to refuse $label (rc=$rc)" >&2
@@ -940,6 +1345,9 @@ neg3110 "a 512Mi api memory limit" "the api's memory limit is 512Mi" \
     --set api.resources.limits.memory=512Mi
 neg3110 "a 1Gi worker memory limit" "the worker's memory limit is 1Gi" \
     --set worker.resources.limits.memory=1Gi
+# #5807: the frontend's CPU limit as the chart shipped it before #5807.
+neg3110 "a 200m frontend CPU limit (#5807)" "the frontend carries a CPU limit of 200m" \
+    --set frontend.resources.limits.cpu=200m
 
 # #3021 — the CNPG instance pods reach the API server on their own node, which
 # the appliance sets (firstboot's HelmChart and the supervisor's
@@ -964,7 +1372,7 @@ neg3021() { # label manifest [chart-cnpg-node-local-api.py flags...]
     local out rc
     out="$(python3 "$ROOT/.github/scripts/chart-cnpg-node-local-api.py" "$@" "$file" 2>&1)" \
         && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "#3021"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "#3021"; then
         echo "   ok: $label refused by the #3021 guard"
     else
         echo "   FAIL: expected the #3021 guard to refuse $label (rc=$rc)" >&2
@@ -1012,6 +1420,25 @@ PYEOF
     failures=$((failures + 1))
 else
     echo "   ok: a frontend template that differs refused"
+fi
+# #5582 — a demote to one node replaces the several-node api pod that is left
+# with the one-node render's, on the one node there is. The old pod can serve
+# until the new one is ready only if its required term does not select it.
+echo "── the api pod a demote leaves lets its successor in (umbrella, #5582)"
+python3 "$ROOT/.github/scripts/chart-demote-placement.py" --component api \
+    "$OUT/umbrella-appliance-promote-1.yaml" "$OUT/umbrella-appliance-promote-3.yaml" \
+    || failures=$((failures + 1))
+# Negative control: the worker keeps the component-wide term (its rollout
+# retires first), which does select the one-node pod, so the guard must refuse
+# it, or it could be passing on renders it cannot read.
+echo "── negative control: a term that selects the one-node pod must fail"
+if python3 "$ROOT/.github/scripts/chart-demote-placement.py" --component worker \
+    "$OUT/umbrella-appliance-promote-1.yaml" "$OUT/umbrella-appliance-promote-3.yaml" \
+    >/dev/null 2>&1; then
+    echo "   FAIL: chart-demote-placement.py passed a term that selects the one-node pod" >&2
+    failures=$((failures + 1))
+else
+    echo "   ok: a term that selects the one-node pod refused"
 fi
 # #1826 — the appliance's shared env, as firstboot writes it. Rendered with
 # the mirror on so its URL / secret are in the set too.
@@ -1141,7 +1568,7 @@ echo "── negative control: a pinned max_connections below the pools must fai
 # crashed would exit non-zero too, and read as a refusal.
 pgc_out=$(helm template pgc "$UMBRELLA" --kube-version "$K8S_VERSION" --set postgresql.maxConnections=100 \
     | python3 "$ROOT/.github/scripts/chart-postgres-connections.py" --require - 2>&1 || true)
-if printf '%s' "$pgc_out" | grep -q "but max_connections is 100 (#2955)"; then
+if printf '%s' "$pgc_out" | grepq "but max_connections is 100 (#2955)"; then
     echo "   ok: max_connections=100 refused"
 else
     echo "   FAIL: chart-postgres-connections.py did not refuse max_connections=100: $pgc_out" >&2
@@ -1151,7 +1578,7 @@ echo "── negative control: a max_connections the memory limit cannot hold mu
 # A pinned max_connections leaves the limit at the chart's 1Gi.
 pgc_out=$(helm template pgc "$UMBRELLA" --kube-version "$K8S_VERSION" --set postgresql.maxConnections=369 \
     | python3 "$ROOT/.github/scripts/chart-postgres-connections.py" --require --check-memory - 2>&1 || true)
-if printf '%s' "$pgc_out" | grep -q "the Postgres memory limit is 1024Mi"; then
+if printf '%s' "$pgc_out" | grepq "the Postgres memory limit is 1024Mi"; then
     echo "   ok: 369 connections in 1Gi refused"
 else
     echo "   FAIL: chart-postgres-connections.py did not refuse 369 connections in 1Gi: $pgc_out" >&2
@@ -1171,7 +1598,7 @@ python3 "$ROOT/.github/scripts/chart-cnpg-recovery.py" --require-cluster \
 # #4610: the app role is in pg_monitor by default, so the rolling-upgrade
 # preflight can read each standby's streaming state and lag.
 echo "── CNPG app role is granted pg_monitor by default (#4610)"
-if ! grep -A3 'inRoles:' "$OUT/umbrella-ha.yaml" | grep -q -- '- pg_monitor'; then
+if ! grep -A3 'inRoles:' "$OUT/umbrella-ha.yaml" | grepq -- '- pg_monitor'; then
     echo "   FAIL: the default HA render's CNPG managed role carries no pg_monitor" >&2
     failures=$((failures + 1))
 fi
@@ -1188,7 +1615,8 @@ for want in 'idle_in_transaction_session_timeout: 1h' 'tcp_keepalives_idle: "60"
     fi
 done
 for want in 'idle_in_transaction_session_timeout=1h' 'tcp_keepalives_idle=60' \
-        'tcp_keepalives_interval=10' 'tcp_keepalives_count=6'; do
+        'tcp_keepalives_interval=10' 'tcp_keepalives_count=6' \
+        'max_locks_per_transaction=256'; do  # the last one: #7648, room for a full restore
     if ! grep -qF -- "- $want" "$OUT/umbrella-defaults.yaml"; then
         echo "   FAIL: the standalone Postgres render lacks: $want" >&2
         failures=$((failures + 1))
@@ -1205,7 +1633,7 @@ neg2317() { # label [helm --set args...]
         "${UMBRELLA_HA[@]}" "$@" \
         | python3 "$ROOT/.github/scripts/chart-cnpg-recovery.py" --require-cluster - 2>&1)" \
         && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "#2317"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "#2317"; then
         echo "   ok: $label refused by the #2317 guard"
     else
         echo "   FAIL: expected the #2317 guard to refuse $label (rc=$rc)" >&2
@@ -1224,7 +1652,7 @@ out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_H
     --set postgresql.cnpg.primaryUpdateMethod=restart \
     | python3 "$ROOT/.github/scripts/chart-cnpg-recovery.py" --require-cluster - 2>&1)" \
     && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "#2831"; then
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "#2831"; then
     echo "   ok: primaryUpdateMethod restart on three instances refused by the #2831 guard"
 else
     echo "   FAIL: expected the #2831 guard to refuse primaryUpdateMethod restart (rc=$rc)" >&2
@@ -1235,7 +1663,7 @@ fi
 # out there, so a single node keeps CNPG's in-place restart exactly as before.
 echo "── one CNPG instance renders no primaryUpdateMethod (#2831)"
 if helm template one "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
-    --set postgresql.cnpg.instances=1 | grep -q 'primaryUpdateMethod'; then
+    --set postgresql.cnpg.instances=1 | grepq 'primaryUpdateMethod'; then
     echo "   FAIL: a one-instance Cluster rendered primaryUpdateMethod" >&2
     failures=$((failures + 1))
 else
@@ -1251,7 +1679,7 @@ out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_H
     --set postgresql.cnpg.instances=1 --set postgresql.cnpg.smartShutdownTimeout=180 \
     | python3 "$ROOT/.github/scripts/chart-cnpg-recovery.py" --require-cluster - 2>&1)" \
     && rc=0 || rc=$?
-if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "#2878"; then
+if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "#2878"; then
     echo "   ok: smartShutdownTimeout 180 on one instance refused by the #2878 guard"
 else
     echo "   FAIL: expected the #2878 guard to refuse smartShutdownTimeout 180 (rc=$rc)" >&2
@@ -1260,7 +1688,7 @@ else
 fi
 echo "── one CNPG instance renders the chart's smart shutdown bound (#2878)"
 if helm template one "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
-    --set postgresql.cnpg.instances=1 | grep -q '^  smartShutdownTimeout: 15$'; then
+    --set postgresql.cnpg.instances=1 | grepq '^  smartShutdownTimeout: 15$'; then
     echo "   ok: a one-instance Cluster renders smartShutdownTimeout: 15"
 else
     echo "   FAIL: a one-instance Cluster did not render smartShutdownTimeout: 15" >&2
@@ -1271,7 +1699,7 @@ fi
 # instances cannot satisfy, the render is refused.
 echo "── CNPG synchronous replication is off by default (#1261)"
 if helm template sync "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
-    | grep -q '^    synchronous:'; then
+    | grepq '^    synchronous:'; then
     echo "   FAIL: the default render carries a synchronous block" >&2
     failures=$((failures + 1))
 else
@@ -1280,7 +1708,7 @@ fi
 echo "── CNPG synchronous replication renders when enabled (#1261)"
 if helm template sync "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
     --set postgresql.cnpg.synchronous.enabled=true --set postgresql.cnpg.synchronous.dataDurability=preferred \
-    | grep -A4 '^    synchronous:' | grep -q 'dataDurability: preferred'; then
+    | grep -A4 '^    synchronous:' | grepq 'dataDurability: preferred'; then
     echo "   ok: synchronous block rendered"
 else
     echo "   FAIL: enabled synchronous replication did not render" >&2
@@ -1313,7 +1741,7 @@ neg1553() { # label expected-message [helm --set args...]
     local out rc
     out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" \
         --set dnsAgents.enabled=true "$@" 2>&1)" && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q "$expect"; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grepq "$expect"; then
         echo "   ok: $label refused by the dns-agent flavor guard"
     else
         echo "   FAIL: $label — expected the dns-agent flavor guard to refuse this render (rc=$rc)" >&2
@@ -1431,7 +1859,7 @@ neg4175() { # label expected-message [helm args...]
     local out
     if out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "$@" 2>&1)"; then
         echo "   FAIL: #4175 $label rendered" >&2; failures=$((failures + 1))
-    elif printf '%s' "$out" | grep -q "$msg"; then
+    elif printf '%s' "$out" | grepq "$msg"; then
         echo "   ok: #4175 $label refused"
     else
         echo "   FAIL: #4175 $label failed for another reason:" >&2
@@ -1731,6 +2159,137 @@ render appliance-bind9-override "$APPLIANCE" \
     --set dnsBind9.resources.limits.memory=6Gi
 bind9_mem "$OUT/appliance-bind9-override.yaml" 6Gi 1024Mi || failures=$((failures + 1))
 
+# #5968 — a probe value of 0 is rendered as 0, not replaced by the chart's
+# default (``| default`` treats 0 as unset), so the delay can be turned off.
+# Not through render(): a period of 0 is no budget to the startup-probe check.
+echo "── DNS probe values of 0 are kept (appliance, #5968)"
+probe_zero_args=(--set dnsBind9.enabled=true)
+for probe in startupProbe readinessProbe; do
+    for field in initialDelaySeconds periodSeconds failureThreshold timeoutSeconds; do
+        probe_zero_args+=(--set "dns.$probe.$field=0")
+    done
+done
+helm template appliance-probe-zero "$APPLIANCE" --kube-version "$K8S_VERSION" \
+    "${probe_zero_args[@]}" > "$OUT/appliance-probe-zero.yaml" || failures=$((failures + 1))
+python3 - "$OUT/appliance-probe-zero.yaml" <<'PYEOF' || failures=$((failures + 1))
+import sys, yaml
+fields = ("initialDelaySeconds", "periodSeconds", "failureThreshold", "timeoutSeconds")
+seen = 0
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if d and d.get("kind") == "DaemonSet":
+        for c in d["spec"]["template"]["spec"]["containers"]:
+            if c["name"] != "dns-bind9":
+                continue
+            for probe in ("startupProbe", "readinessProbe"):
+                got = {f: c[probe].get(f) for f in fields}
+                if got != dict.fromkeys(fields, 0):
+                    sys.exit(f"   FAIL: dns-bind9 {probe} set to 0 rendered as {got}")
+            seen += 1
+if not seen:
+    sys.exit("   FAIL: no dns-bind9 container rendered")
+print("   ok: startup and readiness probe values of 0 rendered as 0")
+PYEOF
+
+# #6101 — a 0 is rendered as 0 by the umbrella chart too, not replaced by the
+# default. Not through render(): a zero budget or grace period is nobody's
+# recommended posture.
+echo "── values of 0 are kept (umbrella, #6101)"
+cat > "$OUT/zero-values.yaml" <<'YAMLEOF'
+beat: {fastRescheduleSeconds: 0}
+worker: {terminationGracePeriodSeconds: 0}
+migrate: {ttlSecondsAfterFinished: 0}
+dnsAgents:
+  enabled: true
+  servers:
+    - {name: none-down, replicas: 2, podDisruptionBudget: {enabled: true, maxUnavailable: 0}}
+    - {name: all-down, replicas: 2, podDisruptionBudget: {enabled: true, minAvailable: 0}}
+YAMLEOF
+helm template zero "$UMBRELLA" --kube-version "$K8S_VERSION" -f "$OUT/zero-values.yaml" \
+    > "$OUT/umbrella-zero.yaml" || failures=$((failures + 1))
+python3 - "$OUT/umbrella-zero.yaml" <<'PYEOF' || failures=$((failures + 1))
+import sys, yaml
+got = {}
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if not d:
+        continue
+    kind, name, spec = d["kind"], d["metadata"]["name"], d.get("spec") or {}
+    if kind == "Job" and "-migrate-" in name:
+        got["migrate ttl"] = spec.get("ttlSecondsAfterFinished")
+    if kind == "Deployment" and name.endswith("-worker"):
+        got["worker grace"] = spec["template"]["spec"].get("terminationGracePeriodSeconds")
+    if kind == "Deployment" and name.endswith("-beat"):
+        got["beat tolerations"] = sorted(
+            t["tolerationSeconds"]
+            for t in spec["template"]["spec"]["tolerations"]
+            if "tolerationSeconds" in t
+        )
+    if kind == "PodDisruptionBudget" and name.endswith(("none-down", "all-down")):
+        key = "dns " + name.rsplit("-", 2)[-2] + "-down"
+        got[key] = {k: v for k, v in spec.items() if k != "selector"}
+want = {
+    "migrate ttl": 0,
+    "worker grace": 0,
+    "beat tolerations": [0, 0],
+    "dns none-down": {"maxUnavailable": 0},
+    "dns all-down": {"minAvailable": 0},
+}
+if got != want:
+    sys.exit(f"   FAIL: values set to 0 rendered as {got}, wanted {want}")
+print("   ok: umbrella values of 0 rendered as 0")
+PYEOF
+
+# ... and a null or "" is the default. An empty ``maxUnavailable:`` is a budget
+# that allows no eviction, so a node drain never ends.
+echo "── empty values take the default (umbrella, #6101)"
+cat > "$OUT/empty-values.yaml" <<'YAMLEOF'
+beat: {fastRescheduleSeconds: ""}
+worker: {terminationGracePeriodSeconds: ""}
+migrate: {ttlSecondsAfterFinished: ""}
+dnsAgents:
+  enabled: true
+  servers:
+    - name: ns
+      replicas: 2
+      podDisruptionBudget: {enabled: true, maxUnavailable: null}
+      startupProbe: {failureThreshold: null}
+YAMLEOF
+helm template empty "$UMBRELLA" --kube-version "$K8S_VERSION" -f "$OUT/empty-values.yaml" \
+    > "$OUT/umbrella-empty.yaml" || failures=$((failures + 1))
+python3 - "$OUT/umbrella-empty.yaml" <<'PYEOF' || failures=$((failures + 1))
+import sys, yaml
+got = {}
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if not d:
+        continue
+    kind, name, spec = d["kind"], d["metadata"]["name"], d.get("spec") or {}
+    if kind == "Job" and "-migrate-" in name:
+        got["migrate ttl"] = spec.get("ttlSecondsAfterFinished")
+    if kind == "Deployment" and name.endswith("-worker"):
+        got["worker grace"] = spec["template"]["spec"].get("terminationGracePeriodSeconds")
+    if kind == "Deployment" and name.endswith("-beat"):
+        got["beat tolerations"] = sorted(
+            str(t["tolerationSeconds"])
+            for t in spec["template"]["spec"]["tolerations"]
+            if "tolerationSeconds" in t
+        )
+    if kind == "PodDisruptionBudget" and name.endswith("-ns"):
+        got["pdb ns"] = spec.get("maxUnavailable")
+    if kind == "StatefulSet" and name.endswith("-ns"):
+        for c in spec["template"]["spec"]["containers"]:
+            if "startupProbe" in c:
+                got["startup"] = c["startupProbe"].get("failureThreshold")
+want = {
+    "migrate ttl": 600,
+    "worker grace": 90,
+    "beat tolerations": ["30", "30"],
+    "pdb ns": 1,
+    "startup": 360,
+}
+if got != want:
+    sys.exit(f"   FAIL: empty values rendered as {got}, wanted {want}")
+print("   ok: umbrella null and empty values rendered as the defaults")
+PYEOF
+
 # #992 — the two release shapes this chart is ACTUALLY installed as, on every
 # appliance. Rendering the chart once (as everything above does) can never see
 # the bug that shipped in #988: a cluster-scoped object rendered by both
@@ -1785,7 +2344,7 @@ neg_out="$(helm template neg "$APPLIANCE" --kube-version "$K8S_VERSION" \
 # exit-code-only check would keep passing after the guard was deleted — the
 # control would then be asserting that the chart is broken, which it would
 # be, for a different reason.
-if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grep -q "priorityClasses.create is false"; then
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grepq "priorityClasses.create is false"; then
     echo "   ok: render refused by the priorityClasses guard"
 else
     echo "   FAIL: expected the priorityClasses guard to refuse this render (rc=$neg_rc)" >&2
@@ -1933,7 +2492,7 @@ spec:
 EOF
 neg_out="$(python3 "$ROOT/.github/scripts/chart-dhcp-readiness.py" \
     --require-kea-socket "$OUT/neg-dhcp-readiness.yaml" 2>&1)" && neg_rc=0 || neg_rc=$?
-if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grep -q "HA peer listener"; then
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grepq "HA peer listener"; then
     echo "   ok: tcpSocket readiness on port 8000 refused by the #1589 guard"
 else
     echo "   FAIL: expected the #1589 readiness guard to refuse a tcpSocket probe on port 8000 (rc=$neg_rc)" >&2
@@ -1963,7 +2522,7 @@ spec:
           image: busybox
 YAML
 neg_out="$(python3 "$ROOT/.github/scripts/chart-pod-posture.py" "$OUT/neg-init-resources.yaml" 2>&1)" && neg_rc=0 || neg_rc=$?
-if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grep -q "init container wait-for-thing has no resources"; then
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grepq "init container wait-for-thing has no resources"; then
     echo "   ok: resource-less init container refused by the #3208 guard"
 else
     echo "   FAIL: expected the pod-posture gate to refuse an init container without resources (rc=$neg_rc)" >&2
@@ -2123,7 +2682,7 @@ neg3209() { # label expected-message [helm args...]
     if out="$(helm template "$rel" "$UMBRELLA" --kube-version "$K8S_VERSION" \
             --set dnsAgents.enabled=true --set dnsAgents.agentKey.value=x "$@" 2>&1)"; then
         echo "   FAIL: #3209 $label rendered" >&2; failures=$((failures + 1))
-    elif printf '%s' "$out" | grep -q "$msg"; then
+    elif printf '%s' "$out" | grepq "$msg"; then
         echo "   ok: #3209 $label refused"
     else
         echo "   FAIL: #3209 $label failed for another reason:" >&2
@@ -2158,10 +2717,10 @@ if ! helm template sc "$UMBRELLA" --kube-version "$K8S_VERSION" --set dnsAgents.
     echo "   FAIL: #3206 storageClass set did not render without a cluster:" >&2
     tail -3 /tmp/sc-render.err >&2; failures=$((failures + 1))
 elif ! sc_out="$(sc_notes --set dnsAgents.enabled=true --set dnsAgents.agentKey.value=x --set dnsAgents.storageClass=slow)" \
-        || ! printf '%s' "$sc_out" | grep -q "Adopting storageClass on an existing install"; then
+        || ! printf '%s' "$sc_out" | grepq "Adopting storageClass on an existing install"; then
     echo "   FAIL: #3206 NOTES lacks the storageClass pointer when one is set" >&2; failures=$((failures + 1))
 elif sc_out="$(sc_notes --set dnsAgents.enabled=true --set dnsAgents.agentKey.value=x)" \
-        && printf '%s' "$sc_out" | grep -q "Adopting storageClass"; then
+        && printf '%s' "$sc_out" | grepq "Adopting storageClass"; then
     echo "   FAIL: #3206 NOTES shows the storageClass pointer with none set" >&2; failures=$((failures + 1))
 else
     echo "   ok: #3206 storageClass renders offline; NOTES pointer only when set"
@@ -2172,15 +2731,15 @@ fi
 echo "── NOTES names the configured Postgres kind (#4663)"
 pn_ok=1
 pn_out="$(sc_notes --set postgresql.kind=cnpg)"
-printf '%s' "$pn_out" | grep -q "CloudNativePG" || pn_ok=0
-printf '%s' "$pn_out" | grep -qi "bitnami" && pn_ok=0
+printf '%s' "$pn_out" | grepq "CloudNativePG" || pn_ok=0
+printf '%s' "$pn_out" | grepq -i "bitnami" && pn_ok=0
 pn_out="$(sc_notes)"
-printf '%s' "$pn_out" | grep -q "in-chart StatefulSet" || pn_ok=0
-printf '%s' "$pn_out" | grep -qi "bitnami" && pn_ok=0
+printf '%s' "$pn_out" | grepq "in-chart StatefulSet" || pn_ok=0
+printf '%s' "$pn_out" | grepq -i "bitnami" && pn_ok=0
 pn_out="$(sc_notes --set postgresql.enabled=false --set externalDatabase.host=db.example \
     --set externalDatabase.existingSecret=extdb)"
-printf '%s' "$pn_out" | grep -q "external database db.example" || pn_ok=0
-printf '%s' "$pn_out" | grep -q "secret extdb " || pn_ok=0
+printf '%s' "$pn_out" | grepq "external database db.example" || pn_ok=0
+printf '%s' "$pn_out" | grepq "secret extdb " || pn_ok=0
 if [ "$pn_ok" = 1 ]; then
     echo "   ok: #4663 NOTES matches cnpg / standalone / external"
 else
@@ -2218,7 +2777,7 @@ spec:
 EOF
 neg_out="$(python3 "$ROOT/.github/scripts/chart-vip-nodeports.py" \
     "$OUT/neg-vip-nodeports.yaml" 2>&1)" && neg_rc=0 || neg_rc=$?
-if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grep -q "allocateLoadBalancerNodePorts"; then
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grepq "allocateLoadBalancerNodePorts"; then
     echo "   ok: VIP LoadBalancer without allocateLoadBalancerNodePorts: false refused by the #1550 guard"
 else
     echo "   FAIL: expected the #1550 guard to refuse a VIP LoadBalancer allocating NodePorts (rc=$neg_rc)" >&2
@@ -2232,13 +2791,15 @@ fi
 echo "── raw k8s/ manifests point at Services that exist (#1547)"
 python3 "$ROOT/.github/scripts/chart-raw-k8s-refs.py" "$ROOT/k8s" \
     || failures=$((failures + 1))
+python3 "$ROOT/.github/scripts/chart-celery-sentinels.py" \
+    "$ROOT/k8s/base/api.yaml" "$ROOT/k8s/base/worker.yaml" || failures=$((failures + 1))
 
 echo "── negative control: a DATABASE_URL host CNPG never creates must fail"
 cp -r "$ROOT/k8s" "$OUT/neg-k8s"
 sed -i 's/@postgres-rw:/@postgres-primary:/' "$OUT/neg-k8s/base/configmap.yaml"
 neg_out="$(python3 "$ROOT/.github/scripts/chart-raw-k8s-refs.py" \
     "$OUT/neg-k8s" 2>&1)" && neg_rc=0 || neg_rc=$?
-if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grep -q "postgres-primary"; then
+if [ "$neg_rc" -ne 0 ] && printf '%s' "$neg_out" | grepq "postgres-primary"; then
     echo "   ok: DATABASE_URL at postgres-primary refused by the #1547 guard"
 else
     echo "   FAIL: expected the #1547 guard to refuse a postgres-primary DATABASE_URL (rc=$neg_rc)" >&2
@@ -2264,6 +2825,89 @@ for neg in "s/^\( *\)key: SPATIUM_AGENT_KEY$/&\n\1optional: true/" \
         failures=$((failures + 1))
     else
         echo "   ok: refused a render altered by: $neg"
+    fi
+done
+
+# #5763: dedicated passes. The appliance's api renders at one replica and at
+# three must both drain (the pod template does not change with the node count),
+# and a render whose api has no preStop, whose tls-proxy sleeps as long as the
+# api, or whose grace does not count the api's sleep must be refused.
+echo "── api drain at 1 and 3 replicas (umbrella, #5763)"
+python3 "$ROOT/.github/scripts/chart-api-drain.py" --require \
+    "$OUT/umbrella-appliance-cp-1.yaml" "$OUT/umbrella-appliance-cp-3.yaml" \
+    || failures=$((failures + 1))
+for neg in 's/command: \["sleep", "7"\]/command: ["true"]/' \
+           's/command: \["sleep", "5"\]/command: ["sleep", "7"]/' \
+           's/terminationGracePeriodSeconds: 35$/terminationGracePeriodSeconds: 30/'; do
+    sed "$neg" "$OUT/umbrella-appliance-cp-3.yaml" > "$OUT/neg-api-drain.yaml"
+    if python3 "$ROOT/.github/scripts/chart-api-drain.py" "$OUT/neg-api-drain.yaml" >/dev/null 2>&1; then
+        echo "   FAIL: chart-api-drain.py accepted a render altered by: $neg" >&2
+        failures=$((failures + 1))
+    else
+        echo "   ok: refused a render altered by: $neg"
+    fi
+done
+
+# #7181: ``helm upgrade --reuse-values`` renders this chart with the defaults of
+# the chart the release was installed from, so every table a newer chart added is
+# missing. Rendered with the values.yaml of older releases in the place of the
+# chart's own: at their defaults, with agents and an Ingress, and as a cluster.
+echo "── helm upgrade --reuse-values from an older chart (#7181)"
+for old in "$ROOT"/.github/scripts/chart-old-values/*.yaml; do
+    rm -rf "$OUT/old-values-chart"
+    cp -r "$UMBRELLA" "$OUT/old-values-chart"
+    cp "$old" "$OUT/old-values-chart/values.yaml"
+    for shape in defaults agents ha; do
+        case "$shape" in
+            defaults) args=() ;;
+            agents) args=(--set ingress.enabled=true
+                --set dnsAgents.enabled=true --set "dnsAgents.servers[0].name=ns1"
+                --set dhcpAgents.enabled=true --set "dhcpAgents.servers[0].name=dhcp1") ;;
+            ha) args=("${UMBRELLA_HA[@]}") ;;
+        esac
+        if helm template old "$OUT/old-values-chart" --is-upgrade --kube-version "$K8S_VERSION" \
+            ${args[@]+"${args[@]}"} > /dev/null 2> "$OUT/old-values.err"; then
+            echo "   ok: the values of $(basename "$old" .yaml), $shape"
+        else
+            echo "   FAIL: the values of $(basename "$old" .yaml), $shape:" >&2
+            cat "$OUT/old-values.err" >&2
+            failures=$((failures + 1))
+        fi
+    done
+done
+rm -rf "$OUT/old-values-chart"
+
+# #6289: the raw manifests carry the startup probe too, and the value behaves:
+# an override reaches the api and the mirror, a values set without the key
+# (``--reuse-values`` from an older release) still gets it, and
+# ``enabled: false`` leaves it out.
+echo "── api startup probe (#6289)"
+python3 "$ROOT/.github/scripts/chart-api-startup-probe.py" --require \
+    "$ROOT/k8s/base/api.yaml" "$OUT/umbrella-all-on.yaml" || failures=$((failures + 1))
+for case in "api.probes.startup=null|2|120" \
+            "api.probes.startup.failureThreshold=240|2|240" \
+            "api.probes.startup.enabled=false|0|-" \
+            "slotImageMirror.probes.startup.enabled=false|1|120"; do
+    IFS='|' read -r setting want threshold <<<"$case"
+    helm template probe "$UMBRELLA" --set slotImageMirror.enabled=true --set "$setting" \
+        > "$OUT/api-startup-probe.yaml"
+    if python3 - "$OUT/api-startup-probe.yaml" "$want" "$threshold" <<'PYEOF'
+import sys, yaml
+want, threshold = int(sys.argv[2]), sys.argv[3]
+found = [
+    c["startupProbe"]["failureThreshold"]
+    for d in yaml.safe_load_all(open(sys.argv[1]))
+    if d and d.get("kind") == "Deployment"
+    for c in d["spec"]["template"]["spec"]["containers"]
+    if c["name"] in ("api", "slot-image-mirror") and "startupProbe" in c
+]
+sys.exit(0 if len(found) == want and all(str(f) == threshold for f in found) else 1)
+PYEOF
+    then
+        echo "   ok: $setting"
+    else
+        echo "   FAIL: $setting did not render $want startup probe(s) at $threshold" >&2
+        failures=$((failures + 1))
     fi
 done
 

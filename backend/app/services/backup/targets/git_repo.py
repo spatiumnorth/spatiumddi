@@ -101,7 +101,9 @@ _AUTH_REFUSED_RE = re.compile(
 _UNTRUSTED_CERT_RE = re.compile(
     r"(?:server|certificate) verification failed|certificate problem", re.IGNORECASE
 )
-_NAME_TS_RE = re.compile(r"(\d{8})-(\d{6})")
+# The last such pair in the name: the host's name stands before it, and may end
+# in eight digits (a container id) or in a date.
+_NAME_TS_RE = re.compile(r".*(?<!\d)(\d{8})-(\d{6})(?!\d)")
 _AUTHOR = {
     "GIT_AUTHOR_NAME": "SpatiumDDI backup",
     "GIT_AUTHOR_EMAIL": "backup@spatiumddi.invalid",

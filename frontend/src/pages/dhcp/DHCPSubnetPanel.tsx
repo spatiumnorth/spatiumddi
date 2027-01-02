@@ -20,6 +20,7 @@ import {
 import { zebraBodyCls } from "@/lib/utils";
 import { FormError } from "@/components/ui/form-error";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
+import { useTenantRefusal } from "@/hooks/useTenantUser";
 import {
   APPROVAL_QUEUED_MESSAGE,
   CHANGE_REQUEST_QUERY_KEY,
@@ -27,10 +28,11 @@ import {
 } from "@/lib/approvalQueue";
 import { CreateScopeModal } from "./CreateScopeModal";
 import { CreatePoolModal } from "./CreatePoolModal";
-import { DeleteConfirmModal, Modal, V6NoHaTag } from "./_shared";
+import { DeleteConfirmModal, isGone, Modal, V6NoHaTag } from "./_shared";
 import { scopeDeleteCopy } from "@/lib/dhcp-scope-delete";
 import { v6ScopeLacksHa } from "@/lib/dhcpHa";
 import { ScopeServingStrip } from "./WindowsFailoverPanel";
+import { useGroupFailover } from "./windowsFailover";
 
 // #1155 — the scope and pool writes, each on the check the server makes:
 // the DHCP scope and pool routers map POST / PUT to write and DELETE to
@@ -130,17 +132,36 @@ function SuggestRangeModal({
   );
 }
 
-function PoolRow({ pool, scope }: { pool: DHCPPool; scope: DHCPScope }) {
+function PoolRow({
+  pool,
+  scope,
+  hasOtherDynamic,
+}: {
+  pool: DHCPPool;
+  scope: DHCPScope;
+  hasOtherDynamic: boolean;
+}) {
   const qc = useQueryClient();
   const perms = usePermissions();
   const [edit, setEdit] = useState(false);
   const [suggest, setSuggest] = useState(false);
   const [del, setDel] = useState(false);
+  // #7385 — what Windows does without a dynamic pool is said before the delete.
+  const { data: failover } = useGroupFailover(scope.group_id);
+  const lastWindowsPool =
+    pool.pool_type === "dynamic" &&
+    scope.address_family !== "ipv6" &&
+    !hasOtherDynamic &&
+    (failover?.members.length ?? 0) > 0;
   const mut = useMutation({
     mutationFn: () => dhcpApi.deletePool(scope.id, pool.id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["dhcp-pools", scope.id] });
       setDel(false);
+    },
+    onError: (e) => {
+      if (isGone(e))
+        qc.invalidateQueries({ queryKey: ["dhcp-pools", scope.id] });
     },
   });
   return (
@@ -207,7 +228,12 @@ function PoolRow({ pool, scope }: { pool: DHCPPool; scope: DHCPScope }) {
       {del && (
         <DeleteConfirmModal
           title="Delete Pool"
-          description={`Delete pool ${pool.start_ip} – ${pool.end_ip}?`}
+          description={
+            `Delete pool ${pool.start_ip} – ${pool.end_ip}?` +
+            (lastWindowsPool
+              ? " This is the scope's last dynamic pool: Windows will then hand out no address from it, except to devices with a reservation."
+              : "")
+          }
           onConfirm={() => mut.mutate()}
           onClose={() => {
             mut.reset();
@@ -231,6 +257,11 @@ function ScopeCard({ scope }: { scope: DHCPScope }) {
   const [showAddPool, setShowAddPool] = useState(false);
   const [editScope, setEditScope] = useState(false);
   const [deleteScope, setDeleteScope] = useState(false);
+  const { data: deletePreview } = useQuery({
+    queryKey: ["dhcp-scope-delete-preview", scope.id],
+    queryFn: () => dhcpApi.previewDeleteScope(scope.id),
+    enabled: deleteScope,
+  });
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
 
   // #4637 — the Auditor and Compliance Editor read scopes but not pools, so
@@ -281,6 +312,12 @@ function ScopeCard({ scope }: { scope: DHCPScope }) {
         queryKey: ["dhcp-scopes-subnet", scope.subnet_id],
       });
       setDeleteScope(false);
+    },
+    onError: (e) => {
+      if (isGone(e))
+        qc.invalidateQueries({
+          queryKey: ["dhcp-scopes-subnet", scope.subnet_id],
+        });
     },
   });
 
@@ -385,7 +422,14 @@ function ScopeCard({ scope }: { scope: DHCPScope }) {
               </thead>
               <tbody className={zebraBodyCls}>
                 {pools.map((p) => (
-                  <PoolRow key={p.id} pool={p} scope={scope} />
+                  <PoolRow
+                    key={p.id}
+                    pool={p}
+                    scope={scope}
+                    hasOtherDynamic={pools.some(
+                      (o) => o.id !== p.id && o.pool_type === "dynamic",
+                    )}
+                  />
                 ))}
               </tbody>
             </table>
@@ -406,6 +450,7 @@ function ScopeCard({ scope }: { scope: DHCPScope }) {
             scope.name || scope.id.slice(0, 8),
             pools.length,
             statics.length,
+            deletePreview?.alias_count,
           )}
           onConfirm={() => delMut.mutate()}
           onClose={() => {
@@ -437,6 +482,8 @@ function ScopeCard({ scope }: { scope: DHCPScope }) {
 export function DHCPSubnetPanel({ subnetId }: { subnetId: string }) {
   const [showCreate, setShowCreate] = useState(false);
   const perms = usePermissions();
+  // Every /dhcp route refuses a tenant user, whatever their roles (#5977).
+  const tenantRefusal = useTenantRefusal();
   const {
     data: scopes = [],
     isLoading,
@@ -461,8 +508,8 @@ export function DHCPSubnetPanel({ subnetId }: { subnetId: string }) {
           onClick={() => setShowCreate(true)}
           className="flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
           {...permissionGate(
-            perms.can("write", "dhcp_scope"),
-            NEEDS_SCOPE_WRITE,
+            !tenantRefusal && perms.can("write", "dhcp_scope"),
+            tenantRefusal ?? NEEDS_SCOPE_WRITE,
           )}
         >
           <Plus className="h-3.5 w-3.5" /> Create Scope

@@ -42,6 +42,7 @@ _MUTATING = ("POST", "PUT", "PATCH", "DELETE")
 _PER_ROW_CHECKS = ("_user_can_write_ip", "user_can_write_ip")
 _PER_ROW_HELPERS = {
     "_require_ip_writable": ipam_router._require_ip_writable,
+    "_bulk_edit_refusal": ipam_router._bulk_edit_refusal,
     "_address_import_write_gate": ipam_io_router._address_import_write_gate,
     # The bulk delete's body lives here since #717 (the route gates it, then calls it).
     "_bulk_delete_addresses_impl": ipam_router._bulk_delete_addresses_impl,
@@ -277,6 +278,8 @@ async def test_delegate_aliases_only_on_addresses_inside_its_set(
     w = await _world(db_session)
     token = await _delegate(db_session, w)
     admin = await _user(db_session, [], superadmin=True)
+    # Published, so an alias is served at once rather than waiting for a zone (#6880).
+    w["outside"].forward_zone_id = w["inside"].forward_zone_id = w["zone"].id
     await db_session.commit()
 
     # Outside the set, in the delegate's own subnet: refused, nothing written.

@@ -817,3 +817,76 @@ describe("the dialogs announce what happened (#3525)", () => {
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
   });
 });
+
+describe("a zone left at the DNS provider (#7180)", () => {
+  const note =
+    "cf-1: SpatiumDDI never created example.test. there, so nothing was deleted there.";
+
+  async function purge(headers: Record<string, string>) {
+    list.mockResolvedValue({
+      items: [{ ...entry(1), type: "dns_zone" as const }],
+      total: 1,
+    });
+    permanentDelete.mockResolvedValue({ status: 204, data: "", headers });
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TrashPage />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByText("Delete"));
+    fireEvent.click(screen.getByText("Delete permanently"));
+  }
+
+  it("is named, and the dialog stays until it is closed", async () => {
+    await purge({ "x-provider-copies-kept": `${note} | cf-2: kept.` });
+    expect(await screen.findByText(note)).toBeTruthy();
+    expect(screen.getByText("cf-2: kept.")).toBeTruthy();
+    expect(screen.queryByText("Delete permanently")).toBeNull();
+    fireEvent.click(screen.getByText("Close"));
+    expect(screen.queryByText("Permanently delete?")).toBeNull();
+  });
+
+  it("closes as before when nothing was left", async () => {
+    await purge({});
+    await waitFor(() =>
+      expect(screen.queryByText("Permanently delete?")).toBeNull(),
+    );
+  });
+});
+
+describe("a restore that brought nothing back (#7488)", () => {
+  async function press() {
+    list.mockResolvedValue({ items: [entry(1)], total: 1 });
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TrashPage />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByText("Restore"));
+    const buttons = await screen.findAllByRole("button", { name: "Restore" });
+    fireEvent.click(buttons[buttons.length - 1]);
+  }
+
+  it("says so and stays open on a 200 with nothing restored", async () => {
+    restore.mockResolvedValue({ batch_id: "b-1", restored: 0, skipped: [] });
+    await press();
+    expect(await screen.findByText(/Nothing was restored/)).toBeTruthy();
+    expect(screen.queryByText("Restore from trash?")).toBeTruthy();
+  });
+
+  it("shows why a restore was refused, and reads the Trash again", async () => {
+    const detail = "This is being restored or permanently deleted right now.";
+    restore.mockRejectedValue({ response: { status: 423, data: { detail } } });
+    await press();
+    expect(await screen.findByText(detail)).toBeTruthy();
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(1));
+  });
+});

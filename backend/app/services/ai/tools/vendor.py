@@ -66,6 +66,7 @@ class CountDevicesByVendorArgs(BaseModel):
     ),
     args_model=CountDevicesByVendorArgs,
     category="ipam",
+    tells_when_cut=True,  # ``distinct_vendors``
 )
 async def count_devices_by_vendor(
     db: AsyncSession, user: User, args: CountDevicesByVendorArgs

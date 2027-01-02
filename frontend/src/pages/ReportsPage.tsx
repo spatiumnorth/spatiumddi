@@ -1,12 +1,17 @@
 import { useQuery } from "@tanstack/react-query";
 import {
   BarChart3,
+  BookOpen,
   Users,
   ClipboardList,
   Globe,
   RefreshCw,
 } from "lucide-react";
 
+import { Link } from "react-router-dom";
+
+import { useModuleOn } from "@/hooks/useModuleOn";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { usePermissions } from "@/hooks/usePermissions";
 import {
   useUtilizationThresholds,
@@ -52,6 +57,8 @@ export function ReportsPage() {
           </div>
         </div>
 
+        <HandbookCard />
+
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <TopSubnetsCard />
           <TopOwnersCard />
@@ -62,6 +69,29 @@ export function ReportsPage() {
         <ReportSchedulesPanel />
       </div>
     </div>
+  );
+}
+
+/** The way to the network handbook (#6031), shown when its module is on and
+ *  the user may read it. */
+function HandbookCard() {
+  const on = useModuleOn("reports.handbook");
+  const { can } = usePermissions();
+  if (!on || !can("read", "handbook")) return null;
+  return (
+    <Link
+      to="/reports/handbook"
+      className="flex items-center gap-3 rounded-lg border bg-card p-4 hover:bg-muted/50"
+    >
+      <BookOpen className="h-5 w-5 shrink-0 text-muted-foreground" />
+      <span className="min-w-0">
+        <span className="block text-sm font-semibold">Network handbook</span>
+        <span className="block text-xs text-muted-foreground">
+          This network as a document: sites, subnets, DNS, DHCP and contacts, as
+          PDF or Markdown.
+        </span>
+      </span>
+    </Link>
   );
 }
 
@@ -77,6 +107,7 @@ function ReportCard({
   generatedAt,
   isLoading,
   isError,
+  error,
   isEmpty,
   emptyHint,
   withheld,
@@ -89,6 +120,7 @@ function ReportCard({
   generatedAt?: string;
   isLoading: boolean;
   isError: boolean;
+  error: unknown;
   isEmpty: boolean;
   emptyHint: string;
   /** Set when the user lacks the route's read grant: the reason shown in
@@ -133,7 +165,7 @@ function ReportCard({
         )}
         {!withheld && !isLoading && isError && (
           <p role="alert" className="p-4 text-center text-sm text-destructive">
-            Failed to load this report.
+            <ListReadError error={error} what="this report" />
           </p>
         )}
         {!withheld && !isLoading && !isError && isEmpty && (
@@ -200,7 +232,7 @@ function useReportGrant(resourceType: string, what: string) {
 export function TopSubnetsCard() {
   const grant = useReportGrant("subnet", "subnet utilization");
   const thresholds = useUtilizationThresholds();
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ["reports", "top-subnets"],
     queryFn: reportsApi.topSubnetsByUtilization,
     enabled: grant.allowed,
@@ -214,6 +246,7 @@ export function TopSubnetsCard() {
       generatedAt={data?.generated_at}
       isLoading={isLoading || grant.pending}
       isError={isError}
+      error={error}
       isEmpty={rows.length === 0}
       emptyHint="No subnets yet."
       withheld={grant.withheld}
@@ -254,7 +287,7 @@ export function TopSubnetsCard() {
 
 function TopOwnersCard() {
   const grant = useReportGrant("customer", "owners by IP count");
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ["reports", "top-owners"],
     queryFn: reportsApi.topOwnersByIpCount,
     enabled: grant.allowed,
@@ -269,6 +302,7 @@ function TopOwnersCard() {
       generatedAt={data?.generated_at}
       isLoading={isLoading || grant.pending}
       isError={isError}
+      error={error}
       isEmpty={rows.length === 0}
       emptyHint="No IP addresses allocated yet."
       withheld={grant.withheld}
@@ -310,7 +344,7 @@ function TopOwnersCard() {
 
 function TopModifiedCard() {
   const grant = useReportGrant("audit_log", "the audit log");
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ["reports", "top-modified"],
     queryFn: reportsApi.topModifiedResources,
     enabled: grant.allowed,
@@ -324,6 +358,7 @@ function TopModifiedCard() {
       generatedAt={data?.generated_at}
       isLoading={isLoading || grant.pending}
       isError={isError}
+      error={error}
       isEmpty={rows.length === 0}
       emptyHint="No mutations recorded in the window."
       withheld={grant.withheld}
@@ -360,7 +395,7 @@ function TopModifiedCard() {
 
 function TopDNSClientsCard() {
   const grant = useReportGrant("server", "DNS query-log clients");
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ["reports", "top-dns-clients"],
     queryFn: reportsApi.topDnsClients,
     enabled: grant.allowed,
@@ -375,6 +410,7 @@ function TopDNSClientsCard() {
       generatedAt={data?.generated_at}
       isLoading={isLoading || grant.pending}
       isError={isError}
+      error={error}
       isEmpty={rows.length === 0}
       emptyHint="No DNS query logs shipped yet."
       withheld={grant.withheld}

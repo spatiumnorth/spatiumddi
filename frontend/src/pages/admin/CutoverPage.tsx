@@ -44,6 +44,7 @@ import {
   type DHCPServer,
   type DNSServer,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
 import { cn } from "@/lib/utils";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
@@ -484,7 +485,7 @@ function PlanListView({
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-4">
+      <div className="min-h-0 flex-1 overflow-auto p-4 pb-24">
         <div className="space-y-4">
           {error && <ErrorBanner message={error} />}
           {plansQ.isError && (
@@ -695,7 +696,7 @@ function NewPlanModal({
     (s: DNSServer) => s.driver === "windows_dns",
   );
   const windowsDhcp = (dhcpServersQ.data ?? []).filter(
-    (s: DHCPServer) => s.driver === "windows_dhcp",
+    (s: DHCPServer) => s.driver === "windows_dhcp" && !s.removing,
   );
 
   const createMut = useMutation({
@@ -1008,7 +1009,7 @@ function PlanDetailView({
         ))}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto p-4">
+      <div className="min-h-0 flex-1 overflow-auto p-4 pb-24">
         <div className="space-y-4">
           {error && <ErrorBanner message={error} />}
           {planQ.isError && (
@@ -1049,6 +1050,7 @@ function PlanDetailView({
             qc.invalidateQueries({ queryKey: ["cutover", "plan", planId] });
             qc.invalidateQueries({ queryKey: ["cutover", "plans"] });
           }}
+          onLinked={refresh}
         />
       )}
       {runbookOpen && (
@@ -1695,6 +1697,7 @@ function SwitchControls({
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ["cutover", "plan", planId] });
     qc.invalidateQueries({ queryKey: ["cutover", "plans"] });
+    qc.invalidateQueries({ queryKey: ["cutover", "events", planId] });
   };
 
   const cutMut = useMutation({
@@ -1710,6 +1713,10 @@ function SwitchControls({
       setConfirmOpen(false);
       setError(extractError(err));
       setRefused(extractBlockers(err));
+      // The panel of an earlier switch and its steps no longer describe this.
+      setResult(null);
+      // A refusal or a failure is stored too: blockers, scope state, timeline.
+      invalidate();
     },
   });
 
@@ -1726,6 +1733,10 @@ function SwitchControls({
       setRollbackOpen(false);
       setError(extractError(err));
       setRefused(extractBlockers(err));
+      // The panel of an earlier switch and its steps no longer describe this.
+      setResult(null);
+      // A refusal or a failure is stored too: blockers, scope state, timeline.
+      invalidate();
     },
   });
 
@@ -1809,7 +1820,7 @@ function SwitchControls({
         title={`Roll ${item.source_ref} back?`}
         message={
           item.kind === "dhcp_scope"
-            ? "Deactivates the managed scope, then re-activates the Windows scope. Reservations minted by the lease handover stay in place — they are harmless while the scope is inactive."
+            ? "Deactivates the managed scope, then re-activates the Windows scope. Windows does not know the addresses that SpatiumDDI has given out since the switch and has them as free: the answer names those devices and says what to do. Reservations minted by the lease handover stay in place — they are harmless while the scope is inactive."
             : "Restores the pre-flight TTL snapshot and returns the steps for reverting the delegation."
         }
         confirmLabel="Roll back"
@@ -1817,6 +1828,29 @@ function SwitchControls({
         onConfirm={() => rollbackMut.mutate()}
         onClose={() => setRollbackOpen(false)}
       />
+    </div>
+  );
+}
+
+function ClientsToCheck({
+  clients,
+}: {
+  clients: NonNullable<CutoverSwitchResult["clients_to_check"]>;
+}) {
+  if (clients.length === 0) return null;
+  return (
+    <div>
+      <div className="mt-1 font-medium text-foreground">
+        Devices to check ({clients.length})
+      </div>
+      <ul className="max-h-48 space-y-0.5 overflow-auto font-mono">
+        {clients.map((c) => (
+          <li key={`${c.ip_address} ${c.mac_address}`} className="break-all">
+            {c.ip_address} · {c.mac_address}
+            {c.hostname ? ` · ${c.hostname}` : ""}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -1837,6 +1871,7 @@ function SwitchResultPanel({ result }: { result: CutoverSwitchResult }) {
           ))}
         </ul>
       )}
+      <ClientsToCheck clients={result.clients_to_check ?? []} />
       {result.instructions.length > 0 && (
         <div>
           <div className="mt-1 font-medium text-foreground">
@@ -1853,7 +1888,10 @@ function SwitchResultPanel({ result }: { result: CutoverSwitchResult }) {
       )}
       {result.recovery_estimate_seconds != null && (
         <div className="text-muted-foreground">
-          Expected recovery once reversed: ~{result.recovery_estimate_seconds}s.
+          {result.stage === "rolled_back"
+            ? "Expected recovery: within "
+            : "Expected recovery once reversed: "}
+          ~{result.recovery_estimate_seconds}s.
         </div>
       )}
       <WarningList warnings={result.warnings ?? []} />
@@ -1861,7 +1899,7 @@ function SwitchResultPanel({ result }: { result: CutoverSwitchResult }) {
   );
 }
 
-function DnsCutoverCard({
+export function DnsCutoverCard({
   planId,
   item,
 }: {
@@ -1870,7 +1908,11 @@ function DnsCutoverCard({
 }) {
   const qc = useQueryClient();
   const [targetTtl, setTargetTtl] = useState(300);
-  const [preview, setPreview] = useState<CutoverTTLPreflightPlan | null>(null);
+  // #6913 — the preview lasts only while the target TTL stays as it was.
+  const [preview, beginPreview, dropPreview] = usePreviewResult<
+    { targetTtl: number },
+    CutoverTTLPreflightPlan
+  >({ targetTtl });
   const [committed, setCommitted] = useState<CutoverTTLPreflightPlan | null>(
     null,
   );
@@ -1881,14 +1923,18 @@ function DnsCutoverCard({
     qc.invalidateQueries({ queryKey: ["cutover", "plan", planId] });
 
   const previewMut = useMutation({
-    mutationFn: () => cutoverApi.previewTtl(planId, item.id, targetTtl),
-    onSuccess: (plan) => {
+    mutationFn: (
+      req: PreviewRequest<{ targetTtl: number }, CutoverTTLPreflightPlan>,
+    ) => cutoverApi.previewTtl(planId, item.id, req.settings.targetTtl),
+    onSuccess: (plan, req) => {
+      if (!req.accept(plan)) return;
       setError(null);
       setCommitted(null);
       setRestored(null);
-      setPreview(plan);
     },
-    onError: (err: unknown) => setError(extractError(err)),
+    onError: (err: unknown, req) => {
+      if (req.current()) setError(extractError(err));
+    },
   });
 
   const commitMut = useMutation({
@@ -1906,7 +1952,7 @@ function DnsCutoverCard({
     mutationFn: () => cutoverApi.restoreTtl(planId, item.id),
     onSuccess: (res) => {
       setError(null);
-      setPreview(null);
+      dropPreview();
       setCommitted(null);
       setRestored(res.records_restored);
       invalidate();
@@ -1914,7 +1960,7 @@ function DnsCutoverCard({
     onError: (err: unknown) => setError(extractError(err)),
   });
 
-  const shown = committed ?? preview;
+  const shown = committed ?? preview?.value;
 
   return (
     <div className="rounded-md border bg-muted/20 p-4">
@@ -1951,7 +1997,7 @@ function DnsCutoverCard({
                 iconClassName={
                   previewMut.isPending ? "animate-spin" : undefined
                 }
-                onClick={() => previewMut.mutate()}
+                onClick={() => previewMut.mutate(beginPreview())}
                 disabled={previewMut.isPending}
               >
                 Preview
@@ -2031,6 +2077,12 @@ function DnsCutoverCard({
                 <CopyBlock
                   label="Run this on the Windows source — SpatiumDDI does not write its TTLs"
                   text={shown.source_side_instructions}
+                />
+              )}
+              {shown.source_side_restore_instructions && (
+                <CopyBlock
+                  label="To put the Windows TTLs back later (a separate script)"
+                  text={shown.source_side_restore_instructions}
                 />
               )}
 
@@ -2163,11 +2215,12 @@ function DhcpCutoverCard({
           </div>
 
           <p className="mb-2 text-[11px] text-muted-foreground">
-            Turns each live Windows lease into a reservation on the managed
-            scope, so a client renewing against Kea keeps the address it already
-            holds instead of drawing a fresh one from an empty pool. Rows are
-            re-classified against live data at commit, so a reservation added
-            between the two calls is skipped rather than failing the batch.
+            Turns each live lease of this Windows scope into a reservation on
+            the managed scope, so a client renewing against Kea keeps the
+            address it already holds instead of drawing a fresh one from an
+            empty pool. Rows are re-classified against live data at commit, so a
+            reservation added between the two calls is skipped rather than
+            failing the batch.
           </p>
 
           {error && <ErrorBanner message={error} />}
@@ -2315,6 +2368,8 @@ function DecommissionTab({
     queryKey: ["cutover", "checklist", planId],
     queryFn: () => cutoverApi.getChecklist(planId),
     enabled: canQuery,
+    // Its auto-checks read the plan, which the other tabs change (#7596).
+    staleTime: 0,
   });
 
   const patchMut = useMutation({
@@ -2486,11 +2541,14 @@ function DiscoverModal({
   planId,
   onClose,
   onAdded,
+  onLinked,
 }: {
   planId: string;
   onClose: () => void;
   onAdded: () => void;
+  onLinked: () => void;
 }) {
+  const [linked, setLinked] = useState<string[]>([]);
   const [result, setResult] = useState<{
     dns: CutoverCandidate[];
     dhcp: CutoverCandidate[];
@@ -2505,6 +2563,8 @@ function DiscoverModal({
     onSuccess: (res) => {
       setError(null);
       setSelected(new Set());
+      setLinked(res.linked);
+      if (res.linked.length > 0) onLinked();
       // Each side is independent: a WinRM failure on one reports its own
       // ``error`` string while the other still returns candidates.
       setResult({
@@ -2561,8 +2621,9 @@ function DiscoverModal({
         <p className="text-xs text-muted-foreground">
           Live-pulls the zones and scopes off the plan&apos;s source servers,
           matches each against the target group (zones by name, scopes by subnet
-          CIDR) and pre-computes its blockers. Read-only — nothing is written
-          until you add the selected rows.
+          CIDR) and pre-computes its blockers. An item already on the plan with
+          no target is linked to its match. Nothing else is written until you
+          add the selected rows.
         </p>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -2587,6 +2648,11 @@ function DiscoverModal({
         </div>
 
         {error && <ErrorBanner message={error} />}
+        {linked.length > 0 && (
+          <p className="break-all text-xs text-emerald-700 dark:text-emerald-400">
+            Linked to their target: {linked.join(", ")}
+          </p>
+        )}
         {result?.dnsError && <ErrorBanner message={result.dnsError} />}
         {result?.dhcpError && <ErrorBanner message={result.dhcpError} />}
 
@@ -2673,6 +2739,11 @@ function RunbookModal({
     queryKey: ["cutover", "runbook", planId],
     queryFn: () => cutoverApi.runbook(planId),
     enabled: canQuery,
+    // Read afresh each time the window opens, with nothing kept from before:
+    // a parity run or a switch in between changes the text, and what Copy
+    // takes goes into a change ticket (#7596).
+    staleTime: 0,
+    gcTime: 0,
   });
 
   return (
@@ -2697,7 +2768,7 @@ function RunbookModal({
   );
 }
 
-function TimelineModal({
+export function TimelineModal({
   planId,
   canQuery,
   onClose,
@@ -2710,6 +2781,9 @@ function TimelineModal({
     queryKey: ["cutover", "events", planId],
     queryFn: () => cutoverApi.listEvents(planId, { limit: 200 }),
     enabled: canQuery,
+    // As the runbook: never the events of an earlier opening (#7596).
+    staleTime: 0,
+    gcTime: 0,
   });
 
   const events = eventsQ.data ?? [];
@@ -2741,6 +2815,14 @@ function TimelineModal({
                   </span>
                 </div>
                 <p className="mt-1 break-words text-xs">{e.summary}</p>
+                <div className="text-xs">
+                  <ClientsToCheck
+                    clients={
+                      (e.detail as Partial<CutoverSwitchResult> | null)
+                        ?.clients_to_check ?? []
+                    }
+                  />
+                </div>
               </li>
             ))}
           </ul>

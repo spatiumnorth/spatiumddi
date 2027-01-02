@@ -53,6 +53,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+import idna
+
 from app.services.dns.tld_registry import load_bundled, load_special_use
 
 NameScope = Literal["public", "reserved", "undelegated", "reverse"]
@@ -85,6 +87,20 @@ class ZoneNameScope:
 def _labels(name: str) -> tuple[str, ...]:
     """Normalise a zone name to lowercase labels, root dot stripped."""
     return tuple(lbl for lbl in name.strip().rstrip(".").lower().split(".") if lbl)
+
+
+def to_a_label(label: str) -> str:
+    """The ``xn--`` form of a label typed in its own script.
+
+    IANA lists IDN TLDs only in that form. A label that is already ASCII, or
+    that IDNA rejects, comes back unchanged.
+    """
+    if label.isascii():
+        return label
+    try:
+        return idna.encode(label, uts46=True).decode("ascii")
+    except idna.IDNAError:
+        return label
 
 
 def _suffix_matches(labels: tuple[str, ...], suffix_labels: tuple[str, ...]) -> bool:
@@ -160,7 +176,7 @@ def classify_zone_name(name: str, *, tlds: frozenset[str] | None = None) -> Zone
 
     effective = tlds if tlds is not None else load_bundled().tlds
     tld = labels[-1]
-    if tld in effective:
+    if to_a_label(tld) in effective:
         return ZoneNameScope(
             scope="public",
             reason=f".{tld} is a delegated top-level domain in the IANA root zone.",

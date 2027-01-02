@@ -524,3 +524,22 @@ async def test_enqueue_failure_is_audited(
         .all()
     )
     assert sorted(rows) == ["error", "success"]
+
+
+async def test_the_totals_keep_failed_zones_and_push_errors_apart() -> None:
+    """#7614 — past the 100 listed, the window still has to count each kind."""
+    from app.api.v1.dns.router import SyncFromServerResponse, ZoneSyncItem
+    from app.tasks.dns_sync_job import _server_summary
+
+    def item(i: int, **kind: Any) -> ZoneSyncItem:
+        return ZoneSyncItem.model_construct(zone=f"z{i}.example.com.", **kind)
+
+    items = [item(i, error=None, push_errors=["refused"], repaired=0) for i in range(105)]
+    items += [item(i, error="down", push_errors=[], repaired=0) for i in range(105, 108)]
+    summary = _server_summary(
+        SyncFromServerResponse.model_construct(items=items, zones_on_server=[])
+    )
+
+    assert len(summary["failed_items"]) == sj.MAX_FAILED_ITEMS
+    assert summary["failed_items_total"] == 108
+    assert summary["error_items_total"] == 3

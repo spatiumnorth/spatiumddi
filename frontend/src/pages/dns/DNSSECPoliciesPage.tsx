@@ -210,7 +210,9 @@ export function DNSSECPoliciesPage() {
           <>
             Delete <strong>{toDelete?.name}</strong>? Zones using it fall back
             to BIND&rsquo;s built-in <code>default</code> policy on the next
-            config sync.
+            config sync. That policy signs with a single combined key (CSK): on
+            BIND9 a signed zone gets a new key, and its new DS record has to be
+            published at the parent.
           </>
         }
         onConfirm={() => toDelete && del.mutate(toDelete.id)}

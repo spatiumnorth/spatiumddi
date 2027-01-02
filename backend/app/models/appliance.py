@@ -654,6 +654,13 @@ class Appliance(Base):
     # reported state matches what was requested.
     desired_next_boot_slot: Mapped[str | None] = mapped_column(String(16), nullable=True)
     desired_default_slot: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # #6074 — set when ``desired_default_slot`` approves the running trial:
+    # ``{"version": <that slot's>, "boot_id": <stamped by the next heartbeat>}``.
+    # The approval ends with that trial, so it can never commit a later one.
+    # NULL = the pending default is not a trial approval.
+    trial_approval: Mapped[dict[str, str | None] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
     # #5702 — the boot (``/proc/sys/kernel/random/boot_id``) during which a
     # durable switch to a release without MetalLB ``frrk8s.external`` was
     # accepted. ``desired_default_slot`` clears as soon as grub is updated,
@@ -1033,8 +1040,10 @@ class Appliance(Base):
     # dead-node Replace. The seed treats the two differently: a Replace arms
     # #1059's CloudNativePG size hold until the replacement is promoted, and
     # a demote must never arm it — the slot is given up on purpose, so the
-    # control plane scales down to the committed count. Cleared with
-    # ``evict_requested``.
+    # control plane scales down to the committed count. Also True for a
+    # Replace of a member this cluster has no Node for, and for a row a
+    # restore takes out for the same reason (#6269): nothing is coming to fill
+    # that slot either. Cleared with ``evict_requested``.
     evict_after_demote: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa.text("false")
     )

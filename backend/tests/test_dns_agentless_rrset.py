@@ -26,6 +26,7 @@ from __future__ import annotations
 import base64
 import json
 
+from app.drivers.dns._windows_rrset import add_statement
 from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMember
 from app.drivers.dns.windows import _ps_apply_record, _ps_apply_record_batch
 
@@ -184,20 +185,11 @@ def test_batch_legacy_update_clears_then_adds_its_own_value() -> None:
     assert ops[0]["rm"] == 1
 
 
-def test_batch_txt_members_are_unquoted_like_the_singular_path() -> None:
-    change = _change(
-        "update",
-        rtype="TXT",
-        value='"v=spf1 -all"',
-        members=['"v=spf1 -all"', '"google-site-verification=abc"'],
-    )
-
-    ops = _batch_payload(_ps_apply_record_batch([change]))
-
-    assert [m["v"] for m in ops[0]["m"]] == [
-        "v=spf1 -all",
-        "google-site-verification=abc",
-    ]
+def test_txt_members_are_published_unquoted() -> None:
+    for value in ('"v=spf1 -all"', '"google-site-verification=abc"'):
+        record = RecordData(name="www", record_type="TXT", value=value)
+        statement = add_statement("example.com", "www", record, 3600)
+        assert f"-DescriptiveText '{value[1:-1]}'" in statement
 
 
 # ── The neutral type ─────────────────────────────────────────────────

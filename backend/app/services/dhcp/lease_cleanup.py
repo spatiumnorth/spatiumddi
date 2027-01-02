@@ -21,7 +21,8 @@ the task re-exports them for its own sweep).
 Transaction discipline: nothing here commits or flushes — the caller owns the
 transaction so lease teardown lands atomically with the scope stamp / audit —
 except ``tear_down_scope_leases``, which runs after a scope soft-delete has
-committed and commits one batch at a time (#3733).
+committed (#3733), and ``tear_down_server_leases``, which runs in the worker that
+takes a deleted server out (#6977). Both commit one batch at a time.
 """
 
 from __future__ import annotations
@@ -33,15 +34,17 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import ColumnElement, String, and_, cast, delete, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, selectinload
 
+from app.drivers.dhcp import AGENTLESS_DRIVERS
+from app.models.audit import AuditLog
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPServer
 from app.models.ipam import IPAddress, Subnet
-from app.services.dhcp.lease_history import record_lease_history
+from app.services.dhcp.lease_history import RecordedLeaseEnds
 from app.services.dns.record_ops import purge_trashed_address_records
-from app.services.e911.address_bindings import keep_row_if_bound
+from app.services.e911.address_bindings import keep_row_if_registered
 from app.services.integration_ownership import INTEGRATION_OWNERSHIP_FKS
 from app.services.ipam.utilization import recount_subnets_and_blocks
 
@@ -51,6 +54,65 @@ logger = structlog.get_logger(__name__)
 # if to None)" from "not provided, resolve it now". The pull path passes the
 # subnet it already computed; the scope / endpoint paths let us resolve.
 _UNSET: Any = object()
+
+# How long after its approval a server's leases are still left alone, so its
+# agent can send what it kept while waiting and a fresh lease list. Bounded: an
+# agent that never comes back cannot keep dead leases for longer than this.
+CATCH_UP_GRACE = timedelta(hours=1)
+
+# Two partners stamp the same grant a little apart (their clocks, their
+# reporting delay). Sightings closer than this are the same one.
+_SAME_SIGHTING = timedelta(minutes=1)
+
+
+def _waiting(server: Any) -> ColumnElement[bool]:
+    """Is this an agent server that has registered and is not approved?"""
+    return and_(
+        server.driver.not_in(AGENTLESS_DRIVERS),
+        server.agent_registered.is_(True),
+        server.agent_approved.is_(False),
+    )
+
+
+def _not_caught_up(server: Any) -> ColumnElement[bool]:
+    """Is this agent server waiting for approval, or only just approved?"""
+    just_approved = exists(
+        select(AuditLog.id).where(
+            AuditLog.resource_type == "dhcp_server",
+            AuditLog.resource_id == cast(server.id, String),
+            AuditLog.action == "dhcp.server.approve",
+            AuditLog.timestamp > func.now() - CATCH_UP_GRACE,
+        )
+    ).correlate(server)
+    return or_(_waiting(server), and_(server.driver.not_in(AGENTLESS_DRIVERS), just_approved))
+
+
+def lease_held_back() -> ColumnElement[bool]:
+    """WHERE clause: this ``DHCPLease`` row must not be aged out yet.
+
+    Its server cannot report on it (it waits for approval, or was approved a
+    moment ago), and no partner in its group that can has seen the address
+    since. Where a partner has, the partner's reports decide as usual.
+    """
+    server, partner, partner_lease = aliased(DHCPServer), aliased(DHCPServer), aliased(DHCPLease)
+    reported_by_partner = exists(
+        select(partner_lease.id)
+        .join(partner, partner.id == partner_lease.server_id)
+        .where(
+            partner.server_group_id == server.server_group_id,
+            partner.id != server.id,
+            ~_not_caught_up(partner),
+            partner_lease.ip_address == DHCPLease.ip_address,
+            partner_lease.last_seen_at >= DHCPLease.last_seen_at - _SAME_SIGHTING,
+        )
+    ).correlate(DHCPLease, server)
+    return exists(
+        select(server.id).where(
+            server.id == DHCPLease.server_id,
+            _not_caught_up(server),
+            ~reported_by_partner,
+        )
+    ).correlate(DHCPLease)
 
 
 async def _load_subnet_cache(
@@ -115,7 +177,19 @@ async def _resolve_lease_subnet_id(
     return best[1] if best else None
 
 
-async def peer_holds_active_lease(db: AsyncSession, lease: DHCPLease, *, now: datetime) -> bool:
+def _group_of(lease: DHCPLease) -> Any:
+    """The group ``lease``'s server is in, or was in while it is being removed
+    (#6977): its former partners still hold the addresses they shared."""
+    return (
+        select(func.coalesce(DHCPServer.server_group_id, DHCPServer.removing_group_id))
+        .where(DHCPServer.id == lease.server_id)
+        .scalar_subquery()
+    )
+
+
+async def peer_holds_active_lease(
+    db: AsyncSession, lease: DHCPLease, *, now: datetime, count_waiting: bool = False
+) -> bool:
     """Does ANOTHER server in ``lease``'s server group still hold this address? (#1110)
 
     Every server reports its own leases, so a failover or HA pair — which
@@ -131,14 +205,26 @@ async def peer_holds_active_lease(db: AsyncSession, lease: DHCPLease, *, now: da
     A peer counts only while its row is ``active`` and not past its expiry:
     a dead partner's frozen rows must not keep a mirror alive forever.
 
+    The exception is a peer waiting for approval that saw the client after this
+    server did (``lease_held_back``). ``count_waiting`` is for a teardown the
+    operator asked for, which is no report: any waiting peer's copy counts.
+
     Scoped to the server group, not to the address alone. Scopes in one
     group cannot overlap (#844), so the same address within a group is the
     same allocation; the same address in another group is a different
     network (VRF semantics) and must not keep this one's mirror alive.
     """
-    group_id = (
-        select(DHCPServer.server_group_id).where(DHCPServer.id == lease.server_id).scalar_subquery()
-    )
+    group_id = _group_of(lease)
+    live = or_(DHCPLease.expires_at.is_(None), DHCPLease.expires_at > now)
+    waiting = _not_caught_up(DHCPServer)
+    if count_waiting:
+        holds = or_(live, waiting)
+    else:
+        # A partner waiting for approval cannot say what became of its copy.
+        # Against a report it counts only if it saw the client later, and
+        # then its expiry means nothing: it may have renewed since.
+        later = DHCPLease.last_seen_at > lease.last_seen_at + _SAME_SIGHTING
+        holds = or_(and_(live, or_(~_waiting(DHCPServer), later)), and_(waiting, later))
     res = await db.execute(
         select(DHCPLease.id)
         .join(DHCPServer, DHCPServer.id == DHCPLease.server_id)
@@ -146,7 +232,7 @@ async def peer_holds_active_lease(db: AsyncSession, lease: DHCPLease, *, now: da
             DHCPLease.ip_address == lease.ip_address,
             DHCPLease.server_id != lease.server_id,
             DHCPLease.state == "active",
-            or_(DHCPLease.expires_at.is_(None), DHCPLease.expires_at > now),
+            holds,
             # NULL group → ``= NULL`` is never true → no peers, as it should be.
             DHCPServer.server_group_id == group_id,
         )
@@ -191,19 +277,50 @@ async def another_client_holds_address(
     return res.first() is not None
 
 
-async def address_still_held(db: AsyncSession, lease: DHCPLease, *, now: datetime) -> bool:
+async def another_lease_declined(db: AsyncSession, lease: DHCPLease, *, now: datetime) -> bool:
+    """Is ``lease``'s address held by a declined lease still in probation? (#6096)
+
+    On this server or a partner of its group: something else on the network
+    uses the address, so ending an older lease of it must not free it in IPAM.
+    """
+    group_id = _group_of(lease)
+    res = await db.execute(
+        select(DHCPLease.id)
+        .join(DHCPServer, DHCPServer.id == DHCPLease.server_id)
+        .where(
+            DHCPLease.ip_address == lease.ip_address,
+            DHCPLease.id != lease.id,
+            DHCPLease.state == "declined",
+            DHCPLease.expires_at > now,
+            or_(
+                DHCPLease.server_id == lease.server_id,
+                DHCPServer.server_group_id == group_id,
+            ),
+        )
+        .limit(1)
+    )
+    return res.first() is not None
+
+
+async def address_still_held(
+    db: AsyncSession, lease: DHCPLease, *, now: datetime, count_waiting: bool = False
+) -> bool:
     """Does anything besides ``lease`` still hold its address?
 
     Either a partner server of the group (:func:`peer_holds_active_lease`,
     #1110) or another client on the same server
-    (:func:`another_client_holds_address`, #1318). The IPAM mirror and its
+    (:func:`another_client_holds_address`, #1318), or a declined lease in
+    probation (:func:`another_lease_declined`, #6096). The IPAM mirror and its
     DDNS records belong to the address, so every path that tears them down
     when a lease ends asks this one question: the lease-event release, the
     expiry sweep and :func:`purge_lease`.
     """
-    return await peer_holds_active_lease(db, lease, now=now) or await another_client_holds_address(
-        db, lease, now=now
-    )
+    if await peer_holds_active_lease(db, lease, now=now, count_waiting=count_waiting):
+        return True
+    if await another_client_holds_address(db, lease, now=now):
+        return True
+    # A declined lease's own decline is not held up by a partner's copy of it.
+    return lease.state != "declined" and await another_lease_declined(db, lease, now=now)
 
 
 async def purge_lease(
@@ -225,8 +342,8 @@ async def purge_lease(
       3. revoke any DDNS the mirror published (best-effort; a DNS hiccup must
          never block the delete) BEFORE deleting the mirror,
       4. delete the mirror,
-      5. stamp ``removed`` lease history (reads the lease's fields, so before
-         the delete),
+      5. stamp ``removed`` lease history, unless the lease's end is recorded
+         already (reads the lease's fields, so before the delete),
       6. delete the lease row.
 
     Steps 2–4 are skipped while anything else still holds an active lease on
@@ -259,7 +376,12 @@ async def purge_lease(
     sid = await _resolve_lease_subnet_id(db, lease) if subnet_id is _UNSET else subnet_id
 
     mirror_removed = False
-    if sid is not None and spare_if_peer_holds and await address_still_held(db, lease, now=now):
+    # A teardown is not a partner's report: a waiting partner's copy counts.
+    if (
+        sid is not None
+        and spare_if_peer_holds
+        and await address_still_held(db, lease, now=now, count_waiting=True)
+    ):
         logger.info(
             "dhcp_purge_lease_mirror_kept_peer_holds",
             ip=str(lease.ip_address),
@@ -298,8 +420,9 @@ async def purge_lease(
                         error=str(exc),
                     )
             await purge_trashed_address_records(db, [mirror.id])  # #3186
-            # An address an E911 binding names stays (#3899), as a free row.
-            if not await keep_row_if_bound(db, mirror):
+            # An address a binding or a registry entry names stays (#3899, #6952),
+            # as a free row.
+            if not await keep_row_if_registered(db, mirror):
                 await db.delete(mirror)
             mirror_removed = True
             if touched_subnets is not None:
@@ -307,7 +430,12 @@ async def purge_lease(
 
     # Stamp history before the row goes away. ``removed`` signals
     # "operator/server purged the lease" vs ``expired`` (time-based sweep).
-    record_lease_history(db, lease, lease_state="removed", expired_at=now)
+    # An end already recorded (the agent's report, the sweep) is not written
+    # again (#6051).
+    recorded = await RecordedLeaseEnds.load(
+        db, server_ids=[lease.server_id], leases=[(lease.ip_address, lease.starts_at)]
+    )
+    recorded.record(db, lease, lease_state="removed", expired_at=now)
     await db.delete(lease)
     if mirror_removed and touched_subnets is None and sid is not None:
         await recount_subnets_and_blocks(db, [sid])
@@ -389,20 +517,23 @@ SCOPE_DELETE_BATCH = 25
 # Wall-clock budget for the teardown a scope soft-delete runs in its request,
 # once the scope is in the Trash. Kept well under the 30 s statement limit
 # (asyncpg ``command_timeout``) and typical proxy timeouts: at 20 s the walked
-# deletes answered in 23-30 s (#3772). Unlike the server delete's bound
-# (#2290, whose remainder cascades away), the rest here goes to a task. ``app.tasks.dhcp_lease_cleanup.tear_down_trashed_scope_leases``
+# deletes answered in 23-30 s (#3772). The rest goes to a task:
+# ``app.tasks.dhcp_lease_cleanup.tear_down_trashed_scope_leases``
 # tears the rest down, enqueued when the request stops short and run again by
 # the lease sweep for any scope in the Trash that still has leases.
 SCOPE_DELETE_INLINE_DEADLINE_S = 10.0
 
 
 async def scope_lease_counts(db: AsyncSession, scope_id: uuid.UUID) -> tuple[int, int]:
-    """``(leases, lease mirrors)`` a scope delete tears down: the scope's lease
-    rows, and the ``auto_from_lease`` rows of its subnet at their addresses.
-    Counted for the audit row before the teardown runs (#3733)."""
+    """``(leases, lease mirrors)`` a scope delete tears down: the addresses the
+    scope has leases for (each HA peer holds a row of its own, #7248), and the
+    ``auto_from_lease`` rows of its subnet at those addresses. Counted for the
+    audit row before the teardown runs (#3733)."""
     leases = (
         await db.execute(
-            select(func.count()).select_from(DHCPLease).where(DHCPLease.scope_id == scope_id)
+            select(func.count(func.distinct(DHCPLease.ip_address))).where(
+                DHCPLease.scope_id == scope_id
+            )
         )
     ).scalar_one()
     subnet_id = (
@@ -568,128 +699,80 @@ async def trashed_scopes_with_leases(
     return list(rows.scalars().all())
 
 
-# Leases torn down per round trip by ``delete_leases_for_server``. Each
-# batch is flushed and its ORM rows expunged so a server holding 100k
-# leases never has them all in the identity map at once.
-SERVER_DELETE_BATCH = 500
-
-# Hard cap on leases torn down inline by a server delete. The per-lease
-# teardown measures ~15 ms (20k leases took 274 s on a dev box), so an
-# unbounded loop would run a 100k-lease delete for ~25 min inside the HTTP
-# request. Past the cap the rest cascade away with the server and their
-# mirrors are healed by the hourly ``sweep_orphaned_lease_mirrors``.
-SERVER_DELETE_INLINE_MAX = 1000
-
-# Wall-clock budget for the same inline teardown. The count cap alone assumed
-# ~15 ms a lease, but with DDNS on a teardown measured 87-102 ms, so 1,000
-# leases ran past the 60 s proxy read timeout (504) while the delete carried on.
-# Time is the real bound; the count cap stays as an upper limit. Well under 60 s.
-SERVER_DELETE_INLINE_DEADLINE_S = 20.0
+# Leases of a removed server torn down per transaction, as for a scope
+# (``SCOPE_DELETE_BATCH``), and rows deleted per transaction when their addresses
+# stay as they are.
+SERVER_DELETE_BATCH = 25
+SERVER_DELETE_ROWS_BATCH = 5000
 
 
-async def delete_leases_for_server(
-    db: AsyncSession,
-    server_id: uuid.UUID,
-    *,
-    max_leases: int = SERVER_DELETE_INLINE_MAX,
-    deadline_s: float = SERVER_DELETE_INLINE_DEADLINE_S,
-) -> tuple[int, int]:
-    """Purge every lease held by ``server_id`` before the server row goes (#2290).
+async def tear_down_server_leases(db: AsyncSession, server_id: uuid.UUID) -> tuple[int, int]:
+    """Take out every lease of a server that is being removed, one committed
+    batch at a time (#2290, #6977). Returns ``(leases_removed, mirrors_removed)``.
 
-    ``dhcp_lease.server_id`` cascades on delete, so removing a server used to
-    silently drop its leases — and with them the only handle the expiry sweep
-    has on the ``auto_from_lease`` IPAM mirrors and the DDNS A/PTR records
-    they published. Those were then stranded permanently.
+    ``dhcp_lease.server_id`` cascades, so deleting the server's row alone would
+    drop its leases, and with them the only handle the expiry sweep has on the
+    ``auto_from_lease`` IPAM mirrors and the DDNS A/PTR records they published.
 
-    This is the same per-lease teardown the expiry / absence-delete paths use
+    This is the per-lease teardown of the expiry / absence-delete paths
     (:func:`purge_lease`), *with* ``spare_if_peer_holds=True``: an HA / failover
     partner (#1110) or another client on the server that still holds an active
-    lease on the address keeps the shared mirror and its DNS.
+    lease on the address keeps the shared mirror and its DNS. Each batch takes its
+    locks in the order of ``tear_down_scope_leases`` and never the audit-chain
+    lock, so no request waits for more than one batch, and an audited one for
+    none.
 
-    DDNS retraction is a ``DNSRecordOp`` enqueue (agent-based) or a post-commit
-    apply (agentless), not an inline server call, so it is safe to run in the
-    request; batching bounds memory and flushes so the per-lease peer checks
-    see earlier batches' deletes. The caller owns the transaction.
-
-    At most ``max_leases`` are torn down here, and none are started after
-    ``deadline_s`` seconds (bounded request time); the remainder is left for the orphan sweep once the cascade removes them.
-
-    Returns ``(leases_removed, mirrors_removed)``.
+    A server of the same name that is in the same group by now is the removed one
+    back again: its agent still ran and has registered, or it was added again. It
+    reports the leases it has, so their addresses and names are left alone, and
+    the hourly :func:`sweep_orphaned_lease_mirrors` frees what it does not report.
+    Taking them away here would drop the names of clients that are being served.
     """
-    now = datetime.now(UTC)
-    deadline = time.monotonic() + deadline_s
+    from app.services.lock_order import lock_zones_for_lease_mirrors  # noqa: PLC0415
+
+    gone, back = aliased(DHCPServer), aliased(DHCPServer)
+    is_back = select(
+        exists().where(
+            gone.id == server_id,
+            back.name == gone.removing_name,
+            back.server_group_id == gone.removing_group_id,
+        )
+    )
     subnet_cache = await _load_subnet_cache(db)
     leases_removed = 0
     mirrors_removed = 0
-    touched: set[uuid.UUID] = set()
-    capped = False
-    # #3617: the rows this call may tear down, locked by id before the first
-    # mirror is: batch by batch, each batch's leases came after the last
-    # batch's mirrors (``app.services.lock_order``). Ids only, so the
-    # identity map still holds one batch at a time.
-    from app.services.lock_order import lock_zones_for_lease_mirrors  # noqa: PLC0415
-
-    locked_lease_ids = (
-        (
-            await db.execute(
+    while True:
+        keep_addresses = bool(await db.scalar(is_back))
+        ids = list(
+            await db.scalars(
                 select(DHCPLease.id)
                 .where(DHCPLease.server_id == server_id)
                 .order_by(DHCPLease.id)
-                .limit(max_leases)
+                .limit(SERVER_DELETE_ROWS_BATCH if keep_addresses else SERVER_DELETE_BATCH)
                 .with_for_update()
             )
         )
-        .scalars()
-        .all()
-    )
-    # #3687: and the zones of the mirrors' records, trashed ones too, before
-    # the first purge: lease i's purge deletes its trashed records in any
-    # zone, and a later lease's revoke then locks and bumps its own.
-    await lock_zones_for_lease_mirrors(db, locked_lease_ids)
-    while leases_removed < max_leases:
-        batch = list(
-            (
-                await db.execute(
-                    select(DHCPLease)
-                    .where(DHCPLease.server_id == server_id)
-                    .order_by(DHCPLease.id)
-                    .limit(min(SERVER_DELETE_BATCH, max_leases - leases_removed))
-                )
+        if not ids:
+            await db.commit()
+            return leases_removed, mirrors_removed
+        if keep_addresses:
+            await db.execute(delete(DHCPLease).where(DHCPLease.id.in_(ids)))
+        else:
+            # #3687, #3690: the zones of the mirrors' records, trashed ones too,
+            # after the address rows that teardown writes.
+            await lock_zones_for_lease_mirrors(db, ids)
+            batch = await db.scalars(
+                select(DHCPLease).where(DHCPLease.id.in_(ids)).order_by(DHCPLease.id)
             )
-            .scalars()
-            .all()
-        )
-        if not batch:
-            break
-        for lease in batch:
-            if time.monotonic() >= deadline:
-                capped = True
-                break
-            sid = await _resolve_lease_subnet_id(db, lease, subnet_cache)
-            if await purge_lease(db, lease, subnet_id=sid, now=now, touched_subnets=touched):
-                mirrors_removed += 1
-            leases_removed += 1
-        await db.flush()
-        for lease in batch:
-            db.expunge(lease)
-        if capped:
-            break
-    else:
-        capped = True
-    await recount_subnets_and_blocks(db, touched)  # #3345
-    if capped:
-        remaining = (
-            await db.execute(
-                select(func.count()).select_from(DHCPLease).where(DHCPLease.server_id == server_id)
-            )
-        ).scalar_one()
-        logger.warning(
-            "dhcp_server_delete_lease_teardown_capped",
-            server=str(server_id),
-            torn_down=leases_removed,
-            remaining=remaining,
-        )
-    return leases_removed, mirrors_removed
+            now = datetime.now(UTC)
+            touched: set[uuid.UUID] = set()
+            for lease in batch.all():
+                sid = await _resolve_lease_subnet_id(db, lease, subnet_cache)
+                if await purge_lease(db, lease, subnet_id=sid, now=now, touched_subnets=touched):
+                    mirrors_removed += 1
+            await recount_subnets_and_blocks(db, touched, audit_lock=False)  # #3345
+        await db.commit()
+        leases_removed += len(ids)
 
 
 # Integration reconcilers also write ``status="dhcp"`` / ``auto_from_lease``
@@ -784,14 +867,15 @@ async def sweep_orphaned_lease_mirrors(db: AsyncSession, *, limit: int = 500) ->
                     ip=str(row.address),
                     error=str(exc),
                 )
-        await db.delete(row)
+        # A registry entry keeps the row, as a free address (#6952).
+        if not await keep_row_if_registered(db, row):
+            await db.delete(row)
     # #3345 — the freed mirrors no longer count toward their subnets.
     await recount_subnets_and_blocks(db, {row.subnet_id for row in rows})
     return len(rows)
 
 
 __all__ = [
-    "delete_leases_for_server",
     "sweep_orphaned_lease_mirrors",
     "address_still_held",
     "another_client_holds_address",
@@ -800,6 +884,7 @@ __all__ = [
     "purge_lease",
     "scope_lease_counts",
     "tear_down_scope_leases",
+    "tear_down_server_leases",
     "trashed_scopes_with_leases",
     "_load_subnet_cache",
     "_resolve_lease_subnet_id",

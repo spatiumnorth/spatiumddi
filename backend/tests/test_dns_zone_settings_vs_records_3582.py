@@ -17,6 +17,7 @@ from httpx import AsyncClient
 from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.audit import AuditLog
 from app.models.dns import DNSPool, DNSPoolMember, DNSRecord, DNSView, DNSZone
 from app.services.dns.pool_apply import apply_pool_state
 from tests.test_dns_zone_check_names_max_records_3582 import (
@@ -445,3 +446,10 @@ async def test_a_pool_renders_only_up_to_the_limit_and_follows_check_names(
     result = await apply_pool_state(db_session, pool)
     assert result["created"] == 2
     assert await _live(db_session, zone) == [("web_1", "A")] * 2
+    await db_session.flush()
+    skipped = (
+        await db_session.execute(
+            select(AuditLog.error_detail).where(AuditLog.action == "dns.pool.render_skipped")
+        )
+    ).scalar_one()
+    assert "renders no record for member 192.0.2." in skipped

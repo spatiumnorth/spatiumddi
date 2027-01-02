@@ -371,7 +371,7 @@ async def test_a_persisting_duplicate_is_surfaced_on_the_row_the_tool_and_the_al
     assert instance_ownership.duplicate_active(srv)
     hits = await _matching_dhcp_agent_duplicate_instance_subjects(db_session, None)  # type: ignore[arg-type]
     assert [h[0] for h in hits] == [f"dhcp_server:{server_id}"]
-    assert "Two DHCP agent processes" in hits[0][2]
+    assert "A second DHCP agent" in hits[0][2]
 
     row = await client.get(f"/api/v1/dhcp/servers/{server_id}", headers=user)
     assert row.status_code == 200, row.text

@@ -1,0 +1,3 @@
+### Fixed
+
+- **Testing a sign-in provider with a user name and password is now limited and always logged.** The answer tells whether that password is right, and it could be tried without limit, and a test of a provider that was not saved yet left no trace. After 5 wrong passwords in 15 minutes the test now answers "Too many incorrect attempts. Try again in N minute(s)." The count is per administrator and is the same one every other password prompt uses. Every test, saved or not, writes one audit log entry with who ran it, the provider or address, the tested user name and the result, never a password or secret. A server that cannot be reached does not count, and a probe that could not check the password now says so instead of failing with a server error.

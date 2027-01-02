@@ -35,6 +35,14 @@ logger = structlog.get_logger(__name__)
 
 _MODULE_ID = "security.block_sync"
 
+# The table of each kind of target, and its name in the audit log.
+_TARGETS: dict[str, tuple[type[Any], str]] = {
+    "opnsense": (OPNsenseRouter, "opnsense_router"),
+    "unifi": (UnifiController, "unifi_controller"),
+    "paloalto": (PANOSFirewall, "panos_firewall"),
+    "meraki": (MerakiOrg, "meraki_org"),
+}
+
 
 async def _run_sweep() -> dict[str, Any]:
     from app.services.block_sync.reconcile import (  # noqa: PLC0415
@@ -207,20 +215,20 @@ async def _run_one(target_kind: str, target_id: str) -> dict[str, Any]:
             if not await is_module_enabled(db, _MODULE_ID):
                 return {"status": "disabled"}
             tid = _uuid.UUID(target_id)
-            targets: dict[str, tuple[type[Any], str, Any]] = {
-                "opnsense": (OPNsenseRouter, "opnsense_router", reconcile_opnsense),
-                "unifi": (UnifiController, "unifi_controller", reconcile_unifi),
-                "paloalto": (PANOSFirewall, "panos_firewall", reconcile_panos),
-                "meraki": (MerakiOrg, "meraki_org", reconcile_meraki),
+            reconcilers: dict[str, Any] = {
+                "opnsense": reconcile_opnsense,
+                "unifi": reconcile_unifi,
+                "paloalto": reconcile_panos,
+                "meraki": reconcile_meraki,
             }
-            if target_kind not in targets:
+            if target_kind not in reconcilers:
                 return {"status": "bad_target_kind"}
-            model, resource_type, reconcile = targets[target_kind]
+            model, resource_type = _TARGETS[target_kind]
             target = await db.get(model, tid)
             if target is None:
                 return {"status": "not_found"}
             try:
-                summary = await reconcile(db, target)
+                summary = await reconcilers[target_kind](db, target)
             except Exception as exc:  # noqa: BLE001 — record it, don't lose it (#2141)
                 await db.rollback()
                 crash = await record_sync_crash(
@@ -260,21 +268,29 @@ async def _run_lift(target_kind: str, target_id: str) -> dict[str, Any]:
     try:
         async with session_factory() as db:
             tid = _uuid.UUID(target_id)
-            target: OPNsenseRouter | UnifiController | PANOSFirewall | MerakiOrg | None
-            if target_kind == "opnsense":
-                target = await db.get(OPNsenseRouter, tid)
-            elif target_kind == "unifi":
-                target = await db.get(UnifiController, tid)
-            elif target_kind == "paloalto":
-                target = await db.get(PANOSFirewall, tid)
-            elif target_kind == "meraki":
-                target = await db.get(MerakiOrg, tid)
-            else:
+            if target_kind not in _TARGETS:
                 return {"status": "bad_target_kind"}
+            model, resource_type = _TARGETS[target_kind]
+            target = await db.get(model, tid)
             if target is None:
                 return {"status": "not_found"}
-            summary = await lift_all_for_target(db, target_kind, target)
-            await db.commit()
+            try:
+                summary = await lift_all_for_target(db, target_kind, target)
+                await db.commit()
+            except Exception as exc:  # noqa: BLE001 — no sweep looks at it any more
+                await db.rollback()
+                crash = await record_sync_crash(
+                    db,
+                    model,
+                    tid,
+                    resource_type=resource_type,
+                    action="block_sync_push",
+                    exc=exc,
+                    error_field="last_block_sync_error",
+                    stamp_field="last_block_sync_at",
+                )
+                logger.warning("block_sync_lift_crash", target=str(tid), error=crash)
+                return {"status": "error", "error": crash}
             return {
                 "status": "ok" if summary.ok else "error",
                 "error": summary.error,

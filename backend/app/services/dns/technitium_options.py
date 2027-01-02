@@ -35,6 +35,8 @@ _NO_SERVE_STALE = "the Technitium agent does not apply serve-stale settings"
 UNSUPPORTED_OPTIONS: dict[str, tuple[Any, str]] = {
     "dnstap": (None, "Technitium has no dnstap output"),
     "minimal_responses": (False, "Technitium has no minimal-responses setting"),
+    # #5976: Technitium sends no RFC 8145 key-tag queries at all.
+    "trust_anchor_telemetry": (False, "Technitium sends no trust-anchor telemetry"),
     "tcp_clients": (None, "Technitium has no TCP client limit setting"),
     "clients_per_query": (None, "Technitium has no clients-per-query setting"),
     "max_clients_per_query": (None, "Technitium has no clients-per-query setting"),
@@ -45,6 +47,10 @@ UNSUPPORTED_OPTIONS: dict[str, tuple[Any, str]] = {
     "ixfr_from_differences": (None, "Technitium has no ixfr-from-differences setting"),
     "max_journal_size": (None, "Technitium keeps no BIND-style journal to cap"),
     "notify_defer": (None, "Technitium has no NOTIFY deferral setting"),
+    "stale_refresh_time": (None, _NO_SERVE_STALE),
+    "max_recursion_queries": (None, "Technitium has no recursion query limit setting"),
+    "max_query_count": (None, "Technitium has no recursion query limit setting"),
+    "allow_update_forwarding": ([], "Technitium has no update forwarding setting"),
     "allow_query_cache": (
         ["localhost", "localnets"],
         "Technitium has no separate cache-access ACL (allow_recursion is the "

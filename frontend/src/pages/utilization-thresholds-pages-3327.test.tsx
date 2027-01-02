@@ -91,6 +91,10 @@ describe("utilization thresholds outside the tree (#3327)", () => {
 
   it("the Dashboard counts a 57% subnet as warning under a 50% warning", async () => {
     show(<DashboardPage />);
+    // The permissions answer first, then the reads it allows (#6365).
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
     await act(async () => {
       await new Promise((r) => setTimeout(r, 400));
     });

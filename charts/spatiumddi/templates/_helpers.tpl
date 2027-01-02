@@ -142,6 +142,18 @@ browser that drives the promotion was on it. With the term in place at one
 replica the promotion is a scale-up: the seed's pod keeps serving and the new
 pods start on the new nodes. (A demote is the same scale, the other way.)
 
+``onePerNode`` (optional, the api's) makes the ``hard`` term select only pods
+that carry the ``spatiumddi.onePerNodeLabel`` label, which the api's pods do
+above one replica (#5582). Required anti-affinity is symmetric: a running
+pod's term keeps every pod it selects off its node, whatever the new pod's own
+spec says. The component-wide term therefore made the one api pod that a
+demote to one node leaves keep its own replacement off the only node, so it
+had to stop first. With the label in the term the pods of a several-node api
+still keep to one per node, through every rollout among several nodes, and the
+one-node render's pod, which has neither the label nor a term, may start
+beside the last of them. It has no term for the reason #3780 gives below: an
+older chart that is rolled back to stops its one pod first when it finds one.
+
 #590 — api/worker/frontend previously defaulted to no affinity at all,
 so a 3-node cluster could (and did) land 3 of 4 api pods on the seed.
 Losing that node meant no ready api pod anywhere, and rescheduling off
@@ -173,8 +185,16 @@ pod anti-affinity rules" while the old pod held the seed.
 
 So under ``hard`` we invert the knobs — retire one old pod, then schedule its
 replacement onto the node it just freed. Costs one replica of capacity during
-a rollout instead of deadlocking. (frontend's hostNetwork path uses Recreate
+a rollout instead of deadlocking. (frontend's hostNetwork path passes ``hard``
 for the same underlying reason: an exclusive per-node resource.)
+
+#6516 — a copy that has no node is missing before the rollout starts, and
+used that allowance of one up: with three copies and a node lost for good, or
+two copies on the only node, no old copy could stop and the new one waited for
+ever. So the copies without a node may be missing on top. They are counted when
+the chart is rendered (``spatiumddi.copiesWithoutNode``), which is when a
+rollout starts, and only the strategy follows them: the number of copies stays,
+whatever state the nodes are in. Pass ``cluster`` (the chart root) for it.
 
 #1541 — under ``hard`` this holds at ONE replica too, although a one-replica
 render carries no anti-affinity of its own. The pods a rollout replaces were
@@ -187,12 +207,13 @@ the only node, where it is refused ("didn't satisfy existing pods
 anti-affinity rules"), ``maxUnavailable: 0`` forbids retiring the old pod
 first, and the rollout wedges for good with the old 3-node pods serving
 (observed on the #1659 walk). The chart cannot see the previous render
-offline, so ``hard`` at one replica retires first unconditionally.
+offline, so ``hard`` at one replica retires first, except in the two cases
+below.
 
 The cost: a one-node control plane takes a brief api / worker outage on
 every rollout, the time a fresh pod takes to become ready. A one-node
 cluster has no second node to surge onto in the shape that matters, and the
-frontend's hostNetwork path already accepts the same trade with Recreate.
+frontend's hostNetwork path makes the same trade for its host ports.
 The opposite direction (1 → 3) is the ``replicas > 1`` case above and is
 unchanged.
 
@@ -218,26 +239,45 @@ the helper surges first when the live ReplicaSets (``lookup``) say:
     render of the same release while the newer pod exists (the template
     already carries the older tag by then), and stops being true once the
     older pod is ready and the newer ReplicaSet scaled to 0; and
-  * no ReplicaSet of it with pods carries a required anti-affinity term,
-    so the #1541 wedge (a surviving 3-node pod) still retires first.
+  * no ReplicaSet of it with pods carries a required anti-affinity term
+    that keeps this render's pod off its node, so the #1541 wedge (a
+    surviving 3-node pod) still retires first.
+
+#5582 — and on a DEMOTE from several nodes to one, for the api. Its one pod
+left is the several-node render's, and a component that passes ``onePerNode``
+to spatiumddi.podAntiAffinity no longer has that pod keep the new one off the
+node. Retiring it first stopped sign-in and the API for the minute the new pod
+took to start, right after the demote. So the helper also surges first when
+the live ReplicaSets say:
+
+  * a pod of this Deployment carries the one-per-node term and runs this
+    render's own image tag: the only change is the node count; and
+  * as above, no pod of it carries a term that would keep the new one off.
+
+It stays true on every later render until the new pod is ready and the old
+ReplicaSet scaled to 0. The second pod needs room on the node for as long as
+both run. Where there is none it stays Pending and the old one keeps serving,
+and the next upgrade, whose tag is another, retires first and clears it. The
+worker does not ask for this: it answers no request, and a second one would
+need its room at the same moment.
 
 Anything it cannot read (``helm template``, a tag that is not a 1.x+ SemVer
-release, a CalVer or nightly build, an image pinned by digest, no live
-Deployment) retires first, as
-before. An ordinary upgrade is never a rollback, so it keeps #1659's
-strategy, and ``replicas > 1`` is untouched. ``replicaSets`` replaces the
-lookup with a given list (the chart tests, which have no cluster).
+release for the rollback, an image pinned by digest, no live Deployment)
+retires first, as before. An ordinary upgrade is never a rollback, nor an
+ordinary render on one node a demote, so they keep #1659's strategy, and
+``replicas > 1`` is untouched. ``replicaSets`` replaces the lookup with a
+given list (the chart tests, which have no cluster).
 */}}
 {{- define "spatiumddi.deploymentStrategy" -}}
 {{- $mode := default "soft" .mode -}}
 {{- $keepServing := and (eq $mode "hard") (eq (int .replicas) 1) .root
-      (eq (include "spatiumddi.newerReleaseServing" .) "true") -}}
+      (eq (include "spatiumddi.oldPodKeepsServing" .) "true") -}}
 strategy:
   type: RollingUpdate
   rollingUpdate:
   {{- if and (eq $mode "hard") (not $keepServing) }}
     maxSurge: 0
-    maxUnavailable: 1
+    maxUnavailable: {{ add1 (int (include "spatiumddi.copiesWithoutNode" .)) }}
   {{- else }}
     maxSurge: 1
     maxUnavailable: 0
@@ -245,46 +285,106 @@ strategy:
 {{- end -}}
 
 {{/*
-"true" when this render rolls ``deployment`` back from a newer release that
-still serves (#3780; see spatiumddi.deploymentStrategy). Only 1.x and later
-SemVer tags count: a CalVer tag (YYYY.MM.DD-N), a nightly (0.0.0-...), "dev"
-or "latest" is an unknown version, never an older one (core/versions.py).
+#6516 — how many of ``replicas`` copies have no node, where no node takes two of
+a kind. A node that is not Ready still counts for five minutes, so one that
+reboots changes nothing, and never are all copies without one.
+
+Read only on the appliance (``applianceVersion``), whose helm may list the
+nodes: an install into somebody's own namespace may not, and there a lookup that
+is refused fails the render. No answer (``helm template``) counts as a node per
+copy. ``nodes`` replaces the lookup with a given list (the chart tests).
 */}}
-{{- define "spatiumddi.newerReleaseServing" -}}
+{{- define "spatiumddi.copiesWithoutNode" -}}
+{{- $nodes := .nodes -}}
+{{- if .cluster -}}
+  {{- if .cluster.Values.applianceVersion -}}
+    {{- $nodes = get (default (dict) (lookup "v1" "Node" "" "")) "items" -}}
+  {{- end -}}
+{{- end -}}
+{{- $copies := int .replicas -}}
+{{- $left := 0 -}}
+{{- range $node := default (list) $nodes -}}
+  {{- $gone := false -}}
+  {{- range $cond := default (list) (dig "status" "conditions" (list) $node) -}}
+    {{- if and (eq (toString $cond.type) "Ready") (ne (toString $cond.status) "True") $cond.lastTransitionTime -}}
+      {{- $since := toDate "2006-01-02T15:04:05Z07:00" (toString $cond.lastTransitionTime) -}}
+      {{- $gone = ge (sub (now | unixEpoch) ($since | unixEpoch)) 300 -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $gone -}}{{- $left = add1 $left -}}{{- end -}}
+{{- end -}}
+{{- if $nodes -}}{{ max 0 (min (sub $copies 1) (sub $copies $left)) }}{{- else -}}0{{- end -}}
+{{- end -}}
+
+{{/*
+"true" when the pod this render replaces must serve until its successor is
+ready (see spatiumddi.deploymentStrategy): the render rolls ``deployment``
+back from a newer release that still serves (#3780), or demotes it from
+several nodes to one (#5582). For the rollback only 1.x and later SemVer tags
+count: a CalVer tag (YYYY.MM.DD-N), a nightly (0.0.0-...), "dev" or "latest"
+is an unknown version, never an older one (core/versions.py). A demote
+compares the tags for equality, which every tag answers.
+*/}}
+{{- define "spatiumddi.oldPodKeepsServing" -}}
 {{- $root := .root -}}
 {{- $release := `^[1-9][0-9]{0,2}\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$` -}}
 {{- $ours := toString ($root.Values.image.tag | default $root.Chart.AppVersion) -}}
+{{- $oursIsRelease := regexMatch $release $ours -}}
+{{- $oursOnTheImage := printf "%s%s" $ours ($root.Values.image.tagSuffix | default "") -}}
+{{- $onePerNode := include "spatiumddi.onePerNodeLabel" $root -}}
 {{- $newer := false -}}
+{{- $demoted := false -}}
 {{- $blocked := false -}}
-{{- if regexMatch $release $ours -}}
-  {{- $items := .replicaSets -}}
-  {{- if not (hasKey . "replicaSets") -}}
-    {{- $items = get (default (dict) (lookup "apps/v1" "ReplicaSet" $root.Release.Namespace "")) "items" -}}
-  {{- end -}}
-  {{- range $rs := (default (list) $items) -}}
-    {{- $owned := false -}}
-    {{- range $ref := (default (list) (dig "metadata" "ownerReferences" (list) $rs)) -}}
-      {{- if and (eq (toString $ref.kind) "Deployment") (eq (toString $ref.name) (toString $.deployment)) -}}
-        {{- $owned = true -}}
-      {{- end -}}
+{{- $items := .replicaSets -}}
+{{- if not (hasKey . "replicaSets") -}}
+  {{- $items = get (default (dict) (lookup "apps/v1" "ReplicaSet" $root.Release.Namespace "")) "items" -}}
+{{- end -}}
+{{- range $rs := (default (list) $items) -}}
+  {{- $owned := false -}}
+  {{- range $ref := (default (list) (dig "metadata" "ownerReferences" (list) $rs)) -}}
+    {{- if and (eq (toString $ref.kind) "Deployment") (eq (toString $ref.name) (toString $.deployment)) -}}
+      {{- $owned = true -}}
     {{- end -}}
-    {{- if and $owned (gt (int (dig "status" "replicas" 0 $rs)) 0) -}}
-      {{- $podSpec := dig "spec" "template" "spec" (dict) $rs -}}
-      {{- if dig "affinity" "podAntiAffinity" "requiredDuringSchedulingIgnoredDuringExecution" (list) $podSpec -}}
+  {{- end -}}
+  {{- if and $owned (gt (int (dig "status" "replicas" 0 $rs)) 0) -}}
+    {{- $podSpec := dig "spec" "template" "spec" (dict) $rs -}}
+    {{- $severalNodes := false -}}
+    {{- range $term := (default (list) (dig "affinity" "podAntiAffinity" "requiredDuringSchedulingIgnoredDuringExecution" (list) $podSpec)) -}}
+      {{- if hasKey (dig "labelSelector" "matchLabels" (dict) $term) $onePerNode -}}
+        {{- $severalNodes = true -}}
+      {{- else -}}
         {{- $blocked = true -}}
       {{- end -}}
-      {{- range $c := (default (list) $podSpec.containers) -}}
-        {{- if eq (toString $c.name) (toString $.container) -}}
-          {{- $tag := last (splitList ":" (last (splitList "/" (toString $c.image)))) -}}
-          {{- if and (regexMatch $release $tag) (gt ((semver $tag).Compare (semver $ours)) 0) -}}
-            {{- $newer = true -}}
-          {{- end -}}
+    {{- end -}}
+    {{- range $c := (default (list) $podSpec.containers) -}}
+      {{- if eq (toString $c.name) (toString $.container) -}}
+        {{- $tag := last (splitList ":" (last (splitList "/" (toString $c.image)))) -}}
+        {{- if and $oursIsRelease (regexMatch $release $tag) (gt ((semver $tag).Compare (semver $ours)) 0) -}}
+          {{- $newer = true -}}
+        {{- end -}}
+        {{- if and $severalNodes (eq $tag $oursOnTheImage) -}}
+          {{- $demoted = true -}}
         {{- end -}}
       {{- end -}}
     {{- end -}}
   {{- end -}}
 {{- end -}}
-{{- if and $newer (not $blocked) }}true{{ end -}}
+{{- if and (or $newer $demoted) (not $blocked) }}true{{ end -}}
+{{- end -}}
+
+{{/*
+The label of the pods that keep to one per node among themselves (#5582; see
+``onePerNode`` at spatiumddi.podAntiAffinity). spatiumddi.onePerNodePodLabels
+puts it on a pod template, in the renders whose term names it.
+*/}}
+{{- define "spatiumddi.onePerNodeLabel" -}}
+spatiumddi.org/one-per-node
+{{- end -}}
+
+{{- define "spatiumddi.onePerNodePodLabels" -}}
+{{- if and (eq (default "soft" .mode) "hard") (gt (int .replicas) 1) -}}
+{{ include "spatiumddi.onePerNodeLabel" . }}: "true"
+{{- end -}}
 {{- end -}}
 
 {{- define "spatiumddi.podAntiAffinity" -}}
@@ -292,7 +392,11 @@ or "latest" is an unknown version, never an older one (core/versions.py).
 {{- $affinity := deepCopy (default (dict) .override) -}}
 {{- $spread := or (gt (int .replicas) 1) (get . "hostNetwork") -}}
 {{- if and $spread (ne $mode "none") (not (hasKey $affinity "podAntiAffinity")) -}}
-  {{- $selector := dict "matchLabels" (include "spatiumddi.componentSelectorLabels" . | fromYaml) -}}
+  {{- $labels := include "spatiumddi.componentSelectorLabels" . | fromYaml -}}
+  {{- if get . "onePerNode" -}}
+    {{- $labels = merge $labels (include "spatiumddi.onePerNodePodLabels" . | fromYaml) -}}
+  {{- end -}}
+  {{- $selector := dict "matchLabels" $labels -}}
   {{- $term := dict "labelSelector" $selector "topologyKey" "kubernetes.io/hostname" -}}
   {{- if eq $mode "hard" -}}
     {{- $_ := set $affinity "podAntiAffinity" (dict "requiredDuringSchedulingIgnoredDuringExecution" (list $term)) -}}
@@ -590,8 +694,7 @@ Drives the sentinel:// URL branch in commonEnv + the master-name env.
 {{/*
 Comma-separated sentinel host:port list for the redis-py-style
 sentinel:// URL. Points at the per-pod headless DNS so the client can
-reach every sentinel even mid-failover; the sentinel Service fronts
-the same set for kombu.
+reach every sentinel even mid-failover.
 */}}
 {{- define "spatiumddi.redisSentinelHosts" -}}
 {{- $fullname := include "spatiumddi.fullname" . -}}
@@ -603,6 +706,29 @@ the same set for kombu.
 {{- $hosts = append $hosts (printf "%s-%d.%s.%s.svc.cluster.local:26379" $sts $i $headless $.Release.Namespace) -}}
 {{- end -}}
 {{- join "," $hosts -}}
+{{- end -}}
+
+{{/*
+The same sentinels for Celery: one whole URL for each, joined with ";", the
+form that kombu and Celery's result backend take several sentinels in. They
+ask the next one when one does not answer. With the sentinel Service here they
+knew one address: while a lost node's sentinel was still behind it, a job might
+not be sent although the master was there (#7103).
+Password and database stand in each URL, because kombu goes on to the next
+one, as it is, after a failure.
+The dot at the end of a name: the resolver then asks for that name alone, and
+not for the same name in the search domains too (#777). When the cluster's DNS
+does not answer, that halves the wait for each of the names, which a worker's
+stop has to have room for (DNS_LOOKUP_STALL_S in app/celery_app.py).
+Call with (dict "ctx" . "db" <Redis database number>).
+*/}}
+{{- define "spatiumddi.celerySentinelUrl" -}}
+{{- $password := ternary ":$(REDIS_PASSWORD)@" "" .ctx.Values.redis.auth.enabled -}}
+{{- $urls := list -}}
+{{- range splitList "," (include "spatiumddi.redisSentinelHosts" .ctx) -}}
+{{- $urls = append $urls (printf "sentinel://%s%s/%v" $password (replace ":" ".:" .) $.db) -}}
+{{- end -}}
+{{- join ";" $urls -}}
 {{- end -}}
 
 {{- define "spatiumddi.redisAuthEnabled" -}}
@@ -753,11 +879,10 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
   value: "postgresql+asyncpg://{{ include "spatiumddi.postgresUser" . }}:$(POSTGRES_PASSWORD)@{{ include "spatiumddi.postgresHost" . }}:{{ include "spatiumddi.postgresPort" . }}/{{ include "spatiumddi.postgresDatabase" . }}"
 {{- if eq (include "spatiumddi.redisIsSentinel" .) "true" }}
 {{- $sentinelHosts := include "spatiumddi.redisSentinelHosts" . }}
-{{- $sentinelSvc := printf "%s-redis-sentinel" (include "spatiumddi.fullname" .) }}
 {{- /* #272 Phase 3 — Redis Sentinel. The app's redis-py helper parses
-       the comma-separated host list in REDIS_URL; Celery/kombu reaches
-       the sentinels through the Service VIP + the master_name set in
-       celery_app.py's broker_transport_options. */}}
+       the comma-separated host list in REDIS_URL; Celery has the same
+       sentinels in a form of its own (spatiumddi.celerySentinelUrl) and
+       the master_name in celery_app.py's broker_transport_options. */}}
 - name: REDIS_SENTINEL_MASTER
   value: {{ .Values.redis.sentinel.masterName | quote }}
 {{- if .Values.redis.auth.enabled }}
@@ -773,18 +898,14 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
       key: {{ include "spatiumddi.redisSecretPasswordKey" . }}
 - name: REDIS_URL
   value: "sentinel://:$(REDIS_PASSWORD)@{{ $sentinelHosts }}/0"
-- name: CELERY_BROKER_URL
-  value: "sentinel://:$(REDIS_PASSWORD)@{{ $sentinelSvc }}:26379/1"
-- name: CELERY_RESULT_BACKEND
-  value: "sentinel://:$(REDIS_PASSWORD)@{{ $sentinelSvc }}:26379/2"
 {{- else }}
 - name: REDIS_URL
   value: "sentinel://{{ $sentinelHosts }}/0"
-- name: CELERY_BROKER_URL
-  value: "sentinel://{{ $sentinelSvc }}:26379/1"
-- name: CELERY_RESULT_BACKEND
-  value: "sentinel://{{ $sentinelSvc }}:26379/2"
 {{- end }}
+- name: CELERY_BROKER_URL
+  value: {{ include "spatiumddi.celerySentinelUrl" (dict "ctx" . "db" 1) | quote }}
+- name: CELERY_RESULT_BACKEND
+  value: {{ include "spatiumddi.celerySentinelUrl" (dict "ctx" . "db" 2) | quote }}
 {{- else if eq (include "spatiumddi.redisAuthEnabled" .) "true" }}
 - name: REDIS_PASSWORD
   valueFrom:
@@ -846,9 +967,11 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
      DNS / DHCP keys: lookingGlass.agentKey.existingSecret, else the Secret the
      chart renders from lookingGlass.agentKey.value. Neither set renders
      nothing, and a name an operator already lists in api.env is left to them
-     (a repeated env name is refused at apply time). */}}
+     (a repeated env name is refused at apply time). The parentheses: with
+     ``helm upgrade --reuse-values`` a table that is new in this chart is
+     missing from the values (#7181). */}}
 {{- define "spatiumddi.lgAgentKeyEnv" -}}
-{{- $key := .Values.lookingGlass.agentKey -}}
+{{- $key := (.Values.lookingGlass).agentKey | default dict -}}
 {{- $listed := false -}}
 {{- range .Values.api.env -}}{{- if eq .name "LG_AGENT_KEY" -}}{{- $listed = true -}}{{- end -}}{{- end -}}
 {{- if and (not $listed) (or $key.existingSecret $key.value) }}
@@ -861,6 +984,52 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
       optional: true
       {{- end }}
 {{- end }}
+{{- end -}}
+
+{{/*
+#6218 — pod-template annotation for the api and the worker: a changed agent
+key given as a value changes it, so the next apply restarts both and they read
+the new key (env from a Secret is only resolved at container start). One hash
+over the three keys together. A kind with an existingSecret is left out: its
+value is not the key in use. Off unless restartOnAgentKeyChange is set, which
+the appliance's firstboot does; empty otherwise, and with no key value set.
+*/}}
+{{- define "spatiumddi.agentKeysChecksum" -}}
+{{- if .Values.restartOnAgentKeyChange -}}
+{{- $keys := list -}}
+{{- range list .Values.dnsAgents.agentKey .Values.dhcpAgents.agentKey .Values.lookingGlass.agentKey -}}
+{{- $keys = append $keys (ternary "" (toString (.value | default "")) (not (empty .existingSecret))) -}}
+{{- end -}}
+{{- if join "" $keys -}}
+checksum/agent-keys: {{ $keys | join "|" | sha256sum | quote }}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+#7123: a pod-template annotation for Redis and for everybody who logs in there
+(api, worker, beat): another redis.auth.password changes it, so the apply that
+brings it restarts them. They read the password when they start, and without
+this the old one stayed in use, and let everybody in who knew it.
+The hash is over the password AND the install's secret key: whoever may list
+pods sees it, and a short password can be guessed from a hash of its own.
+No annotation, so a restart by hand, when this render cannot see a long secret
+key (helm template and GitOps without auth.secretKey, and the first install
+when the chart makes the key), and with redis.auth.existingSecret, whose
+password the chart does not see.
+*/}}
+{{- define "spatiumddi.redisPasswordChecksum" -}}
+{{- $auth := .Values.redis.auth -}}
+{{- if and .Values.redis.enabled $auth.enabled $auth.password (not $auth.existingSecret) -}}
+{{- $key := ternary "" (toString (.Values.auth.secretKey | default "")) (not (empty .Values.auth.existingSecret)) -}}
+{{- if not $key -}}
+{{- $secret := lookup "v1" "Secret" .Release.Namespace (include "spatiumddi.appSecretName" .) -}}
+{{- $key = index ($secret.data | default dict) "secret-key" | default "" | b64dec -}}
+{{- end -}}
+{{- if ge (len $key) 32 -}}
+checksum/redis-password: {{ printf "%s|%s" $key (toString $auth.password) | sha256sum | quote }}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -1097,6 +1266,18 @@ topologySpreadConstraints:
     whenUnsatisfiable: ScheduleAnyway
     labelSelector:
       {{- toYaml $selector | nindent 6 }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+#6101 — the first item of the list that is set. ``0`` and ``false`` are set;
+null and "" are not. ``default`` skips a 0, and ``mergeOverwrite`` keeps a
+null: Helm drops nulls from the values, but not inside a list such as
+``dnsAgents.servers``, and an empty ``maxUnavailable:`` allows no eviction.
+*/}}
+{{- define "spatiumddi.firstSet" -}}
+{{- range . -}}
+{{- if not (or (kindIs "invalid" .) (eq (toString .) "")) -}}{{- . -}}{{- break -}}{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -1562,4 +1743,25 @@ generated on this render. Empty (required ref) otherwise.
 {{- else -}}
 {{- printf "%s-agent-keys" (include "spatiumddi.fullname" .) -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+#6289 — the startup probe of the api's process (the api and the slot-image
+mirror). Takes the merged ``probes`` map; renders nothing with
+``startup.enabled: false``. The numbers are repeated here so that a values set
+without the key (``helm upgrade --reuse-values`` from an older release) still
+gets the probe. mergeOverwrite keeps an explicit 0 / false.
+*/}}
+{{- define "spatiumddi.apiStartupProbe" -}}
+{{- $p := mergeOverwrite (dict "enabled" true "initialDelaySeconds" 0 "periodSeconds" 5 "timeoutSeconds" 5 "failureThreshold" 120) (deepCopy (.startup | default dict)) -}}
+{{- if $p.enabled }}
+startupProbe:
+  httpGet:
+    path: /health/live
+    port: http
+  initialDelaySeconds: {{ $p.initialDelaySeconds }}
+  periodSeconds: {{ $p.periodSeconds }}
+  timeoutSeconds: {{ $p.timeoutSeconds }}
+  failureThreshold: {{ $p.failureThreshold }}
+{{- end }}
 {{- end -}}

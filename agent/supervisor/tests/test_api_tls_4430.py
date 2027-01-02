@@ -168,3 +168,16 @@ def test_unpinned_in_cluster_client_verifies_instead_of_pinning(tmp_path: Path) 
     with cp_tls.client(tmp_path, _TLS_LOCAL, first_contact=False) as c:
         assert c._transport._pool._ssl_context.verify_mode.name == "CERT_REQUIRED"  # type: ignore[attr-defined]
     assert cp_tls.load_pins(tmp_path) is None
+
+
+def test_the_api_listener_overwrites_every_address_header() -> None:
+    """The api takes the client's address from ``X-Real-IP`` of a trusted peer,
+    and the sidecar is one, so each address header must be the sidecar's own."""
+    conf = (
+        Path(__file__).resolve().parents[3]
+        / "charts/spatiumddi/templates/api-tls-config.yaml"
+    ).read_text()
+    locations = conf.count("proxy_pass ")
+    assert locations
+    for header in ("X-Real-IP", "X-Forwarded-For"):
+        assert conf.count(f"proxy_set_header {header} $remote_addr;") == locations

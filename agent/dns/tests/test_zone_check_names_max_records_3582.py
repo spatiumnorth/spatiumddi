@@ -297,21 +297,23 @@ def test_a_tightened_setting_is_checked_though_the_file_is_unchanged(
     assert _apply(drv, tmp_path, [zone("t.example.", records, **loose)]) == []
     for _ in range(2):  # reported on every apply until it is put right
         assert _apply(drv, tmp_path, [zone("t.example.", records, **strict)]) == ["t.example"]
-        assert "next start" in drv.held_back[0].reason
+        assert "keeps the old setting" in drv.held_back[0].reason
+        # named goes on loading the copy it is held on: it may not under the
+        # new setting, and would leave the zone frozen or unserved.
+        conf = (tmp_path / drv.rendered_dir_name / "named.conf").read_text()
+        key, value = next(iter(loose.items()))
+        assert f"{key.replace('_', '-')} {value}; }};" in _stanza(conf, "t.example.")
     assert _apply(drv, tmp_path, [zone("t.example.", records, **loose)]) == []
 
 
-def test_a_loosened_setting_checks_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_loosened_setting_takes_effect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(bind9.shutil, "which", lambda name: f"/usr/sbin/{name}")
-    checked: list[list[str]] = []
-
-    def run(cmd: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess:
-        checked.append(cmd)
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 0, "", "")
+    )
     drv = Bind9Driver(state_dir=tmp_path)
     _apply(drv, tmp_path, [_zone("t.example.", max_records_per_type=3)])
-    checked.clear()
-    _apply(drv, tmp_path, [_zone("t.example.", max_records_per_type=30, check_names="warn")])
-    assert not [c for c in checked if Path(c[0]).name == "named-checkzone"]
+    loose = [_zone("t.example.", max_records_per_type=30, check_names="warn")]
+    assert _apply(drv, tmp_path, loose) == []
+    conf = (tmp_path / drv.rendered_dir_name / "named.conf").read_text()
+    assert "check-names warn; max-records-per-type 30; };" in _stanza(conf, "t.example.")

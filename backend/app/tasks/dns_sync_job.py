@@ -39,9 +39,9 @@ from app.core.agent_wake import dns_group_channel, publish_wake
 from app.core.task_lock import single_flight
 from app.db import task_sessionmaker
 from app.models.audit import AuditLog
-from app.models.auth import User
 from app.models.dns import DNSServer, DNSServerGroup
 from app.services.dns import sync_job as sj
+from app.services.time_bound_grants import load_user_with_grants
 
 logger = structlog.get_logger(__name__)
 
@@ -54,13 +54,23 @@ def _server_summary(result: Any) -> dict[str, Any]:
     """The part of one server's result worth keeping on the job.
 
     A 20,000-zone result carries 20,000 per-zone items; only the ones that
-    failed (capped) are kept, the rest are counted.
+    failed and the ones with repaired records (each capped) are kept, the rest
+    are counted.
     """
     summary = result.model_dump(mode="json", exclude={"items", "zones_on_server"})
     summary["zones_on_server_count"] = len(result.zones_on_server)
     failed = [i for i in result.items if i.error or i.push_errors]
     summary["failed_items"] = [i.model_dump(mode="json") for i in failed[: sj.MAX_FAILED_ITEMS]]
     summary["failed_items_total"] = len(failed)
+    # #7614 — those among them whose own sync failed; the rest had push errors.
+    summary["error_items_total"] = sum(1 for i in failed if i.error)
+    notes = [f"{i.zone}: {n}" for i in result.items for n in i.notes]
+    summary["notes"] = notes[: sj.MAX_FAILED_ITEMS]
+    summary["notes_total"] = len(notes)
+    # #7436 — zones that did not fail but had damaged records repaired.
+    repaired = [i for i in result.items if i.repaired and not (i.error or i.push_errors)]
+    summary["repaired_items"] = [i.model_dump(mode="json") for i in repaired[: sj.MAX_FAILED_ITEMS]]
+    summary["repaired_items_total"] = len(repaired)
     return summary
 
 
@@ -73,7 +83,7 @@ def _had_errors(result: Any) -> bool:
 
 
 async def _load_actor(db: AsyncSession, actor: dict[str, Any]) -> Any:
-    user = await db.get(User, uuid.UUID(actor["id"])) if actor.get("id") else None
+    user = await load_user_with_grants(db, uuid.UUID(actor["id"])) if actor.get("id") else None
     if user is not None:
         return user
     # The requester was deleted while the job ran; the audit rows still say who.
@@ -274,6 +284,8 @@ async def _walk(
             job["total_pushed"] += result.total_pushed
             job["total_queued"] += result.total_queued
             job["total_push_errors"] += result.total_push_errors
+            # ``get``: a job queued before the upgrade has no such key.
+            job["total_repaired"] = job.get("total_repaired", 0) + result.total_repaired
         except sj.SyncClaimLost:
             raise
         except Exception as exc:  # noqa: BLE001 — per-server isolation
@@ -318,6 +330,7 @@ async def _walk(
                         "total_imported": job["total_imported"],
                         "total_pushed": job["total_pushed"],
                         "total_push_errors": job["total_push_errors"],
+                        "total_repaired": job.get("total_repaired", 0),
                     },
                 )
             )

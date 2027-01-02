@@ -415,7 +415,7 @@ async def test_the_alert_rule_fires_for_the_warning_group_only(db_session: Async
 async def test_the_heartbeat_stores_the_limit_and_omission_keeps_it(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    from app.api.v1.dns.agents import _auth_agent
+    from app.api.v1.dns.agents import _auth_agent, _auth_any_agent
     from app.main import app
 
     group, _ = await _group(db_session, [], [None])
@@ -425,6 +425,7 @@ async def test_the_heartbeat_stores_the_limit_and_omission_keeps_it(
     await db_session.commit()
     far = int((datetime.now(UTC) + timedelta(days=30)).timestamp())
     app.dependency_overrides[_auth_agent] = lambda: (srv, {"exp": far})
+    app.dependency_overrides[_auth_any_agent] = lambda: (srv, {"exp": far})
 
     async def stored() -> int | None:
         return (
@@ -445,6 +446,7 @@ async def test_the_heartbeat_stores_the_limit_and_omission_keeps_it(
         assert await stored() is None  # no limit any more
     finally:
         app.dependency_overrides.pop(_auth_agent, None)
+        app.dependency_overrides.pop(_auth_any_agent, None)
 
 
 def test_the_rpz_entry_cost_is_the_measured_figure() -> None:

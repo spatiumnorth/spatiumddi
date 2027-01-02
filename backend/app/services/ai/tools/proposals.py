@@ -4,7 +4,7 @@ A ``propose_*`` tool is the LLM-facing entry point for a write
 operation. It takes the operation's args, runs :func:`preview` to
 validate + describe the change, persists an
 :class:`AIOperationProposal` row, and returns a special tool-result
-payload the chat surface understands as a "render an Apply / Discard
+payload the chat surface understands as a "render an Approve / Reject
 card" signal.
 
 Crucially these tools never *apply* the mutation. Apply only runs
@@ -46,7 +46,7 @@ from app.services.ai.tools.base import register_tool
 
 # The tool result shape the frontend pattern-matches on. Stable
 # contract — drawer.tsx looks for the ``kind == "proposal"`` key and
-# renders an Apply / Discard card with the proposal_id wired into a
+# renders an Approve / Reject card with the proposal_id wired into a
 # POST /apply / POST /discard call.
 def _proposal_result(proposal: AIOperationProposal, *, preview_text: str) -> dict[str, Any]:
     return {
@@ -59,7 +59,7 @@ def _proposal_result(proposal: AIOperationProposal, *, preview_text: str) -> dic
         # something appropriate to the operator.
         "instruction": (
             "A proposal has been prepared. Tell the operator they need "
-            "to review and click Apply to commit, or Discard to cancel."
+            "to review and click Approve to commit, or Reject to cancel."
         ),
     }
 
@@ -105,7 +105,7 @@ async def _persist_proposal(
     permission=("write", "subnet"),
     description=(
         "Prepare an IP-address allocation proposal. The operator must "
-        "explicitly click Apply (or you must call apply_proposal with "
+        "explicitly click Approve (or you must call apply_proposal with "
         "the returned proposal_id, which is not yet enabled) for the "
         "mutation to land. Returns a kind='proposal' payload — surface "
         "the preview to the operator and wait for their decision. "
@@ -133,7 +133,7 @@ async def propose_create_ip_address(
         db,
         user=user,
         operation="create_ip_address",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -148,7 +148,7 @@ async def propose_create_ip_address(
     description=(
         "Prepare a proposal to carve the next free child subnet of a "
         "given prefix length out of an IP block (e.g. 'allocate a /24 "
-        "from block X'). The operator must explicitly click Apply for "
+        "from block X'). The operator must explicitly click Approve for "
         "the subnet to be created. Returns a kind='proposal' payload — "
         "surface the previewed CIDR to the operator and wait for their "
         "decision. Never call this twice for the same request without "
@@ -175,7 +175,7 @@ async def propose_allocate_subnet(
         db,
         user=user,
         operation="allocate_subnet",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -190,7 +190,7 @@ async def propose_allocate_subnet(
     module="tools.nmap",
     description=(
         "Prepare an nmap scan proposal. The operator must explicitly "
-        "click Apply for the scan to actually run — nmap touches the "
+        "click Approve for the scan to actually run — nmap touches the "
         "network so silent execution is never appropriate. Use this "
         "for any operator question that requires *new* port / "
         "service / OS data; for *existing* scan history use "
@@ -220,7 +220,7 @@ async def propose_run_nmap_scan(
         db,
         user=user,
         operation="run_nmap_scan",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -234,7 +234,7 @@ async def propose_run_nmap_scan(
     permission=("read", "use_network_tools"),
     description=(
         "Prepare a Wake-on-LAN proposal for an IP. The operator must "
-        "click Apply to actually send the magic packet — WoL touches the "
+        "click Approve to actually send the magic packet — WoL touches the "
         "network. Resolve the IP first with find_ip and pass its id as "
         "address_id. Returns kind='proposal' — surface the preview and "
         "wait for the operator's decision."
@@ -258,7 +258,7 @@ async def propose_wake_host(db: AsyncSession, user: User, args: WakeHostArgs) ->
         db,
         user=user,
         operation="wake_host",
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -304,7 +304,7 @@ async def _propose_via(
         db,
         user=user,
         operation=operation_name,
-        args=args.model_dump(),
+        args=op.stored_args(args),
         preview_text=preview.preview_text,
     )
     return _proposal_result(proposal, preview_text=preview.preview_text)
@@ -492,7 +492,9 @@ async def propose_allocate_multicast_group(
         "click Approve to apply — the reservation propagates to the "
         "Kea / Windows DHCP backend. Pass scope_id (UUID), ip_address "
         "(must lie inside the scope), mac_address; hostname + "
-        "description are optional. Use when the operator says 'pin "
+        "description are optional. A hostname another address already uses is "
+        "refused unless force=true, which you set only when the operator says "
+        "two addresses should share the name. Use when the operator says 'pin "
         "11:22:33:44:55:66 to 10.0.0.7 in the corp scope'."
     ),
     args_model=CreateDHCPStaticArgs,
@@ -521,7 +523,7 @@ async def propose_create_dhcp_static(
         "target_ip and hostname are optional (default: first free address in the "
         "scope's reserved pools, and the lease's hostname). Run "
         "preview_reprovision_lease first if the operator wants to see the plan. "
-        "The operator must click Apply."
+        "The operator must click Approve."
     ),
     args_model=ReprovisionLeaseArgs,
     writes=False,
@@ -823,8 +825,9 @@ async def propose_sign_zone_dnssec(
     permission=("write", "dns_zone"),
     description=(
         "Prepare a DNSSEC-unsign proposal. Pass group_id + zone_id. "
-        "Clears keys + DS; validating resolvers SERVFAIL until the "
-        "parent DS is removed. Operator clicks Approve."
+        "Clears keys + DS. The DS record at the parent (registrar) has to be "
+        "removed, and its TTL run out, BEFORE this is approved, or validating "
+        "resolvers answer SERVFAIL. Operator clicks Approve."
     ),
     args_model=UnsignZoneDNSSECArgs,
     writes=False,

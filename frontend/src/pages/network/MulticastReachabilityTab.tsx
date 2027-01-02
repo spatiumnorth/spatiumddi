@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, XCircle } from "lucide-react";
 
+import { ListReadError } from "@/components/ui/list-read-error";
 import { lookingGlassApi } from "@/lib/api";
 import { zebraBodyCls } from "@/lib/utils";
 
@@ -41,103 +42,110 @@ export function MulticastReachabilityTab() {
       </p>
       {error && (
         <p role="alert" className="text-sm text-destructive">
-          Failed to load reachability.
+          <ListReadError error={error} what="reachability" />
         </p>
       )}
 
-      <div>
-        <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          PIM domain rendezvous points ({domains.length})
-        </div>
-        <div className="overflow-x-auto rounded-md border">
-          <table className="w-full text-xs">
-            <thead className="bg-muted/30 text-left text-[10px] uppercase tracking-wider text-muted-foreground">
-              <tr className="border-b">
-                <th className="px-3 py-2">Domain</th>
-                <th className="px-3 py-2">RP address</th>
-                <th className="px-3 py-2">Covering route</th>
-                <th className="px-3 py-2"></th>
-              </tr>
-            </thead>
-            <tbody className={zebraBodyCls}>
-              {domains.length === 0 && !isFetching && (
-                <tr>
-                  <td
-                    colSpan={4}
-                    className="px-3 py-6 text-center text-muted-foreground"
-                  >
-                    No sparse/bidir PIM domains with a resolvable RP address.
-                  </td>
-                </tr>
-              )}
-              {domains.map((d) => (
-                <tr
-                  key={d.domain_id}
-                  className="border-b last:border-0 hover:bg-muted/20"
-                >
-                  <td className="px-3 py-2 font-medium">{d.domain_name}</td>
-                  <td className="px-3 py-2 font-mono text-muted-foreground">
-                    {d.rp_address}
-                  </td>
-                  <td className="px-3 py-2 font-mono text-muted-foreground">
-                    {d.covering_route ? d.covering_route.prefix : "—"}
-                  </td>
-                  <td className="px-3 py-2">
-                    <ReachBadge reachable={!!d.covering_route} />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      {/* #6799 — no tables, counts or "No ..." rows for a read that never
+          answered. */}
+      {(data || !error) && (
+        <>
+          <div>
+            <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              PIM domain rendezvous points ({domains.length})
+            </div>
+            <div className="overflow-x-auto rounded-md border">
+              <table className="w-full text-xs">
+                <thead className="bg-muted/30 text-left text-[10px] uppercase tracking-wider text-muted-foreground">
+                  <tr className="border-b">
+                    <th className="px-3 py-2">Domain</th>
+                    <th className="px-3 py-2">RP address</th>
+                    <th className="px-3 py-2">Covering route</th>
+                    <th className="px-3 py-2"></th>
+                  </tr>
+                </thead>
+                <tbody className={zebraBodyCls}>
+                  {domains.length === 0 && !isFetching && (
+                    <tr>
+                      <td
+                        colSpan={4}
+                        className="px-3 py-6 text-center text-muted-foreground"
+                      >
+                        No sparse/bidir PIM domains with a resolvable RP
+                        address.
+                      </td>
+                    </tr>
+                  )}
+                  {domains.map((d) => (
+                    <tr
+                      key={d.domain_id}
+                      className="border-b last:border-0 hover:bg-muted/20"
+                    >
+                      <td className="px-3 py-2 font-medium">{d.domain_name}</td>
+                      <td className="px-3 py-2 font-mono text-muted-foreground">
+                        {d.rp_address}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-muted-foreground">
+                        {d.covering_route ? d.covering_route.prefix : "—"}
+                      </td>
+                      <td className="px-3 py-2">
+                        <ReachBadge reachable={!!d.covering_route} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
 
-      <div>
-        <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          Multicast group source subnets ({groups.length})
-        </div>
-        <div className="overflow-x-auto rounded-md border">
-          <table className="w-full text-xs">
-            <thead className="bg-muted/30 text-left text-[10px] uppercase tracking-wider text-muted-foreground">
-              <tr className="border-b">
-                <th className="px-3 py-2">Group</th>
-                <th className="px-3 py-2">Source subnet</th>
-                <th className="px-3 py-2">Covering route</th>
-                <th className="px-3 py-2"></th>
-              </tr>
-            </thead>
-            <tbody className={zebraBodyCls}>
-              {groups.length === 0 && !isFetching && (
-                <tr>
-                  <td
-                    colSpan={4}
-                    className="px-3 py-6 text-center text-muted-foreground"
-                  >
-                    No multicast groups with a producer membership yet.
-                  </td>
-                </tr>
-              )}
-              {groups.map((g) => (
-                <tr
-                  key={`${g.group_id}-${g.source_subnet_id}`}
-                  className="border-b last:border-0 hover:bg-muted/20"
-                >
-                  <td className="px-3 py-2 font-medium">{g.group_name}</td>
-                  <td className="px-3 py-2 font-mono text-muted-foreground">
-                    {g.source_subnet}
-                  </td>
-                  <td className="px-3 py-2 font-mono text-muted-foreground">
-                    {g.covering_route ? g.covering_route.prefix : "—"}
-                  </td>
-                  <td className="px-3 py-2">
-                    <ReachBadge reachable={!!g.covering_route} />
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
+          <div>
+            <div className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Multicast group source subnets ({groups.length})
+            </div>
+            <div className="overflow-x-auto rounded-md border">
+              <table className="w-full text-xs">
+                <thead className="bg-muted/30 text-left text-[10px] uppercase tracking-wider text-muted-foreground">
+                  <tr className="border-b">
+                    <th className="px-3 py-2">Group</th>
+                    <th className="px-3 py-2">Source subnet</th>
+                    <th className="px-3 py-2">Covering route</th>
+                    <th className="px-3 py-2"></th>
+                  </tr>
+                </thead>
+                <tbody className={zebraBodyCls}>
+                  {groups.length === 0 && !isFetching && (
+                    <tr>
+                      <td
+                        colSpan={4}
+                        className="px-3 py-6 text-center text-muted-foreground"
+                      >
+                        No multicast groups with a producer membership yet.
+                      </td>
+                    </tr>
+                  )}
+                  {groups.map((g) => (
+                    <tr
+                      key={`${g.group_id}-${g.source_subnet_id}`}
+                      className="border-b last:border-0 hover:bg-muted/20"
+                    >
+                      <td className="px-3 py-2 font-medium">{g.group_name}</td>
+                      <td className="px-3 py-2 font-mono text-muted-foreground">
+                        {g.source_subnet}
+                      </td>
+                      <td className="px-3 py-2 font-mono text-muted-foreground">
+                        {g.covering_route ? g.covering_route.prefix : "—"}
+                      </td>
+                      <td className="px-3 py-2">
+                        <ReachBadge reachable={!!g.covering_route} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      )}
     </div>
   );
 }

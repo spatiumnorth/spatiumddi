@@ -29,7 +29,8 @@ declared tenant-aware (``app.api.tenant_binding``) is refused to tenant users.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import structlog
@@ -41,6 +42,7 @@ from sqlalchemy.orm.attributes import get_history
 logger = structlog.get_logger(__name__)
 
 SCOPE_KEY = "tenant_scope"
+_READ_ALL_KEY = "tenant_read_all"
 
 # table name -> (column that carries the link, what the link points at)
 _LINKS: dict[str, tuple[str, str]] = {
@@ -125,6 +127,49 @@ def set_session_scope(session: Any, scope: frozenset[uuid.UUID] | None) -> None:
         session.info.pop(SCOPE_KEY, None)
     else:
         session.info[SCOPE_KEY] = scope
+
+
+@contextmanager
+def every_tenant(session: Any) -> Iterator[None]:
+    """Reads in the block see every tenant's rows; writes stay guarded.
+
+    For a question the server has to answer about the whole install, such as
+    which subnet owns a shared DNS zone: read through the tenant filter, another
+    tenant's subnet looks deleted. Nothing read here may be told to the caller.
+    Keep the block to the lookup itself: an ORM row loaded in it stays in the
+    session for as long as something refers to it.
+    """
+    info = session.info
+    before = info.get(_READ_ALL_KEY, False)
+    info[_READ_ALL_KEY] = True
+    try:
+        yield
+    finally:
+        info[_READ_ALL_KEY] = before
+
+
+def _read_scope(session: Any) -> frozenset[uuid.UUID] | None:
+    """The scope SELECTs are narrowed to right now."""
+    return None if session.info.get(_READ_ALL_KEY) else session.info.get(SCOPE_KEY)
+
+
+# ── Lookup by name ──────────────────────────────────────────────────────────
+
+
+async def find_space_by_name(session: Any, name: str) -> Any:
+    """The live IP space a name alone means, or ``None``.
+
+    Names are unique per tenant (#4263), so a name can match more than one
+    space. A tenant user's session already sees only their tenant's spaces;
+    anyone else gets the install-wide one. A tenant's space is meant only when
+    it is picked by id.
+    """
+    from app.models.ipam import IPSpace
+
+    stmt = select(IPSpace).where(IPSpace.name == name, IPSpace.deleted_at.is_(None))
+    if session_scope(session) is None:
+        stmt = stmt.where(IPSpace.tenant_id.is_(None))
+    return (await session.execute(stmt.limit(1))).scalar_one_or_none()
 
 
 # ── Read filter ─────────────────────────────────────────────────────────────
@@ -227,7 +272,7 @@ def apply_tenant_filter(statement: Any, scope: frozenset[uuid.UUID]) -> Any:
 def on_orm_execute(execute_state: Any) -> None:
     """``do_orm_execute`` hook, stage 1 (mounted from ``app.db`` before the
     soft-delete hook)."""
-    scope = execute_state.session.info.get(SCOPE_KEY)
+    scope = _read_scope(execute_state.session)
     if scope is None or not execute_state.is_select:
         return
     execute_state.statement = rewrite_implicit_froms(execute_state.statement, scope)
@@ -236,7 +281,7 @@ def on_orm_execute(execute_state: Any) -> None:
 def on_orm_execute_options(execute_state: Any) -> None:
     """``do_orm_execute`` hook, stage 2 (mounted from ``app.db`` after the
     soft-delete hook)."""
-    scope = execute_state.session.info.get(SCOPE_KEY)
+    scope = _read_scope(execute_state.session)
     if scope is None or not execute_state.is_select:
         return
     execute_state.statement = add_loader_criteria(execute_state.statement, scope)
@@ -286,6 +331,13 @@ def on_before_flush(session: Session, _ctx: Any, _instances: Any) -> None:
 
 def _guard_space(session: Session, space: Any, scope: frozenset[uuid.UUID]) -> None:
     if space in session.new:
+        if not scope:
+            # Only a token pin empties a scope (``tenant_scope_for``). There is
+            # no tenant to name, so do not ask for one (#6536).
+            raise _refuse(
+                "This token is pinned to a tenant its owner does not belong to, "
+                "so it cannot create an IP space"
+            )
         if space.tenant_id is None:
             if len(scope) != 1:
                 raise _refuse(

@@ -1,7 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { useFieldControl } from "@/components/ui/field";
+import { TenantRefusedSelect } from "@/components/tenant-refused";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { asnsApi } from "@/lib/api";
 
 interface AsnPickerProps {
@@ -22,7 +24,9 @@ export function AsnPicker({
   // The list route needs read on "manage_asns"; without it the list is never
   // asked (#3451) and the picker says why instead of offering only "None".
   const perms = usePermissions();
-  const canRead = perms.can("read", "manage_asns");
+  // The list also refuses every tenant user, whatever their roles (#6027).
+  const tenantUser = useTenantUser();
+  const canRead = !tenantUser && perms.can("read", "manage_asns");
   const { data } = useQuery({
     queryKey: ["asns-picker"],
     queryFn: () => asnsApi.list({ limit: 500 }),
@@ -30,6 +34,10 @@ export function AsnPicker({
     enabled: canRead,
   });
   const asns = data?.items ?? [];
+
+  if (tenantUser) {
+    return <TenantRefusedSelect className={className} linked={!!value} />;
+  }
 
   if (!canRead) {
     // Permissions not read yet, or the read failed, is not a role without

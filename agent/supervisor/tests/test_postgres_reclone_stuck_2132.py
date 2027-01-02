@@ -186,8 +186,15 @@ class _Kube:
         return [p.rsplit("/", 1)[1] for p, _ in self.patches]
 
 
+def _no_exec(namespace, pod, command):
+    """No pod answers an exec here, so no timeline history is compared
+    (#7044, test_postgres_history_fork_7044)."""
+    return None, "no exec in this test"
+
+
 def _run(monkeypatch, kube: _Kube, tracker: dict, now: float, after: float = 600):
     monkeypatch.setattr(k8s_api, "_request", kube)
+    monkeypatch.setattr(k8s_api, "_exec_in_postgres", _no_exec, raising=False)
     monkeypatch.setattr(k8s_api, "_cnpg_instance_status", kube.status)
     return k8s_api.reclone_stuck_postgres_instances(tracker, now=now, stuck_after_s=after)
 
@@ -426,7 +433,9 @@ def test_heartbeat_logs_info_then_warning_once_and_the_reclone(monkeypatch):
     stuck = _events(log, "postgres_instance_stuck")
     assert len(stuck) == 1 and stuck[0][0] == "warning"
     assert stuck[0][2]["instance"] == P2 and stuck[0][2]["reclone_in_s"] == 480
-    assert "cnpg destroy" in stuck[0][2]["manual_fix"]
+    assert stuck[0][2]["manual_fix"] == (
+        f"kubectl -n spatium delete pvc {P2} --wait=false; kubectl -n spatium delete pod {P2}"
+    )
     heartbeat._reclone_stuck_postgres(log, now=k8s_api.STUCK_INSTANCE_AFTER_S)
     assert (
         "warning",

@@ -90,6 +90,9 @@ class LinkResolutionCache:
     blocks_by_id: dict[uuid.UUID, IPBlock] = field(default_factory=dict)
     spaces_by_id: dict[uuid.UUID, IPSpace] = field(default_factory=dict)
     asn_by_number: dict[int, uuid.UUID] = field(default_factory=dict)
+    # Longest-prefix indexes over ``subnets`` / ``blocks``, built on first use.
+    subnet_index: _PrefixIndex | None = None
+    block_index: _PrefixIndex | None = None
 
 
 async def build_resolution_cache(db: AsyncSession) -> LinkResolutionCache:
@@ -132,28 +135,34 @@ async def get_resolution_cache(db: AsyncSession) -> LinkResolutionCache:
     return fresh
 
 
-def _best_containing(
-    candidates: list[tuple],
-    target: ipaddress._BaseNetwork,
-):
-    """Most-specific (longest-prefix) candidate whose network is a supernet
-    of, or equal to, ``target``. Mirrors
-    ``cloud/reconcile.py::_find_enclosing_block``'s ``net.subnet_of()``
-    check, generalised over both ``Subnet`` and ``IPBlock`` candidate
-    lists."""
-    best = None
-    best_prefixlen = -1
-    for obj, net in candidates:
-        if net.version != target.version:
-            continue
-        try:
-            contains = target.subnet_of(net)  # type: ignore[arg-type]
-        except (TypeError, ValueError):
-            contains = False
-        if contains and net.prefixlen > best_prefixlen:
-            best = obj
-            best_prefixlen = net.prefixlen
-    return best
+class _PrefixIndex:
+    """Longest-prefix match by dict lookup, one probe per prefix length in use.
+
+    A scan of every candidate per route costs routes x subnets, which a BMP
+    feed of a few hundred thousand routes turns into minutes (#4625).
+    """
+
+    def __init__(self, candidates: list[tuple]) -> None:
+        self._nets: dict[tuple[int, int, int], object] = {}
+        lengths: dict[int, set[int]] = {4: set(), 6: set()}
+        for obj, net in candidates:
+            # setdefault: the first of two equal networks wins, as before.
+            self._nets.setdefault((net.version, net.prefixlen, int(net.network_address)), obj)
+            lengths[net.version].add(net.prefixlen)
+        self._lengths = {v: sorted(ls, reverse=True) for v, ls in lengths.items()}
+
+    def best(self, target: ipaddress._BaseNetwork):
+        """Most-specific candidate that is a supernet of, or equal to, ``target``."""
+        address = int(target.network_address)
+        width = target.max_prefixlen
+        for length in self._lengths[target.version]:
+            if length > target.prefixlen:
+                continue
+            masked = address >> (width - length) << (width - length)
+            hit = self._nets.get((target.version, length, masked))
+            if hit is not None:
+                return hit
+        return None
 
 
 def _effective_vrf_id(block_id: uuid.UUID, cache: LinkResolutionCache) -> uuid.UUID | None:
@@ -189,7 +198,11 @@ def resolve_route_links(
     except ValueError:
         return ResolvedLinks()
 
-    subnet = _best_containing(cache.subnets, target)
+    if cache.subnet_index is None:
+        cache.subnet_index = _PrefixIndex(cache.subnets)
+    if cache.block_index is None:
+        cache.block_index = _PrefixIndex(cache.blocks)
+    subnet = cache.subnet_index.best(target)
     block_id: uuid.UUID | None
     subnet_id: uuid.UUID | None = None
     space_id: uuid.UUID | None = None
@@ -199,7 +212,7 @@ def resolve_route_links(
         block_id = subnet.block_id
         space_id = subnet.space_id
     else:
-        block = _best_containing(cache.blocks, target)
+        block = cache.block_index.best(target)
         block_id = block.id if block else None
         space_id = block.space_id if block else None
 

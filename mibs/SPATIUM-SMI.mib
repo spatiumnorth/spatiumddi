@@ -1,0 +1,103 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Copyright 2026 Spatium North Inc.
+--
+-- Licensed under the Apache License, Version 2.0 (the "License"); you may
+-- not use this file except in compliance with the License. You may obtain
+-- a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+--
+-- This MIB module may be freely copied and redistributed, unmodified, by
+-- anyone, including bundling it with network management software (for
+-- example LibreNMS, Observium, Zabbix, Nagios or Net-SNMP). Modified
+-- copies must not carry the module name SPATIUM-SMI.
+
+SPATIUM-SMI DEFINITIONS ::= BEGIN
+
+IMPORTS
+    MODULE-IDENTITY, OBJECT-IDENTITY, enterprises
+        FROM SNMPv2-SMI;
+
+spatium MODULE-IDENTITY
+    LAST-UPDATED "202612100000Z"
+    ORGANIZATION "Spatium North Inc."
+    CONTACT-INFO
+        "Spatium North Inc.
+         Project:       SpatiumDDI
+         Web:           https://www.spatiumddi.com
+         Issue tracker: https://github.com/spatiumnorth/spatiumddi"
+    DESCRIPTION
+        "The root of the Spatium North Inc. enterprise subtree. This
+         module only allocates the top-level arcs: product
+         identities (for sysObjectID), the MIB module registrations,
+         agent capability statements and an experimental arc. All
+         managed objects live in the product MIBs registered under
+         spatiumMibs, for example SPATIUMDDI-MIB.
+
+         The enterprise number 67298 was assigned to Spatium North
+         Inc. by IANA (https://www.iana.org/assignments/enterprise-numbers/).
+
+         Arcs allocated here are permanent. They are never renumbered
+         or reused."
+    REVISION "202612100000Z"
+    DESCRIPTION
+        "Initial version of this MIB module."
+    ::= { enterprises 67298 }
+
+spatiumProducts OBJECT-IDENTITY
+    STATUS current
+    DESCRIPTION
+        "The subtree of sysObjectID values. Each Spatium North Inc.
+         product or product role that answers SNMP identifies itself
+         with an OBJECT IDENTIFIER registered below this node."
+    ::= { spatium 1 }
+
+spatiumDdiAppliance OBJECT-IDENTITY
+    STATUS current
+    DESCRIPTION
+        "sysObjectID of a SpatiumDDI OS appliance node that runs
+         several roles."
+    ::= { spatiumProducts 1 }
+
+spatiumDdiDnsNode OBJECT-IDENTITY
+    STATUS current
+    DESCRIPTION
+        "sysObjectID of a SpatiumDDI node that runs only the DNS
+         service role."
+    ::= { spatiumProducts 2 }
+
+spatiumDdiDhcpNode OBJECT-IDENTITY
+    STATUS current
+    DESCRIPTION
+        "sysObjectID of a SpatiumDDI node that runs only the DHCP
+         service role."
+    ::= { spatiumProducts 3 }
+
+spatiumDdiControlPlane OBJECT-IDENTITY
+    STATUS current
+    DESCRIPTION
+        "sysObjectID of a SpatiumDDI control-plane node."
+    ::= { spatiumProducts 4 }
+
+spatiumMibs OBJECT-IDENTITY
+    STATUS current
+    DESCRIPTION
+        "The subtree under which every Spatium North Inc. product MIB
+         module registers its MODULE-IDENTITY."
+    ::= { spatium 2 }
+
+spatiumAgentCapabilities OBJECT-IDENTITY
+    STATUS current
+    DESCRIPTION
+        "The subtree of AGENT-CAPABILITIES statements."
+    ::= { spatium 3 }
+
+spatiumExperimental OBJECT-IDENTITY
+    STATUS current
+    DESCRIPTION
+        "The subtree for experimental objects. Nothing registered
+         here is stable, and nothing is ever promoted by
+         renumbering: a stable object is registered afresh under
+         spatiumMibs."
+    ::= { spatium 4 }
+
+END

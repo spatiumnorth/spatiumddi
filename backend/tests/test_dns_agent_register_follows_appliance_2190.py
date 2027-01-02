@@ -34,6 +34,7 @@ from tests.test_dns_server_group_move import (
     _auth,
     _fleet_appliance,
     _group,
+    _old_engine_quiet,
     _roles_url,
     _superadmin,
 )
@@ -73,6 +74,7 @@ async def _bind9_in_a_then_save_powerdns_in_b(
     db.expire_all()
     app_row = await db.get(Appliance, app_id)
     assert app_row is not None and app_row.assigned_dns_group_id == b_id
+    await _old_engine_quiet(db)
     return app_id, a_id, b_id, uuid.UUID(row_id)
 
 

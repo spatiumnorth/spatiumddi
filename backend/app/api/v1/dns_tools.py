@@ -30,7 +30,7 @@ from app.core.permissions import require_route_types
 from app.db import get_db
 from app.services.api_token_scopes import token_write
 from app.services.dns.simulate import Simulation, SimulationError, simulate_query
-from app.services.nettools.schemas import assert_target_allowed
+from app.services.nettools.schemas import assert_resolver_ip
 
 # Route templates relative to the ``/dns`` mount, as the DNS router's map.
 _DNS_TOOLS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
@@ -64,6 +64,8 @@ DEFAULT_RESOLVERS: list[dict[str, str]] = [
 # an ad-hoc query tool aren't asking for OPENPGPKEY.
 _VALID_RECORD_TYPES: frozenset[str] = frozenset(
     {"A", "AAAA", "CNAME", "MX", "TXT", "NS", "SOA", "PTR", "SRV", "CAA", "TLSA"}
+    # The rest of what the record form offers (#6560).
+    | {"SSHFP", "NAPTR", "LOC", "SVCB", "HTTPS", "DNAME"}
 )
 
 
@@ -105,7 +107,7 @@ class PropagationCheckRequest(BaseModel):
         """
         if v is None:
             return v
-        return [assert_target_allowed(entry.strip()) for entry in v]
+        return [assert_resolver_ip(entry.strip()) for entry in v]
 
     @field_validator("record_type")
     @classmethod
@@ -121,7 +123,8 @@ class PropagationCheckRequest(BaseModel):
 class ResolverResult(BaseModel):
     resolver: str  # e.g. "1.1.1.1" — the IP that was queried
     name: str | None = None  # display name from the curated list, if known
-    status: str  # "ok" | "nxdomain" | "timeout" | "error"
+    # "nodata": the name exists and has no record of the asked type (#6560).
+    status: str  # "ok" | "nodata" | "nxdomain" | "timeout" | "error"
     rtt_ms: float | None = None
     answers: list[str] = []  # rendered RDATA strings
     error: str | None = None
@@ -160,7 +163,7 @@ async def _query_one(
             return ResolverResult(
                 resolver=resolver_ip,
                 name=display_name,
-                status="nxdomain",
+                status="nodata",
                 rtt_ms=rtt_ms,
                 answers=[],
             )
@@ -208,7 +211,6 @@ async def _query_one(
 
 
 @router.post("/propagation-check", response_model=PropagationCheckResult)
-@honours_token_binding
 @token_write("Sends DNS queries to public resolvers (outbound)")
 async def propagation_check(
     body: PropagationCheckRequest, current_user: CurrentUser
@@ -217,8 +219,11 @@ async def propagation_check(
 
     Surfaces propagation drift after a record edit — Cloudflare and
     Google often serve different versions during the TTL window after
-    a change. Returns per-resolver status (ok / nxdomain / timeout /
-    error), RTT, and the answer RDATA. All queries fire in parallel.
+    a change. Returns per-resolver status (ok / nodata / nxdomain /
+    timeout / error), RTT, and the answer RDATA. All queries fire in parallel.
+
+    A token bound to subnets or zones is refused: the name and the resolvers
+    are the caller's to choose, so the answer cannot be held to the binding.
     """
     # Resolve which resolver list to query. When the operator passes an
     # explicit list, we honour it; otherwise default to the curated set.
