@@ -286,6 +286,63 @@ def test_a_merge_named_refuses_holds_the_zone_back_on_named_copy(
     )
 
 
+CROWD = "".join(f"many.dyn.test.\t600 IN A\t10.9.9.{n}\n" for n in range(1, 4))
+
+
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.parametrize("old_limit", [None, 5])
+def test_carried_records_over_a_lowered_limit_hold_the_zone_under_the_old_one(
+    driver: Bind9Driver,
+    monkeypatch: pytest.MonkeyPatch,
+    old_limit: int | None,
+    running: bool,
+) -> None:
+    """named-checkzone does not apply max-records-per-type (#3582), so the
+    records only named holds are counted too. The zone keeps named's copy and
+    the limit it loaded under: under the new one named would refuse the thaw
+    and leave the zone frozen, then not serve it after its next start."""
+
+    def bundle(limit: int | None) -> dict[str, Any]:
+        out = _bundle([("www", "A", "192.0.2.1")])
+        if limit is not None:
+            out["zones"][0]["max_records_per_type"] = limit
+        return out
+
+    driver.render(bundle(old_limit))
+    live = driver.state_dir / "rendered"
+    (driver.state_dir / "rendered.new").rename(live)
+    live_file = live / "zones" / f"{ZONE}.db"
+    conf = live / "named.conf"
+    before = conf.read_text()
+    live_file.write_text(NAMED_DUMP)
+    named = Named(state=NAMED_STATE + CROWD)
+    named.live = live_file
+    monkeypatch.setattr(bind9.subprocess, "run", named)
+    if running:
+        monkeypatch.setattr(driver, "daemon_running", lambda: True)
+        monkeypatch.setattr(driver, "_sync_logging_runtime", lambda base: None)
+    else:
+        _boot(driver, monkeypatch)
+
+    for _ in range(2):  # held, and said, on every apply until it is put right
+        driver.render(bundle(2))
+        driver.validate()
+        driver.swap_and_reload()
+        (held,) = driver.held_back
+        assert (held.zone, held.served) == (ZONE, True)
+        assert "many.dyn.test. holds 3 A records" in held.reason
+        assert "keeps the old setting" in held.reason
+        assert "many.dyn.test.\t600 IN A\t10.9.9.3" in live_file.read_text()
+        assert conf.read_text() == before
+
+    driver.render(bundle(3))
+    driver.validate()
+    driver.swap_and_reload()
+    assert driver.held_back == ()
+    assert "max-records-per-type 3; };" in conf.read_text()
+    assert "many.dyn.test. 600 IN A 10.9.9.3" in live_file.read_text()
+
+
 def test_a_start_keeps_named_serial_when_the_merge_is_what_named_served(
     driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -6,7 +6,7 @@ from it, so the bundle, the agent and the ETag see no new field. Every existing
 class gets NULL, which reads as "hand-written expression": nothing is rewritten.
 
 Revision ID: e5a1c8d27f43
-Revises: a4c7e1b92d63
+Revises: d5b2c7e41a96
 Create Date: 2026-11-21 10:00:00.000000
 """
 
@@ -15,7 +15,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision = "e5a1c8d27f43"
-down_revision = "a4c7e1b92d63"
+down_revision = "d5b2c7e41a96"
 branch_labels = None
 depends_on = None
 
