@@ -937,6 +937,28 @@ Import behavior:
 - **What each format holds with "Include IP addresses" ticked (#2420):** JSON and XLSX carry the subnet metadata *and* the address list (XLSX as separate sheets); PDF keeps its subnet table and appends the addresses. **CSV is the address list only** (`subnet,address,status,hostname,fqdn,mac_address,duid,description,icon,tags,last_seen_at` + custom fields), the shape the address importer reads, so it round-trips. For subnet metadata in CSV, download it with the box unticked. The CSV follows the box, not whether the scope happens to hold addresses
 - **The address importer reads `fqdn` (#5671).** On a row the import *creates*, an `fqdn` of `<hostname>.<zone>` puts the address in that zone when it is the subnet's primary or one of its additional zones (the longest-suffix question never arises: the zone is whatever follows the row's own hostname; case and a trailing dot are ignored), so an address exported from an additional zone returns to it. A zone the subnet does not offer is a per-row preview error and a commit refusal. A blank cell, a file without the column, or an `fqdn` that is not `<hostname>.<zone>` leaves the zone to the subnet. A row that already exists keeps its zone, including under the overwrite strategy; use Edit IP to move it. JSON and XLSX read the column the same way as CSV
 
+### Ansible inventory (#67)
+
+`GET /api/v1/ansible/inventory` answers IPAM as an Ansible dynamic inventory:
+the `--list` document with `_meta.hostvars`, and groups by space, block, subnet,
+tag and custom field. It needs read on `ip_address`. `?status=` keeps the
+addresses with one status, and names are given among those. `?host=` answers
+the variables of one host.
+
+- **Hosts only.** The network and broadcast addresses that IPAM adds to a
+  subnet are not listed. Every other address is, whatever its status.
+- **What a host is called (#6680).** Its hostname. When another address has
+  that name already, its IP address. When a host in another IP space is called
+  by that address, the address and the name of its own space:
+  `10.0.0.5_Branch_2`, or `2001-db8--5_Branch_2` for IPv6, as `--limit` would
+  end the name at a colon. If that is taken too, the id of the address follows.
+- **The address that was created first has the first choice.** So a new host
+  takes no name away, and an edit moves none unless it changes the hostname or
+  gives the address up.
+- **An address that is given up has the last choice:** one that is deleted (an
+  orphan, §14.8), deprecated or available. It keeps its hostname in IPAM, so
+  when a host has moved, its new address gets the name.
+
 ### DNS Zone Import / Export
 
 - **Import**: RFC 1035 zone file format → creates zone + all records in IPAM + pushes to DNS server
