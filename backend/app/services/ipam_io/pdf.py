@@ -53,6 +53,7 @@ from reportlab.platypus import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.content_disposition import slugify_filename_part
+from app.core.line_text import clip, one_line
 from app.services.custom_field_text import custom_field_text
 from app.services.ipam.utilization import utilization_percent
 
@@ -167,15 +168,16 @@ def _num(value: Any) -> str:
 def _cell(value: Any, limit: int = 40) -> str:
     """Truncate for a fixed-width column. Table cells are plain strings
     rather than Paragraphs so long values clip predictably instead of
-    reflowing a row to three lines and pushing the grid off the page.
+    reflowing a row to three lines and pushing the grid off the page. Line
+    breaks are folded first: the limit counts characters, and a cell with
+    enough lines fits no page, which failed the whole export.
 
     Plain strings also mean no XML escaping is needed here — only
     ``Paragraph`` parses markup. See :func:`_para`.
     """
     if value is None or value == "":
         return "—"
-    s = custom_field_text(value)
-    return s if len(s) <= limit else s[: limit - 1] + "…"
+    return clip(one_line(custom_field_text(value)), limit)
 
 
 def _para(text: str, style: Any) -> Paragraph:

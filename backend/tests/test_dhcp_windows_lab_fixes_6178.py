@@ -642,3 +642,19 @@ async def test_the_periodic_sync_records_the_entries_and_the_copilot_lists_them(
         ("spatiumddi", "02:00:00:00:00:01"),
         ("added_on_server", "0a:00:00:00:00:99"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_deny_change_carries_the_windows_error_id(driver, monkeypatch) -> None:
+    """#6658 — the id holds the Win32 code, as "WIN32 5" for missing rights."""
+    read = base64.b64encode(json.dumps({"enabled": True, "entries": []}).encode()).decode()
+    changed = json.dumps({"added": 1, "removed": 0, "errors": []})
+    ran: list[str] = []
+
+    def answer(server: Any, creds: Any, script: str, **_kw: Any) -> str:
+        ran.append(script)
+        return read if len(ran) == 1 else changed
+
+    monkeypatch.setattr(windows, "_run_ps", answer)
+    await driver.sync_mac_blocks(_SERVER, desired=[_block(1)])
+    assert '$why = "$($_.Exception.Message) ($($_.FullyQualifiedErrorId))"' in ran[-1]

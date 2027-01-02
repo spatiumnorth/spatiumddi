@@ -14,7 +14,13 @@ from sqlalchemy import func, or_, select
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.api.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE, MAX_PAGE_SIZE, Page, paginate
-from app.api.v1._common import WinRMSettings, winrm_settings_from_blob
+from app.api.v1._common import (
+    WinRMSettings,
+    readable_credentials,
+    stored_credentials_or_422,
+    unreadable_credentials,
+    winrm_settings_from_blob,
+)
 from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp._leases import LeaseResponse, apply_lease_filters, enrich_leases
 from app.core.agent_wake import (
@@ -41,7 +47,7 @@ from app.core.stored_secret_guard import (
 )
 from app.core.update_nulls import changed_keys, snapshot
 from app.drivers._winrm import validate_transport, winrm_settings_diff
-from app.drivers.dhcp import is_agentless, is_cloud, is_read_only
+from app.drivers.dhcp import enforces_mac_blocks, is_agentless, is_cloud, is_read_only
 from app.drivers.dhcp.base import MACBlockDef, MACSyncError
 from app.drivers.dhcp.fortigate import test_fortigate_credentials
 from app.drivers.dhcp.registry import _DRIVERS as _DHCP_DRIVERS
@@ -51,6 +57,7 @@ from app.models.audit import AuditLog
 from app.models.dhcp import DHCPConfigOp, DHCPLease, DHCPMACBlock, DHCPScope, DHCPServer
 from app.models.ipam import Subnet
 from app.models.metrics import DHCPMetricSample
+from app.services import service_loss
 from app.services.agents.container_oom import daemon_reported_by
 from app.services.agents.daemon_state import is_not_serving
 from app.services.agents.instance_ownership import duplicate_active as duplicate_agent_active
@@ -74,7 +81,13 @@ from app.services.dhcp.deny_filter import (
     other_entries_warning,
     try_lock_deny_sync,
 )
-from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
+from app.services.dhcp.mac_block_support import has_active_mac_blocks, not_enforced_text
+from app.services.dhcp.option_spelling import (
+    group_drivers,
+    scopes_losing_raw_options,
+    spelling_for_drivers,
+)
+from app.services.dhcp.option_validation import RAW_CODES_NONE, RAW_CODES_WINDOWS
 from app.services.dhcp.pull_leases import pull_leases_from_server
 from app.services.dhcp.server_removal import groups_left, mark_removing, start_removals
 from app.services.dhcp.stats import (
@@ -192,6 +205,9 @@ class ServerUpdate(BaseModel):
     port: int | None = None
     roles: list[str] | None = None
     server_group_id: uuid.UUID | None = None
+    # #7379 — accept that the change leaves a server group with active scopes
+    # without a working Kea server; without it such a change is a 409.
+    acknowledge_service_loss: bool = False
     ha_peer_url: str | None = None
     status: str | None = None
     # Pass a full ``WindowsCredentialsInput`` to replace creds; ``null``
@@ -263,6 +279,12 @@ class ServerResponse(BaseModel):
     config_pushed_at: datetime | None
     has_credentials: bool
     is_agentless: bool
+    enforces_mac_blocks: bool = Field(
+        description=(
+            "False when the group's MAC blocks are never sent to this server (FortiGate): "
+            "a blocked device can still get a lease from it."
+        ),
+    )
     # The name predates per-object writes (#6201). Kept, with its value, for
     # the clients that read it.
     is_read_only: bool = Field(
@@ -406,6 +428,7 @@ class ServerResponse(BaseModel):
             config_pushed_at=s.config_pushed_at,
             has_credentials=bool(s.credentials_encrypted),
             is_agentless=agentless,
+            enforces_mac_blocks=enforces_mac_blocks(s.driver),
             is_read_only=is_read_only(s.driver),
             vdom=vdom,
             verify_tls=verify_tls,
@@ -590,6 +613,20 @@ async def _assert_group_options_servable(
     affected = await scopes_losing_raw_options(db, group_id, drivers | {driver})
     if not affected:
         return
+    # #7398 — a re-key before the server is in is refused (the group still
+    # reads the other spelling), so the advice is remove, add, set again.
+    spelling = spelling_for_drivers(drivers | {driver})
+    if spelling == RAW_CODES_NONE:
+        advice = (
+            "No raw spelling reaches every server of such a group: note the values and "
+            "remove those options, or use a named option."
+        )
+    else:
+        again = "opt-NN" if spelling == RAW_CODES_WINDOWS else "code:NN"
+        advice = (
+            "Note the values and remove those options, add the server, then set them "
+            f"again as {again} (a named option can also be used, where there is one)."
+        )
     listed = "; ".join(f"{label}: {', '.join(keys)}" for label, keys in affected[:5])
     more = f" (and {len(affected) - 5} more)" if len(affected) > 5 else ""
     raise HTTPException(
@@ -597,8 +634,7 @@ async def _assert_group_options_servable(
         detail=(
             f"A {driver} server in this group would not serve raw options already set "
             f"on {len(affected)} scope(s): {listed}{more}. Windows reads opt-NN and drops "
-            "code:NN, Kea and FortiGate the reverse. Re-key or remove those options "
-            "first, or use a named option."
+            f"code:NN, Kea and FortiGate the reverse. {advice}"
         ),
     )
 
@@ -774,6 +810,11 @@ def _queue_first_health_check(server_id: uuid.UUID) -> None:
         logger.warning("dhcp_first_health_check_not_queued", server_id=str(server_id))
 
 
+# The FortiGate settings the edit dialog fills in, and sends, when the stored
+# ones cannot be read.
+_FORTIGATE_UNREADABLE_FORM: dict[str, Any] = {"vdom": "root", "verify_tls": True}
+
+
 def _require_secret_for_blob_change(server: DHCPServer, body: Any) -> None:
     """422 when an edit keeps the stored WinRM password or FortiGate token but
     moves the WinRM port or checks the connection less strictly."""
@@ -789,7 +830,7 @@ def _require_secret_for_blob_change(server: DHCPServer, body: Any) -> None:
     try:
         stored = decrypt_dict(server.credentials_encrypted)
     except ValueError:
-        return  # nothing readable is kept; the merge below reports it
+        return  # nothing readable is kept; the merge below asks for the whole set
     if isinstance(windows, WindowsCredentialsInput):
         require_secret_for_weaker_tls(
             stored,
@@ -842,7 +883,8 @@ async def update_server(
     old_ha_peer_url = s.ha_peer_url
 
     changes = body.model_dump(
-        exclude_none=True, exclude={"windows_credentials", "cloud_credentials"}
+        exclude_none=True,
+        exclude={"windows_credentials", "cloud_credentials", "acknowledge_service_loss"},
     )
     # #1458 — ``exclude_none`` treats an explicit ``null`` like an absent
     # key, so a server could be moved to another group but never taken out
@@ -908,6 +950,10 @@ async def update_server(
         # A delete marks the server under that lock: it did not get in between.
         await db.refresh(s, ["removing_at", "removing_name"])
         _refuse_removing(s)
+        # #7379 — judged on the row as it still is, in the group it leaves.
+        if not body.acknowledge_service_loss:
+            if losses := await service_loss.dhcp_losses(db, [s]):
+                raise service_loss.refusal(losses)
     before = snapshot(s, changes)
     for k, v in changes.items():
         setattr(s, k, v)
@@ -963,21 +1009,21 @@ async def update_server(
             if not patch:
                 # Empty WindowsCredentialsInput — treat as no-op.
                 pass
-            elif s.credentials_encrypted:
-                from app.core.crypto import decrypt_dict  # noqa: PLC0415
-
+            elif (existing := readable_credentials(s.credentials_encrypted)) is not None:
                 # Merge: a key the request does not carry keeps its stored
                 # value, so an edit that omits the TLS settings never resets
                 # them to the create defaults.
-                existing = decrypt_dict(s.credentials_encrypted)
                 before_creds = dict(existing)
                 existing.update(patch)
                 s.credentials_encrypted = encrypt_dict(existing)
                 changes["windows_credentials_updated"] = sorted(patch.keys())
                 winrm_diff = winrm_settings_diff(before_creds, existing)
             else:
-                # No stored creds — require a full username/password on first set.
+                # Nothing stored, or nothing that can be read (#7296): what
+                # was typed is the whole set.
                 if not patch.get("username") or not patch.get("password"):
+                    if s.credentials_encrypted:
+                        raise unreadable_credentials("both the user name and the password")
                     raise HTTPException(
                         status_code=400,
                         detail=(
@@ -1004,26 +1050,32 @@ async def update_server(
             changes["cloud_credentials_cleared"] = True
         else:
             patch = {k: v for k, v in body.cloud_credentials.items() if v is not None}
-            if s.credentials_encrypted:
-                from app.core.crypto import decrypt_dict  # noqa: PLC0415
-
-                existing = decrypt_dict(s.credentials_encrypted)
+            existing = readable_credentials(s.credentials_encrypted)
+            if existing is not None:
                 existing.update(patch)
                 s.credentials_encrypted = encrypt_dict(existing)
                 changes["cloud_credentials_updated"] = sorted(patch.keys())
-            else:
-                if not patch.get("api_token"):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="First-time cloud credentials require an 'api_token'.",
-                    )
+            elif patch.get("api_token"):
                 patch.setdefault("vdom", "root")
                 patch.setdefault("verify_tls", True)
                 s.credentials_encrypted = encrypt_dict(patch)
                 changes["cloud_credentials_set"] = True
+            elif not s.credentials_encrypted:
+                raise HTTPException(
+                    status_code=400,
+                    detail="First-time cloud credentials require an 'api_token'.",
+                )
+            elif any(_FORTIGATE_UNREADABLE_FORM.get(k) != v for k, v in patch.items()):
+                raise unreadable_credentials("the API token")
+            # Else: what the edit dialog sends with every save when it cannot
+            # read the settings; the stored blob stays as it is (#7296).
 
     audit_payload = body.model_dump(
-        mode="json", exclude_none=True, exclude={"windows_credentials", "cloud_credentials"}
+        mode="json",
+        exclude_none=True,
+        exclude={"windows_credentials", "cloud_credentials"}
+        # Audited only when it was said.
+        | ({"acknowledge_service_loss"} if not body.acknowledge_service_loss else set()),
     )
     if clear_group:
         audit_payload["server_group_id"] = None
@@ -1169,7 +1221,6 @@ async def sync_server(
             ),
         )
     bundle = await build_config_bundle(db, s)
-    s.config_etag = bundle.etag
     existing = await db.execute(
         select(DHCPConfigOp).where(
             DHCPConfigOp.server_id == s.id,
@@ -1200,6 +1251,9 @@ async def sync_server(
         resource_display=s.name,
         new_value={"etag": bundle.etag, "op_id": str(op.id)},
     )
+    # #6480 — set after the last query, so the commit's flush takes the
+    # audit-chain lock before this server's row (``lock_order``).
+    s.config_etag = bundle.etag
     await db.commit()
     return ServerSyncResponse(status="queued", op_id=op.id, etag=bundle.etag)
 
@@ -1216,8 +1270,6 @@ async def test_windows_credentials_endpoint(
       * **Post-save** (existing server) — pass ``server_id`` only;
         stored Fernet-encrypted credentials are decrypted and used.
     """
-    from app.core.crypto import decrypt_dict  # noqa: PLC0415
-
     if body.credentials is not None:
         host = body.host
         creds = body.credentials.model_dump(exclude_none=True)
@@ -1237,7 +1289,9 @@ async def test_windows_credentials_endpoint(
                     status_code=400,
                     detail="Server has no stored credentials to merge against",
                 )
-            existing = decrypt_dict(s.credentials_encrypted)
+            existing = stored_credentials_or_422(
+                s.credentials_encrypted, "the user name and the password"
+            )
             require_secret_for_changed_connection(
                 SimpleNamespace(
                     **{
@@ -1269,7 +1323,7 @@ async def test_windows_credentials_endpoint(
             raise HTTPException(status_code=404, detail="Server not found")
         if not s.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
-        creds = decrypt_dict(s.credentials_encrypted)
+        creds = stored_credentials_or_422(s.credentials_encrypted, "the user name and the password")
         require_secret_for_changed_connection(
             s,
             {"host": body.host},
@@ -1315,7 +1369,7 @@ async def test_fortigate_credentials_endpoint(
                     status_code=400,
                     detail="Server has no stored credentials to merge against",
                 )
-            existing = decrypt_dict(s.credentials_encrypted)
+            existing = stored_credentials_or_422(s.credentials_encrypted, "the API token")
             require_secret_for_changed_connection(
                 SimpleNamespace(
                     **{**VERIFY_TLS_DEFAULTS, **existing, "host": s.host, "port": s.port}
@@ -1350,7 +1404,7 @@ async def test_fortigate_credentials_endpoint(
             raise HTTPException(status_code=404, detail="Server not found")
         if not s.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
-        creds = decrypt_dict(s.credentials_encrypted)
+        creds = stored_credentials_or_422(s.credentials_encrypted, "the API token")
         require_secret_for_changed_connection(
             s,
             {"host": body.host, "port": body.port},
@@ -1513,6 +1567,14 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
     # lock and subnet / block row locks until commit, and the MAC-block
     # reconcile that follows is another WinRM call (#3345, #3354).
     result = await pull_leases_from_server(db, s, apply=True, recount=False)
+    if result.server_written:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "SpatiumDDI was writing to this server while it was being read, so nothing "
+                "was changed; run Sync again once the save is done."
+            ),
+        )
     if result.busy:
         # #2262 — the scheduled pull (or another Sync) is reconciling this
         # server right now; two at once used to insert the same lease twice.
@@ -1520,6 +1582,11 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             status_code=409,
             detail="A lease pull for this server is already running; try again shortly.",
         )
+
+    # #6208 — commit before the next call to the server: the pull holds its
+    # addresses, reservations and zones, and a delete beside it would wait out
+    # the WinRM round trip for them. The recount below takes a second commit.
+    await db.commit()
 
     # Reconcile the server's MAC deny-filter list against the group's
     # active blocks while we're already holding the WinRM session up.
@@ -1530,7 +1597,11 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
     mac_removed = 0
     # #6281 — one deny-list sync per server at a time, locked before the
     # blocks are read. The lock lasts until this request commits.
-    sync_mac = s.server_group_id is not None
+    sync_mac = s.server_group_id is not None and enforces_mac_blocks(s.driver)
+    if s.server_group_id is not None and not enforces_mac_blocks(s.driver):
+        # #7468 — nothing is sent; say so when there is a block to enforce.
+        if await has_active_mac_blocks(db, s.server_group_id):
+            result.warnings.append(not_enforced_text([s.name]))
     if sync_mac and not await try_lock_deny_sync(db, s.id):
         result.warnings.append(
             f"{s.name}: a MAC block sync is already running, so this Sync left the Deny list to it."

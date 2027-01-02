@@ -11,7 +11,7 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import delete
+from sqlalchemy import delete, insert, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSRecord, DNSZone
@@ -195,3 +195,27 @@ async def test_the_reason_names_a_record_in_a_zone_the_address_no_longer_lists(
     (blocked,) = (await _preview(client, headers, sid))["blocked"]
 
     assert blocked["published_name"] == f"held.{one.name[:-1]}", blocked
+
+
+@pytest.mark.asyncio
+async def test_the_reason_names_the_old_name_whichever_record_is_read_first(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#7540 — the query has no order; the new name in the additional zone is
+    not the one that waits for the CNAME."""
+    headers, sid, zone, ip_id, _scope, _before = await _held(client, db_session)
+    await _import(client, headers, sid, f"{ADDR},held\n")
+    other = await _zone(db_session, zone)
+    await _put(client, headers, ip_id, extra_zone_ids=[str(other.id)], force=True)
+    assert await _in_zones(db_session, ip_id) == {("cam-12", zone.id), ("held", other.id)}
+
+    for name in ("cam-12", "held"):
+        # A row that is taken out and put in again is read last.
+        where = (DNSRecord.ip_address_id == uuid.UUID(ip_id), DNSRecord.name == name)
+        table = DNSRecord.__table__
+        row = dict((await db_session.execute(select(table).where(*where))).mappings().one())
+        await db_session.execute(delete(DNSRecord).where(*where))
+        await db_session.execute(insert(table).values(**row))
+        await db_session.commit()
+        (blocked,) = (await _preview(client, headers, sid))["blocked"]
+        assert blocked["published_name"] == _fqdn("cam-12", zone)[:-1], name

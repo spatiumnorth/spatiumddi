@@ -76,7 +76,8 @@ function PermissionEditor({
         <button
           onClick={add}
           type="button"
-          className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-muted"
+          // The list around it fades a read-only role already (#7299).
+          className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-muted disabled:opacity-100"
         >
           <Plus className="h-3 w-3" /> Add row
         </button>
@@ -120,7 +121,7 @@ function PermissionEditor({
           <button
             onClick={() => remove(idx)}
             type="button"
-            className="flex h-full items-center justify-center rounded p-1 text-muted-foreground hover:text-destructive"
+            className="flex h-full items-center justify-center rounded p-1 text-muted-foreground hover:text-destructive disabled:opacity-100"
             title="Remove row"
           >
             <Trash2 className="h-3.5 w-3.5" />

@@ -4,7 +4,8 @@ An IPAM address and its DHCP reservation are kept in step when either is saved,
 so a pair that is already out of step is settled by the next save, even one
 that changes only a description. These sentences say what that was: they go
 into the save's answer whenever a value on the other side changed that the
-caller did not ask to change.
+caller did not ask to change. A reservation the save removed is named either
+way (#7396).
 
 Values (MAC, host name, ...) are named only to a caller who may read the other
 object; anyone else is told which fields changed, not what they held. An
@@ -199,19 +200,16 @@ def reservation_removed(
     user: User | None,
     st: Any,
     now: AddressState,
-    was: AddressState | None,
     *,
     in_trash: bool = False,
-) -> str | None:
+) -> str:
     """An address save removed its reservation.
 
-    Silent when the address *was* a reservation before this request: the caller
-    ended it (changed its status, or cleared its MAC / DUID). Otherwise the
-    address was already out of step and this save settled it. A mirrored row a
-    sync rewrote keeps its reservation instead (#6934).
+    Said also when the caller ended it (changed the status, or cleared the MAC /
+    DUID): the reservation does not go to the Trash, so the answer names what
+    went (#7396). A mirrored row a sync rewrote keeps its reservation instead
+    (#6934).
     """
-    if was is not None and was.is_reservation:
-        return None
     where = ", which is in the Trash," if in_trash else ""
     name = f"The DHCP reservation for {st.ip_address}{where}"
     held = ""

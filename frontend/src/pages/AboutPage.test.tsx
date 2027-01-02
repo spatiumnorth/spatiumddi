@@ -63,7 +63,6 @@ function renderAbout() {
 }
 
 beforeEach(() => {
-  vi.stubGlobal("__APP_VERSION__", "dev");
   versionGet.mockResolvedValue({
     version: "2026.10.27-1",
     appliance_mode: true,
@@ -72,7 +71,6 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   versionGet.mockReset();
   apiGet.mockReset();
@@ -94,6 +92,13 @@ describe("AboutPage (#2895)", () => {
         "2026.10.27-1",
       ),
     );
+  });
+
+  it("shows no version until the API has answered (#6561)", () => {
+    versionGet.mockReturnValue(new Promise(() => {}));
+    serve({ [NOTICE_PATH]: NOTICE });
+    renderAbout();
+    expect(screen.getByTestId("about-version").textContent).toBe("");
   });
 
   it("fetches through the authenticated client, at the absolute path", async () => {

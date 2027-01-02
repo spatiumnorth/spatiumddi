@@ -46,6 +46,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.dns import DNSServer
 from app.services.agents.config_apply import forget_stale_ok as config_forget_stale_ok
 from app.services.agents.daemon_state import forget_stale_ok as daemon_forget_stale_ok
+from app.services.agents.instance_ownership import forget_goodbye
 
 logger = structlog.get_logger(__name__)
 
@@ -216,6 +217,8 @@ async def claim_poll(
         return True
     owner = locked.agent_instance
     if owner is None or owner == instance:
+        if owner is None:
+            forget_goodbye(locked)  # #7429 — a process is here again
         locked.agent_instance = instance
         locked.agent_instance_seen_at = now
         await db.commit()
@@ -247,6 +250,7 @@ async def claim_poll(
     # (``agent_heartbeat``); the poll is the fallback for an agent without it.
     config_forget_stale_ok(locked)
     daemon_forget_stale_ok(locked)
+    forget_goodbye(locked)  # #7429 — a process is here again
     await db.commit()
     logger.info(
         "dns_agent_instance_took_over",

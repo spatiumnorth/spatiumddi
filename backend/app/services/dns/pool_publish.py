@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.drivers.dns import AGENTLESS_DRIVERS, ttl_refusal
+from app.drivers.dns._cloud_base import TTL_NOT_SET
 from app.models.dns import DNSPool, DNSRecordOp, DNSServer
 from app.services.dns import record_ops
 
@@ -77,9 +78,41 @@ def _writes(op: DNSRecordOp, address: str) -> bool:
     return any(_address(str(v)) == address for v in values if v)
 
 
+def _ttl_only(error: str | None) -> bool:
+    """The provider took the values and refused their TTL (#7300)."""
+    return bool(error and error.startswith(TTL_NOT_SET))
+
+
+def _taken(op: DNSRecordOp, address: str) -> bool:
+    """Whether ``op`` put ``address`` at the provider."""
+    return (
+        op.op != "delete"
+        and (op.state == "applied" or _ttl_only(op.last_error))
+        and _writes(op, address)
+    )
+
+
+def _still_there(ops: Sequence[DNSRecordOp], address: str) -> bool:
+    """Whether the provider took ``address`` and no removal of it has gone
+    through since. A withdrawal can wait behind a refused write (#7294)."""
+    taken = [o for o in ops if _taken(o, address)]
+    if not taken:
+        return False
+    last = max(taken, key=lambda o: (o.created_at, o.seq or 0))
+    applied = {o.id for o in ops if o.state == "applied"}
+    # A removal went through itself, or in the send that superseded it.
+    return not any(
+        o.op == "delete"
+        and (o.id in applied or (o.state == "superseded" and o.superseded_by in applied))
+        and record_ops.queued_after(o.created_at, o.seq, last.created_at, last.seq)
+        and _writes(o, address)
+        for o in ops
+    )
+
+
 def _refusal_of(ops: Sequence[DNSRecordOp], address: str) -> str | None:
-    """The provider's words if it never took ``address``, from one server's ops
-    of one name and type."""
+    """The provider's words if it does not have ``address``, from one server's
+    ops of one name and type."""
     creates = [
         o
         for o in ops
@@ -92,16 +125,10 @@ def _refusal_of(ops: Sequence[DNSRecordOp], address: str) -> str | None:
     # ``applied``, or superseded with no error: it was sent, and taken.
     if latest.state == "applied" or not error or error == record_ops.REQUEUED_CHANGED_MEANWHILE:
         return None
-    # A later write that went through and carried the address: a new create, or
-    # the whole-set write of a TTL change.
-    for o in ops:
-        if (
-            o.state == "applied"
-            and o.op != "delete"
-            and record_ops.queued_after(o.created_at, o.seq, latest.created_at, latest.seq)
-            and _writes(o, address)
-        ):
-            return None
+    # Taken before, or by a later write (a new create, or the whole-set write of
+    # a TTL change), and not removed since.
+    if _still_there(ops, address):
+        return None
     return error
 
 
@@ -149,8 +176,22 @@ async def member_publish_errors(db: AsyncSession, pools: Sequence[DNSPool]) -> d
             # Out of rotation anyway: an old refusal says nothing about it now.
             if not (pool.enabled and member.enabled and member.last_check_state == "healthy"):
                 continue
-            for server_id, ops in per_server.items():
-                error = _refusal_of(ops, _address(member.address))
+            address = _address(member.address)
+            for server in servers.values():
+                if server.group_id != pool.group_id:
+                    continue
+                ops = per_server.get(server.id, [])
+                error = _refusal_of(ops, address)
+                # A server that joined after the member was made got it from
+                # no health check: Sync with Servers sends it, leaves no op, and
+                # a refused TTL refuses the whole record (#7300).
+                if (
+                    error is None
+                    and server.is_enabled
+                    and server.created_at > member.created_at
+                    and not any(_taken(o, address) for o in ops)
+                ):
+                    error = ttl_refusal(server.driver, pool.ttl, can_be_empty=False)
                 if error is not None:
-                    out[member.id] = f"{servers[server_id].name}: {error}"
+                    out[member.id] = f"{server.name}: {error}"
     return out

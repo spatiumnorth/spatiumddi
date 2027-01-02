@@ -47,6 +47,7 @@ import {
 } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
 import { pollUnlessRefused } from "@/lib/refusal";
+import { formatStatusCodes, parseStatusCodes } from "@/lib/statusCodes";
 
 /**
  * Pools view — manages health-checked A / AAAA pools for one zone.
@@ -244,13 +245,7 @@ function PoolCard({
     },
     { healthy: 0, unhealthy: 0, unknown: 0 } as Record<string, number>,
   );
-  const live = pool.members.filter(
-    (m) =>
-      m.enabled &&
-      m.last_check_state === "healthy" &&
-      !m.family_mismatch &&
-      !m.publish_error,
-  ).length;
+  const live = pool.members.filter(isLive).length;
   return (
     <div className="rounded-md border bg-card">
       <div className="flex items-start justify-between border-b px-4 py-2.5">
@@ -350,6 +345,16 @@ function PoolCard({
         </div>
       </div>
     </div>
+  );
+}
+
+// In the DNS: what the pool card counts and Delete Pool says it publishes.
+function isLive(m: DNSPoolMember): boolean {
+  return (
+    m.enabled &&
+    m.last_check_state === "healthy" &&
+    !m.family_mismatch &&
+    !m.publish_error
   );
 }
 
@@ -548,7 +553,9 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
   const [hcMethod, setHcMethod] = useState(pool?.hc_method ?? "GET");
   const [hcVerifyTls, setHcVerifyTls] = useState(pool?.hc_verify_tls ?? false);
   const [hcCodes, setHcCodes] = useState<string>(
-    (pool?.hc_expected_status_codes ?? DEFAULT_HC_STATUS_CODES).join(","),
+    formatStatusCodes(
+      pool?.hc_expected_status_codes ?? DEFAULT_HC_STATUS_CODES,
+    ),
   );
   const [hcInterval, setHcInterval] = useState(
     String(pool?.hc_interval_seconds ?? 30),
@@ -581,10 +588,10 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
 
   const mut = useMutation({
     mutationFn: async () => {
-      const codes = hcCodes
-        .split(/[,\s]+/)
-        .map((s) => parseInt(s, 10))
-        .filter((n) => !Number.isNaN(n) && n >= 100 && n <= 599);
+      // An HTTP(S) check refused unreadable text at submit (#6752); for the
+      // other types the box is hidden and the default below stands in.
+      const parsedCodes = parseStatusCodes(hcCodes);
+      const codes = "codes" in parsedCodes ? parsedCodes.codes : [];
       // #2086 — the ttl was checked at submit; this narrows it for the types.
       const ttl = parseTtlInput(ttlText, POOL_TTL_BOUNDS);
       if (typeof ttl !== "number") throw new Error("invalid pool TTL");
@@ -808,7 +815,11 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
             setError(`TTL ${parsed ?? "is required"}.`);
             return;
           }
+          const codesRead = parseStatusCodes(hcCodes);
           const hcError =
+            ((hcType === "http" || hcType === "https") && "error" in codesRead
+              ? codesRead.error
+              : null) ??
             (hcType === "tcp" && !hcPort
               ? "A TCP health check needs a target port."
               : null) ??
@@ -972,7 +983,7 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
                 </Field>
                 <Field
                   label="Expected status codes"
-                  hint="Comma-separated. Defaults to 2xx + common 3xx."
+                  hint="Comma-separated codes, ranges (200-299) or classes (2xx). Empty means 2xx + common 3xx."
                 >
                   <input
                     value={hcCodes}
@@ -1236,11 +1247,7 @@ export function ConfirmDelete({
           recordType: pool.record_type,
           poolEnabled: pool.enabled,
           memberCount: pool.members.length,
-          publishedCount: pool.enabled
-            ? pool.members.filter(
-                (m) => m.enabled && m.last_check_state === "healthy",
-              ).length
-            : 0,
+          publishedCount: pool.enabled ? pool.members.filter(isLive).length : 0,
         })}
       </p>
       <FormError className="mt-2 text-sm">{error}</FormError>

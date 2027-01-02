@@ -51,7 +51,8 @@ def verify_feed_token(feed: FirewallFeed, presented: str | None) -> bool:
         actual = decrypt_str(feed.token_encrypted)
     except ValueError:
         return False
-    return bool(actual) and hmac.compare_digest(actual, presented)
+    # Bytes: compare_digest raises on a str with non-ASCII characters (#6613).
+    return bool(actual) and hmac.compare_digest(actual.encode(), presented.encode())
 
 
 def _is_one_line(kind: str, value: str) -> bool:

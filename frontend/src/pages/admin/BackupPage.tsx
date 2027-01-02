@@ -31,6 +31,7 @@ import { stepUpBody } from "@/lib/stepup";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
 import { BackupTargetsSection } from "./BackupTargetsSection";
 import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
+import { AccessRestrictionNotice } from "./AccessRestrictionNotice";
 import { isSecretsExcluded } from "./secretsExcluded";
 import { FactoryResetSection } from "./FactoryResetSection";
 import { RestoreDrillsSection } from "./RestoreDrillsSection";
@@ -265,8 +266,8 @@ function CreateBackupCard() {
             re-enter integration / auth-provider creds and re-key appliances,
             and <strong>nobody can sign in after restoring it</strong> until a
             local password is reset by hand outside the console (see the
-            password-reset recipe in the troubleshooting guide; on the appliance
-            or Helm, run it inside the api container or pod).
+            recovery command in the troubleshooting guide, run inside the api
+            container or pod).
           </span>
         </label>
         {!excludeSecrets && (
@@ -482,6 +483,7 @@ function RestoreBackupCard() {
           </FormError>
         )}
         {preview && <ManifestPreview preview={preview} />}
+        <AccessRestrictionNotice preview={preview} />
         {secretsExcluded && (
           <SecretsExcludedNotice ack={lockoutAck} onAck={setLockoutAck} />
         )}
@@ -526,7 +528,7 @@ function RestoreBackupCard() {
             onChange={(e) => setPassphrase(e.target.value)}
             placeholder="The passphrase used at backup time"
             className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-            autoComplete="off"
+            autoComplete="new-password"
           />
         </Field>
 
@@ -582,10 +584,14 @@ function RestoreBackupCard() {
         </div>
 
         {outcome && <RestoreResultCard outcome={outcome} />}
-        {!outcome && lastRestore.data && (
+        {/* Not under a failed restore: its safety dump is another one, and
+            the error above names it (#7476). */}
+        {!outcome && !restoreMut.isError && lastRestore.data && (
           <RestoreResultCard
             outcome={lastRestore.data}
-            heading={`Last restore, ${new Date(lastRestore.data.performed_at).toLocaleString()}${
+            heading={`Last restore${
+              lastRestore.data.success ? "" : " failed"
+            }, ${new Date(lastRestore.data.performed_at).toLocaleString()}${
               lastRestore.data.performed_by
                 ? ` by ${lastRestore.data.performed_by}`
                 : ""
@@ -665,10 +671,17 @@ function RestoreResultCard({
   const warnings = outcome.warnings ?? [];
   return (
     <div className="space-y-2">
-      <div className="rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+      <div
+        role={outcome.success ? "status" : "alert"}
+        className={`rounded-md border px-3 py-2 text-xs ${
+          outcome.success
+            ? "border-emerald-500/30 bg-emerald-500/5 text-emerald-700 dark:text-emerald-300"
+            : "border-red-500/40 bg-red-500/5 text-red-700 dark:text-red-300"
+        }`}
+      >
         <div className="mb-1 font-medium">{heading}</div>
         <div className="space-y-0.5">
-          <div>Duration: {outcome.duration_ms} ms</div>
+          {outcome.success && <div>Duration: {outcome.duration_ms} ms</div>}
           {outcome.pre_restore_safety_path && (
             <div>
               Pre-restore safety dump:{" "}

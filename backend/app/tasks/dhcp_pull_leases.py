@@ -74,6 +74,7 @@ async def _run_pull() -> dict[str, Any]:
         read_wire_bounded,
         release_scan,
     )
+    from app.services.dhcp.windows_write_mark import read_write_mark  # noqa: PLC0415
     from app.services.ipam.utilization import (  # noqa: PLC0415
         recount_subnets_and_blocks,
     )
@@ -182,11 +183,15 @@ async def _run_pull() -> dict[str, Any]:
             # transactions, the recount and the DDNS wake stay serial. The
             # clock is the database's, taken before any read (#620).
             snapshot_at = (await db.execute(select(func.clock_timestamp()))).scalar_one()
+            # #7443 — what a write-through has done to each, before any read.
+            marks = {srv.id: await read_write_mark(db, srv.id) for srv in agentless_servers}
             await db.commit()  # #4776 — no transaction open across the reads
             sem = asyncio.Semaphore(_READ_CONCURRENCY)
             reads = await asyncio.gather(
                 *(
-                    read_wire_bounded(srv, snapshot_at, sem, claim_tokens, _READ_TIMEOUT_S)
+                    read_wire_bounded(
+                        srv, snapshot_at, sem, claim_tokens, _READ_TIMEOUT_S, marks[srv.id]
+                    )
                     for srv in agentless_servers
                 ),
                 return_exceptions=True,
@@ -228,7 +233,8 @@ async def _run_pull() -> dict[str, Any]:
                     continue
 
                 if result.busy:
-                    # The server was deleted or re-pointed while its reads ran.
+                    # The server was deleted or re-pointed while its reads ran,
+                    # or SpatiumDDI wrote to it meanwhile (#7443).
                     servers_busy += 1
                     await db.commit()
                     continue

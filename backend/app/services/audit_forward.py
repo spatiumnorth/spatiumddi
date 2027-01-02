@@ -45,7 +45,7 @@ import json
 import re
 import socket
 import ssl
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
@@ -696,7 +696,8 @@ def _change_request_sentence(payload: dict[str, Any], what: str, user: str) -> s
     requester = new.get("requested_by_name")
     by = f" (asked for by {requester})" if requester and requester != user else ""
     note = f" Reason: {new['note']}" if new.get("note") else ""
-    what = what.rstrip(".")
+    # A request about the approval controls says what it changes (#7250).
+    what = str(new.get("change") or what).rstrip(".")
     action = payload.get("action")
     if action == "requested":
         return f"{user} asks for: {what}. It waits for approval."
@@ -707,7 +708,13 @@ def _change_request_sentence(payload: dict[str, Any], what: str, user: str) -> s
     if action == "cancelled":
         return f"Withdrawn by {user}, not carried out: {what}{by}.{note}"
     if action == "executed":
-        if (new.get("result") or {}).get("idempotent"):
+        outcome = new.get("result") or {}
+        if outcome.get("not_made"):
+            return (
+                f"Approved by {user}, but the change was not made: {what}{by}."
+                f" Reason: {outcome['not_made']}."
+            )
+        if outcome.get("idempotent"):
             return f"Approved by {user}, nothing left to change: {what}{by}."
         return f"Carried out, approved by {user}: {what}{by}."
     if action == "failed":
@@ -716,6 +723,45 @@ def _change_request_sentence(payload: dict[str, Any], what: str, user: str) -> s
     if action == "expired":
         return f"Expired without a decision, not carried out: {what}{by}."
     return None
+
+
+# Chat cards are markup, and much of what goes into one is text somebody else
+# chose: a name typed at a refused sign-in, an object's name. Each value is
+# escaped for the card's format, so it shows as written. The plain formats
+# (generic webhook, syslog, mail) carry values as they are.
+
+# What opens markup in each format. A single underscore inside a word is left:
+# it emphasises nothing, and it is in half the resource types.
+_WORD_EDGE_UNDERSCORE = r"(?<![^\W_])_|_(?![^\W_])"
+_DISCORD_MARKUP = re.compile(rf"[\\`*~|\[\]<>#]|{_WORD_EDGE_UNDERSCORE}")
+_TEAMS_MARKUP = re.compile(rf"[\\`*\[\]]|{_WORD_EDGE_UNDERSCORE}")
+#: A digest is prose with its own emphasis and lists: only links and tags.
+_DIGEST_MARKUP = re.compile(r"[\\\[\]<>]")
+
+
+def _escape_slack(text: str) -> str:
+    """Slack's rule for text an app did not write: these three, as entities."""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _backslash(pattern: re.Pattern[str]) -> Callable[[str], str]:
+    return lambda text: pattern.sub(lambda m: "\\" + m.group(0), text)
+
+
+def _escaped_values(value: Any, escape: Callable[[str], str]) -> Any:
+    if isinstance(value, str):
+        return escape(value)
+    if isinstance(value, dict):
+        return {k: _escaped_values(v, escape) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_escaped_values(v, escape) for v in value]
+    return value
+
+
+def _card_lines(payload: dict[str, Any], markup: re.Pattern[str]) -> tuple[str, str]:
+    """``_payload_summary_lines`` for a Markdown card."""
+    pattern = _DIGEST_MARKUP if payload.get("kind") == "digest" else markup
+    return _payload_summary_lines(_escaped_values(payload, _backslash(pattern)))
 
 
 def _payload_summary_lines(payload: dict[str, Any]) -> tuple[str, str]:
@@ -766,7 +812,7 @@ def _truncate_with_ellipsis(text: str, limit: int) -> str:
 
 
 def _slack_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    title, body = _payload_summary_lines(payload)
+    title, body = _payload_summary_lines(_escaped_values(payload, _escape_slack))
     sev = _payload_severity(payload)
     icon = {
         "info": ":information_source:",
@@ -781,14 +827,19 @@ def _slack_payload(payload: dict[str, Any]) -> dict[str, Any]:
     # Truncate like the Discord flavor caps its fields.
     header = _truncate_with_ellipsis(f"{icon} *{title}*", _SLACK_TEXT_LIMIT)
     section_body = _truncate_with_ellipsis(body or "—", _SLACK_TEXT_LIMIT)
+    # ``verbatim``: plain words in a value stay words; the markup written here
+    # still works.
     return {
         "text": _truncate_with_ellipsis(f"{icon} *{title}*\n{body}", _SLACK_TEXT_LIMIT),
         "blocks": [
             {
                 "type": "section",
-                "text": {"type": "mrkdwn", "text": header},
+                "text": {"type": "mrkdwn", "text": header, "verbatim": True},
             },
-            {"type": "section", "text": {"type": "mrkdwn", "text": section_body}},
+            {
+                "type": "section",
+                "text": {"type": "mrkdwn", "text": section_body, "verbatim": True},
+            },
         ],
     }
 
@@ -824,7 +875,7 @@ def _teams_payload(payload: dict[str, Any]) -> dict[str, Any]:
     MessageCard has none: depending on the flow it is accepted with 202
     and never posted.
     """
-    title, body = _payload_summary_lines(payload)
+    title, body = _card_lines(payload, _TEAMS_MARKUP)
     sev = _payload_severity(payload)
     # Card text is Markdown, where a single newline is only a soft break.
     paragraphs = "\n\n".join(line for line in (body or "").splitlines() if line.strip())
@@ -861,7 +912,7 @@ def _teams_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _discord_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    title, body = _payload_summary_lines(payload)
+    title, body = _card_lines(payload, _DISCORD_MARKUP)
     sev = _payload_severity(payload)
     colour = _SEVERITY_COLOURS.get(sev, _SEVERITY_COLOURS["info"])
     return {
@@ -985,7 +1036,7 @@ async def _send_smtp(
     body: str,
     reply_to: str | None = None,
     ca_cert_pem: str | None = None,
-) -> None:
+) -> dict[str, tuple[int, bytes]]:
     """Send a single text email via stdlib ``smtplib`` in a thread.
 
     Async-friendly via ``asyncio.to_thread`` — alert volumes are low
@@ -998,13 +1049,17 @@ async def _send_smtp(
     Both TLS modes check the server's certificate and host name against the
     system CA store, or ``ca_cert_pem`` when set (``mail_tls_context``).
     A failed check raises :class:`MailCertificateError`.
+
+    Returns the recipients the server refused while it took the others, as
+    ``{address: (code, text)}`` (#7579). ``smtplib`` raises only when all are
+    refused.
     """
     if not to_addresses:
-        return
+        return {}
 
     import smtplib
 
-    def _sync_send() -> None:
+    def _sync_send() -> dict[str, tuple[int, bytes]]:
         msg = build_mail(from_address, to_addresses, subject, body, reply_to)
 
         context: ssl.SSLContext | None = None
@@ -1021,8 +1076,7 @@ async def _send_smtp(
             with smtplib.SMTP_SSL(host, port, timeout=10, context=context) as smtp:
                 if username and password:
                     smtp.login(username, password)
-                smtp.send_message(msg)
-            return
+                return smtp.send_message(msg) or {}
 
         with smtplib.SMTP(host, port, timeout=10) as smtp:
             smtp.ehlo()
@@ -1031,12 +1085,21 @@ async def _send_smtp(
                 smtp.ehlo()
             if username and password:
                 smtp.login(username, password)
-            smtp.send_message(msg)
+            return smtp.send_message(msg) or {}
 
     try:
-        await asyncio.to_thread(_sync_send)
+        return await asyncio.to_thread(_sync_send)
     except ssl.SSLCertVerificationError as exc:
         raise MailCertificateError(_certificate_problem(exc, host, bool(ca_cert_pem))) from exc
+
+
+def _refused_reason(refused: dict[str, tuple[int, bytes]]) -> str:
+    """A part delivery in words: who got nothing, and why the server says so."""
+    who = "; ".join(
+        f"{address} ({code} {text.decode(errors='replace')})"
+        for address, (code, text) in refused.items()
+    )
+    return f"The mail server refused {who}. The other recipients got the mail."
 
 
 def _smtp_subject_body(payload: dict[str, Any]) -> tuple[str, str]:
@@ -1176,7 +1239,9 @@ async def _deliver_to_target(
     FAILED. Never raises — a transport failure is a FAILED outcome,
     logged here exactly as it was when the exception was swallowed. When
     ``reasons`` is given, the failure's redacted reason is appended to it
-    (the "Test target" probe shows it, #3931). The outcome of a target that
+    (the "Test target" probe shows it, #3931). A mail that some recipients
+    were refused is DELIVERED, so it is not sent again to the others, and it
+    carries a reason all the same (#7579). The outcome of a target that
     has a row is stored on it through ``forward_status`` (#6036), with that
     same reason.
 
@@ -1198,6 +1263,7 @@ async def _deliver_to_target(
         forward_status.report(target, ok=False, error=reason)
         return FAILED
 
+    refused: dict[str, tuple[int, bytes]] = {}
     try:
         if kind == "syslog":
             message = render_for_target(
@@ -1231,7 +1297,7 @@ async def _deliver_to_target(
                 )
                 return _failed("SMTP host, sender address and recipients must all be set")
             subject, email_body = _smtp_subject_body(payload)
-            await _send_smtp(
+            refused = await _send_smtp(
                 target["smtp_host"],
                 int(target.get("smtp_port", 587)),
                 target.get("smtp_security", "starttls"),
@@ -1267,6 +1333,15 @@ async def _deliver_to_target(
             error=redact(str(exc), target.get("url") or "", target.get("auth_header") or ""),
         )
         return _failed(reason)
+    if refused:
+        # #7579: the target reads as failing and names who got nothing.
+        logger.warning(
+            "audit_forward_smtp_recipients_refused",
+            target=target.get("name"),
+            refused=sorted(refused),
+        )
+        _failed(redact(_scrub_urls(_refused_reason(refused)), target.get("smtp_password") or ""))
+        return DELIVERED
     forward_status.report(target, ok=True)
     return DELIVERED
 

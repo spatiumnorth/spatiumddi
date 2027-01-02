@@ -100,9 +100,11 @@ export function UnreadableSecretsUpgradeNotice() {
       )}
     >
       <strong>{headline(report)}</strong>{" "}
-      {report.appliance_ca
-        ? "Regenerate the appliance CA before upgrading (See details at the top of the page)."
-        : "Repair them before upgrading (See details at the top of the page)."}
+      {!report.affected
+        ? "Check again before upgrading (See details at the top of the page)."
+        : report.appliance_ca
+          ? "Regenerate the appliance CA before upgrading (See details at the top of the page)."
+          : "Repair them before upgrading (See details at the top of the page)."}
     </div>
   );
 }
@@ -127,9 +129,11 @@ function UnreadableSecretsModal({
         {report.state === "failed" && (
           <p role="alert" className="text-red-700 dark:text-red-300">
             The last check could not run
-            {report.checked_at
-              ? "; the list below is from the last one that did."
-              : ", so it is not known whether anything is affected."}
+            {!report.checked_at
+              ? ", so it is not known whether anything is affected."
+              : report.items.length > 0
+                ? "; the list below is from the last one that did."
+                : ". The last one that did found nothing unreadable."}
           </p>
         )}
         {report.state === "ok" && <p>Every value checked can be read.</p>}

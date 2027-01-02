@@ -450,6 +450,14 @@ class WolRunTarget(Base):
     """Per-host outcome for a single wake attempt within a run."""
 
     __tablename__ = "wol_run_target"
+    __table_args__ = (
+        # The foreign key's own lookup when the row pointed at is deleted (#6277).
+        Index(
+            "ix_wol_run_target_ip_address_id",
+            "ip_address_id",
+            postgresql_where=text("ip_address_id IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     created_at: Mapped[datetime] = mapped_column(

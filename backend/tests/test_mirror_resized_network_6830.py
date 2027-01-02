@@ -408,7 +408,7 @@ async def test_unifi_refused_resize_says_why(db_session: AsyncSession) -> None:
         summary = await m.sync(db, LARGE, ["192.168.30.2", "192.168.31.7"])
         assert list(await _subnets(db, m.space_id)) == ["192.168.30.0/24"]
         [warning] = summary.warnings
-        assert "not resized" in warning and "block 192.168.0.0/16" in warning, warning
+        assert "not resized" in warning and "block 192.168.30.0/24" in warning, warning
     assert len(await _warning_rows(db, m.id)) == 1
 
 

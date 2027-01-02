@@ -262,11 +262,11 @@ async def test_azure_create_replaces_a_legacy_literally_quoted_entry() -> None:
 # ── Route 53 / Google zone-delete emptying recognises what was written ───
 
 
-def test_cloud_managed_candidates_include_the_quoted_form() -> None:
-    from app.drivers.dns._cloud_base import provider_value_candidates
+def test_cloud_managed_keys_include_the_quoted_form() -> None:
+    from app.drivers.dns._cloud_base import rdata_key, record_keys
 
-    cands = provider_value_candidates(_rec("0 issue ca.org; account=1"))
-    assert '0 issue "ca.org; account=1"' in cands
+    keys = record_keys(_rec("0 issue ca.org; account=1"), "example.com.")
+    assert rdata_key("CAA", '0 issue "ca.org; account=1"', "example.com.") in keys
 
 
 # ── Cloudflare sends the parts ──────────────────────────────────────────

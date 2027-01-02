@@ -200,7 +200,18 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
     # hash memory; the inflated cost also made Postgres JIT-compile the
     # preview's counts.
     mirror = aliased(IPAddress)
-    own_scope = and_(DHCPScope.subnet_id == mirror.subnet_id, DHCPScope.deleted_at.is_(None))
+    # The batch's scopes as one array parameter: a space's worth of them as an
+    # IN list, beside the count's own list of subnets, could pass asyncpg's
+    # bind-parameter limit.
+    scope_ids = _batch_scope_ids(batch)
+    in_batch = any_(literal(scope_ids, ARRAY(PG_UUID(as_uuid=True))))
+    # The batch's scopes only (#7425): without that test this selects the lease
+    # mirrors of the whole installation.
+    own_scope = and_(
+        DHCPScope.id == in_batch,
+        DHCPScope.subnet_id == mirror.subnet_id,
+        DHCPScope.deleted_at.is_(None),
+    )
     lease_mirrors = (
         select(mirror.id)
         .join(DHCPScope, own_scope)
@@ -210,13 +221,9 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
         )
         .where(mirror.auto_from_lease.is_(True))
     )
-    # The batch's scopes as one array parameter: a space's worth of them as an
-    # IN list, beside the count's own list of subnets, could pass asyncpg's
-    # bind-parameter limit.
-    scope_ids = [row.obj.id for row in batch.rows if isinstance(row.obj, DHCPScope)]
     reservations = (
         select(cast(DHCPStaticAssignment.id, String)).where(
-            DHCPStaticAssignment.scope_id == any_(literal(scope_ids, ARRAY(PG_UUID(as_uuid=True))))
+            DHCPStaticAssignment.scope_id == in_batch
         )
         # Trashed reservations too, as ``remove_ipam_for_scope_statics`` reads them.
         .execution_options(include_deleted=True)
@@ -551,11 +558,14 @@ async def _apply_delete_subnet(
     from app.services.dhcp.lease_cleanup import delete_leases_for_scope
     from app.services.dhcp.windows_writethrough import push_scope_delete
     from app.services.dns.record_ops import retract_trashed_subnet_records
+    from app.services.lock_order import lock_subnet_allocation
     from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 
     # #6396, #6448 — before the subnet and what is under it are read. A DHCP
     # import into the space, and address writes in it, finish first.
     await lock_ipam_restructure(db, subnet_ids=[args.subnet_id])
+    # #6334: after the gates above.
+    await lock_subnet_allocation(db, args.subnet_id)
     subnet = await db.get(Subnet, args.subnet_id, populate_existing=True)
     if subnet is None or subnet.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
@@ -931,6 +941,8 @@ async def _apply_delete_block(
         return {"block_id": str(args.block_id), "mode": "delete"}
 
     from app.core.agent_wake import collect_wake  # noqa: PLC0415
+    from app.models.ipam import Subnet  # noqa: PLC0415
+    from app.services.lock_order import lock_subnet_allocation  # noqa: PLC0415
 
     batch = await collect_soft_delete_batch(db, block)
     # A block cascade reaches DHCP scopes (via its subnets), so it owes the same
@@ -941,6 +953,8 @@ async def _apply_delete_block(
         retire_auto_reverse_zones_for_batch,
     )
 
+    # #6334: bulk allocates in the block's subnets commit first. Before any row lock.
+    await lock_subnet_allocation(db, *(r.obj.id for r in batch.rows if isinstance(r.obj, Subnet)))
     await _gate_batch_scopes(db, batch)  # #3748: before any row lock
     await _lock_scope_batch_rows(db, batch)  # #3617
     zone_wake_group_ids = await retire_auto_reverse_zones_for_batch(db, batch)
@@ -1168,6 +1182,8 @@ async def _apply_delete_space(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=held)
 
     from app.core.agent_wake import collect_wake  # noqa: PLC0415
+    from app.models.ipam import Subnet  # noqa: PLC0415
+    from app.services.lock_order import lock_subnet_allocation  # noqa: PLC0415
 
     batch = await collect_soft_delete_batch(db, space)
     # A space cascade reaches DHCP scopes (via its subnets), so it owes the same
@@ -1178,6 +1194,8 @@ async def _apply_delete_space(
         retire_auto_reverse_zones_for_batch,
     )
 
+    # #6334: bulk allocates in the space's subnets commit first. Before any row lock.
+    await lock_subnet_allocation(db, *(r.obj.id for r in batch.rows if isinstance(r.obj, Subnet)))
     await _gate_batch_scopes(db, batch)  # #3748: before any row lock
     await _lock_scope_batch_rows(db, batch)  # #3617
     zone_wake_group_ids = await retire_auto_reverse_zones_for_batch(db, batch)
@@ -1784,9 +1802,10 @@ async def _apply_delete_scope(
     # (#3354).
     touched: set[UUID] = set()
     if args.permanent:
-        leases_removed, lease_mirrors = await delete_leases_for_scope(
-            db, scope.id, touched_subnets=touched
-        )
+        # Counted first, as addresses: the teardown answers in rows, one per
+        # HA peer (#7248).
+        leases_removed, _ = await scope_lease_counts(db, scope.id)
+        _, lease_mirrors = await delete_leases_for_scope(db, scope.id, touched_subnets=touched)
     else:
         leases_removed, lease_mirrors = await scope_lease_counts(db, scope.id)
     # A soft delete keeps a mirror an E911 binding names (#4286): the scope sits
@@ -1829,7 +1848,13 @@ async def _apply_delete_scope(
         resource_type="dhcp_scope",
         resource_id=str(scope.id),
         resource_display=str(scope.id),
-        old_value=cleanup_audit,
+        # The two ids tell a lease pull already under way that the scope went
+        # (``pull_leases._scope_removed_since``).
+        old_value={
+            "group_id": str(scope.group_id),
+            "subnet_id": str(scope.subnet_id),
+            **cleanup_audit,
+        },
     )
     await db.delete(scope)
     await recount_subnets_and_blocks(db, touched)

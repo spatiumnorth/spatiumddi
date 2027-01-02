@@ -163,6 +163,7 @@ _POWERDNS_PARTIAL: dict[str, str] = {
 _TECHNITIUM_NOT_APPLIED: dict[str, str] = {
     **dict.fromkeys(_FIXED_FIELDS, _FIXED),
     "allow_transfer_tls_only": _XFR_TLS_BIND9_ONLY,
+    "doh_path": "Technitium answers DNS-over-HTTPS at /dns-query only",
     **{field: why for field, (_default, why) in TECHNITIUM_UNSUPPORTED.items()},
 }
 _TECHNITIUM_PARTIAL: dict[str, str] = {
@@ -262,7 +263,7 @@ _POWERDNS_APPLIED = frozenset(
 )
 _TECHNITIUM_APPLIED = frozenset(
     {
-        *_LISTENER_FIELDS,
+        *(f for f in _LISTENER_FIELDS if f != "doh_path"),
         "doq_enabled",
         "doq_port",
         "forwarders",

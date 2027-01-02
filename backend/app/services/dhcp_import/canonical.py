@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -223,6 +224,8 @@ class ImportPreview:
     total_reservations: int
     address_family_histogram: dict[str, int]
     mac_blocks: list[ImportedMACBlock] = field(default_factory=list)
+    # The DHCP server row a live pull read; None for a file.
+    source_server_id: uuid.UUID | None = None
 
 
 def capped(items: list[str], limit: int = 10) -> str:

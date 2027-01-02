@@ -23,6 +23,8 @@ A couple of Route-53-specific wrinkles the hooks paper over:
   ``"10 mail.example.com."`` string, so the driver composes it from
   ``priority`` / ``weight`` / ``port`` + the bare-target ``value`` on
   write and splits it back into those columns on read (#1526).
+* **TXT** goes as quoted strings of at most 255 bytes, every byte outside
+  printable ASCII as a three-digit OCTAL code, and is decoded on read (#7076).
 * **ALIAS records** (``AliasTarget``) have no ``ResourceRecords`` and no
   TTL (Route 53 inherits the target's TTL). We surface them as a record
   whose ``value`` is the alias target DNS name and ``ttl`` is ``None``.
@@ -52,10 +54,12 @@ from app.drivers.dns._cloud_base import (
     compose_structured_rdata,
     managed_value_index,
     normalize_fqdn,
-    provider_value_candidates,
+    parse_txt_rdata,
+    record_key,
+    record_keys,
     split_structured_rdata,
-    value_is_managed,
 )
+from app.drivers.dns._txt import txt_value
 from app.drivers.dns.base import RecordChange, RecordData
 
 logger = structlog.get_logger(__name__)
@@ -89,12 +93,31 @@ def _is_protected(rrset: dict[str, Any]) -> bool:
     return bool(rrset.get("AliasTarget") or rrset.get("SetIdentifier"))
 
 
+def _exists_message(name: str, matches: list[dict[str, Any]]) -> str:
+    existing = sorted(matches, key=lambda m: (m["private"], m["id"]))[0]
+    return (
+        f"route53: a hosted zone named {name!r} already exists in this "
+        f"AWS account (hosted zone id {existing['id']}); SpatiumDDI will "
+        "not adopt a zone it did not create. Use 'Import existing zones' "
+        "(POST /api/v1/dns/import/cloud/preview, then "
+        "POST /api/v1/dns/import/cloud/commit) to bring the existing "
+        "zone under management, or delete it in the AWS console and retry."
+    )
+
+
 class Route53DNSDriver(CloudDNSDriverBase):
     """Agentless driver for Amazon Route 53 hosted zones."""
 
     name: str = "route53"
     zone_create_tells_ours = True
     zone_id_is_opaque = True
+    txt_escape_base = 8
+
+    def legacy_txt_strings(self, value: str) -> list[list[bytes]]:
+        # Unquoted text was refused. Quoted text went as typed, so Route 53
+        # read any escape in it as octal.
+        v = value.strip()
+        return [parse_txt_rdata(v, 8)] if v.startswith('"') else []
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         key = str(creds.get("access_key_id") or "").strip()
@@ -180,21 +203,23 @@ class Route53DNSDriver(CloudDNSDriverBase):
     async def _list_zone_records(
         self, server: Any, creds: dict[str, Any], zone_name: str
     ) -> list[RecordData]:
-        client = self._client(creds)
         apex = normalize_fqdn(zone_name)
-        zone_id = await self._resolve_zone_id(client, apex)
-
         records: list[RecordData] = []
+        for rrset in await self._zone_rrsets(creds, zone_name):
+            records.extend(self._expand_rrset(rrset, apex))
+        return records
+
+    async def _zone_rrsets(self, creds: dict[str, Any], zone_name: str) -> list[dict[str, Any]]:
+        client = self._client(creds)
+        zone_id = await self._resolve_zone_id(client, normalize_fqdn(zone_name))
         try:
-            for rrset in await self._all_rrsets(client, zone_id):
-                records.extend(self._expand_rrset(rrset, apex))
+            return await self._all_rrsets(client, zone_id)
         except CloudDNSError:
             raise
         except Exception as exc:  # noqa: BLE001 — wrap any botocore/SDK error
             raise CloudDNSError(
                 f"route53 list_resource_record_sets failed for {zone_name!r}: {exc}"
             ) from exc
-        return records
 
     async def _all_rrsets(self, client: Any, zone_id: str) -> list[dict[str, Any]]:
         """Every record set of the hosted zone, all pages. SDK errors propagate."""
@@ -213,6 +238,25 @@ class Route53DNSDriver(CloudDNSDriverBase):
             start = _next_page(resp)
             if not start:
                 return rrsets
+
+    async def pull_zone_for_import(
+        self, server: Any, zone_name: str
+    ) -> tuple[list[RecordData], list[tuple[str, str]]]:
+        """An alias holds a target name, not records. As a CNAME that name is
+        right; as any other type it is not, so it is named instead (#7577)."""
+        creds = self._load_credentials(server)
+        apex = normalize_fqdn(zone_name)
+        records: list[RecordData] = []
+        left_out: list[tuple[str, str]] = []
+        for rrset in await self._zone_rrsets(creds, zone_name):
+            rtype = str(rrset.get("Type", "")).upper()
+            if rtype == "SOA":
+                continue
+            if rrset.get("AliasTarget") and rtype != "CNAME":
+                left_out.append((self._relativize(_fqdn(rrset.get("Name", "")), apex), rtype))
+                continue
+            records.extend(self._expand_rrset(rrset, apex))
+        return records, sorted(set(left_out))
 
     def _expand_rrset(self, rrset: dict[str, Any], apex: str) -> list[RecordData]:
         """Expand one Route 53 ResourceRecordSet into ``RecordData`` rows.
@@ -247,6 +291,8 @@ class Route53DNSDriver(CloudDNSDriverBase):
             # split it into the structured columns so the stored shape
             # matches the record API's split contract (#1526).
             bare, priority, weight, port = split_structured_rdata(rtype, str(value))
+            if rtype == "TXT":
+                bare = txt_value(parse_txt_rdata(str(value), 8))
             out.append(
                 RecordData(
                     name=name,
@@ -319,13 +365,17 @@ class Route53DNSDriver(CloudDNSDriverBase):
             # ``rrset_action``) the single-value replace is kept — correct for
             # the common single-value rrset (CNAME, a host with one A/TXT),
             # and unchanged from before.
-            values = (
-                [{"Value": compose_structured_rdata(m)} for m in change.rrset.as_records(rr)]
+            # MX / SRV: compose the provider rdata from the split
+            # structured columns + bare target (#1526).
+            desired = (
+                change.rrset.as_records(rr)
                 if change.rrset is not None and change.rrset.members
-                # MX / SRV: compose the provider rdata from the split
-                # structured columns + bare target (#1526).
-                else [{"Value": compose_structured_rdata(rr)}]
+                else [rr]
             )
+            values = [
+                {"Value": v}
+                for v in self._distinct_rdata(rtype, [self._compose(m) for m in desired], apex)
+            ]
             ttl = int(
                 change.rrset.ttl
                 if change.rrset is not None and change.rrset.ttl is not None
@@ -342,21 +392,26 @@ class Route53DNSDriver(CloudDNSDriverBase):
 
         existing = next((s for s in sets if not _is_protected(s)), None)
         # The op's value in provider form — MX / SRV compose the structured
-        # columns into the rdata string Route 53 stores (#1526). The live
-        # rrset's values are already in that form.
-        composed = compose_structured_rdata(rr)
+        # columns into the rdata string Route 53 stores (#1526), TXT is quoted
+        # (#7076). Live values are compared through ``_live_key`` (#7328).
+        composed = self._compose(rr)
+        wanted = record_key(rr, apex)
+        members = change.rrset.as_records(rr) if change.rrset else []
+        legacy = self._legacy_live_keys(rr, members, apex)
 
         if change.op == "create":
             if protected:
                 # A value the set already holds (a Sync push, a restore) is in
                 # place; any other one would replace the set.
-                if self._holds(protected, rr):
+                if self._holds(protected, rr, apex):
                     return
                 raise CloudDNSError(
                     self._refusal(protected, absolute, rtype, "so this record was not published")
                 )
             existing_values = self._existing_values(existing)
-            if composed in existing_values:
+            kept = [v for v in existing_values if self._live_key(rtype, v, apex) not in legacy]
+            present = wanted in {self._live_key(rtype, v, apex) for v in kept}
+            if present and kept == existing_values:
                 # Value already present — the desired set is unchanged, so
                 # this is an idempotent no-op.
                 logger.info(
@@ -367,7 +422,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
                     rtype=rtype,
                 )
                 return
-            merged_values = existing_values + [composed]
+            merged_values = kept if present else kept + [composed]
             ttl = self._merge_ttl(rr.ttl, existing, default_ttl)
             rrset = {
                 "Name": absolute,
@@ -379,7 +434,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
             return
 
         # op == "delete": remove this value from the live rrset.
-        if self._holds(protected, rr):
+        if self._holds(protected, rr, apex):
             raise CloudDNSError(
                 self._refusal(protected, absolute, rtype, "so it was not deleted there")
             )
@@ -394,7 +449,9 @@ class Route53DNSDriver(CloudDNSDriverBase):
             )
             return
         existing_values = self._existing_values(existing)
-        if composed not in existing_values:
+        doomed = self._doomed(rr, members, apex)
+        remaining = [v for v in existing_values if not doomed(v)]
+        if remaining == existing_values:
             # Value isn't in the rrset — idempotent no-op.
             logger.info(
                 "route53.apply_record.delete_noop",
@@ -404,7 +461,6 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 rtype=rtype,
             )
             return
-        remaining = [v for v in existing_values if v != composed]
         if remaining:
             # Other values survive — UPSERT the reduced set, keeping the
             # rrset's live TTL.
@@ -464,15 +520,18 @@ class Route53DNSDriver(CloudDNSDriverBase):
             if not start:
                 return found
 
-    def _holds(self, rrsets: list[dict[str, Any]], record: RecordData) -> bool:
+    def _holds(self, rrsets: list[dict[str, Any]], record: RecordData, apex: str) -> bool:
         """Whether one of ``rrsets`` already answers with ``record``'s value."""
-        candidates = provider_value_candidates(record)
+        candidates = record_keys(record, apex)
         for rrset in rrsets:
             alias = rrset.get("AliasTarget")
             if alias:
                 if _fqdn(alias.get("DNSName", "")) == normalize_fqdn(record.value):
                     return True
-            elif any(value_is_managed(v, candidates) for v in self._existing_values(rrset)):
+            elif any(
+                self._live_key(record.record_type, v, apex) in candidates
+                for v in self._existing_values(rrset)
+            ):
                 return True
         return False
 
@@ -512,7 +571,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
             held = protected.get(key, [])
             out.append(
                 self._refusal(held, *key, "so it was not deleted")
-                if self._holds(held, record)
+                if self._holds(held, record, apex)
                 else None
             )
         return out
@@ -590,10 +649,20 @@ class Route53DNSDriver(CloudDNSDriverBase):
             return label
         return normalize_fqdn(name.rstrip(".") + "." + apex.rstrip("."))
 
+    def _compose(self, record: RecordData) -> str:
+        return compose_structured_rdata(record, self.txt_escape_base)
+
     def stored_record_name(self, name: str) -> str:
         return _decode_name(name)
 
     # ── Zone write ──────────────────────────────────────────────────────
+    async def existing_zone_refusal(self, server: Any, zone_name: str) -> str | None:
+        """Route 53 refuses any zone of the name, an empty one too (#7266)."""
+        client = self._client(self._load_credentials(server))
+        name = normalize_fqdn(zone_name)
+        matches = await self._find_zones_by_name(client, name)
+        return _exists_message(name, matches) if matches else None
+
     async def _apply_zone(
         self,
         server: Any,
@@ -635,15 +704,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 # adopting it would put a foreign zone under management,
                 # and a later delete here would tear it down. Refuse and
                 # point at the explicit adoption path instead.
-                existing = sorted(matches, key=lambda m: (m["private"], m["id"]))[0]
-                raise CloudDNSConflictError(
-                    f"route53: a hosted zone named {name!r} already exists in this "
-                    f"AWS account (hosted zone id {existing['id']}); SpatiumDDI will "
-                    "not adopt a zone it did not create. Use 'Import existing zones' "
-                    "(POST /api/v1/dns/import/cloud/preview, then "
-                    "POST /api/v1/dns/import/cloud/commit) to bring the existing "
-                    "zone under management, or delete it in the AWS console and retry."
-                )
+                raise CloudDNSConflictError(_exists_message(name, matches))
             try:
                 await asyncio.to_thread(
                     client.create_hosted_zone,
@@ -749,7 +810,9 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 zone_id=zone_id,
             )
             return
-        index = managed_value_index(managed_records, apex, self._absolutize)
+        index = managed_value_index(
+            managed_records, apex, self._absolutize, self.legacy_txt_strings
+        )
         apex_fqdn = normalize_fqdn(apex)
         changes: list[dict[str, Any]] = []
         next_name: str | None = None
@@ -768,7 +831,7 @@ class Route53DNSDriver(CloudDNSDriverBase):
                         continue
                     if rtype == "NS" and _fqdn(rrset.get("Name", "")) == apex_fqdn:
                         continue
-                    change = self._scoped_empty_change(rrset, index)
+                    change = self._scoped_empty_change(rrset, index, apex_fqdn)
                     if change is not None:
                         changes.append(change)
                 if resp.get("IsTruncated") is not True:
@@ -798,7 +861,10 @@ class Route53DNSDriver(CloudDNSDriverBase):
                 ) from exc
 
     def _scoped_empty_change(
-        self, rrset: dict[str, Any], index: dict[tuple[str, str], set[str]]
+        self,
+        rrset: dict[str, Any],
+        index: dict[tuple[str, str], set[tuple[Any, ...]]],
+        apex: str,
     ) -> dict[str, Any] | None:
         """Build the change removing one live rrset's managed values.
 
@@ -814,19 +880,21 @@ class Route53DNSDriver(CloudDNSDriverBase):
         alias = rrset.get("AliasTarget")
         if alias:
             # ALIAS rrsets are single-valued: delete whole or leave whole.
-            if value_is_managed(_decode_name(str(alias.get("DNSName", ""))), candidates):
+            target = _decode_name(str(alias.get("DNSName", "")))
+            # An alias target is a name, whatever the set's type says.
+            if self._live_key(rtype, target, apex) in candidates:
                 return {"Action": "DELETE", "ResourceRecordSet": rrset}
             return None
 
         values = self._existing_values(rrset)
-        managed = [v for v in values if value_is_managed(v, candidates)]
+        managed = [v for v in values if self._live_key(rtype, v, apex) in candidates]
         if not managed:
             return None
         if len(managed) == len(values):
             # Every value is ours — delete the exact live rrset.
             return {"Action": "DELETE", "ResourceRecordSet": rrset}
         # Mixed rrset — reduce it to just the unmanaged values.
-        remaining = [v for v in values if not value_is_managed(v, candidates)]
+        remaining = [v for v in values if v not in managed]
         return {
             "Action": "UPSERT",
             "ResourceRecordSet": {

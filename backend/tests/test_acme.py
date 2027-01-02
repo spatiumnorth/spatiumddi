@@ -461,6 +461,39 @@ async def test_update_rolling_two_value_window(
     assert kept_values == ["token_B", "token_C"], f"expected oldest evicted, got {kept_values}"
 
 
+@pytest.mark.parametrize(
+    ("sent", "kept"),
+    [
+        # The newer value again: the older one stays (#7230).
+        (["A", "B", "B"], ["A", "B"]),
+        # A value sent again is the newest, so the next one evicts the other.
+        (["A", "B", "A"], ["B", "A"]),
+        (["A", "B", "A", "C"], ["A", "C"]),
+        (["A", "B", "A", "B"], ["A", "B"]),
+    ],
+)
+async def test_a_value_sent_again_evicts_nothing(
+    client: AsyncClient, db_session: AsyncSession, sent: list[str], kept: list[str]
+) -> None:
+    _, token = await _make_user(db_session)
+    _zone, creds = await _register_account(client, db_session, token)
+    headers = {"X-Api-User": creds["username"], "X-Api-Key": creds["password"]}
+    with patch.object(acme_svc, "wait_for_op_applied", new=AsyncMock(return_value="applied")):
+        for value in sent:
+            resp = await client.post(
+                "/api/v1/acme/update",
+                json={"subdomain": creds["subdomain"], "txt": value},
+                headers=headers,
+            )
+            assert resp.status_code == 200, resp.text
+    rows = await db_session.scalars(
+        select(DNSRecord.value)
+        .where(DNSRecord.record_type == "TXT")
+        .order_by(DNSRecord.created_at.asc())
+    )
+    assert list(rows) == kept
+
+
 # ── HTTP: /accounts (list + revoke) ─────────────────────────────────
 
 

@@ -7,17 +7,20 @@ import socket
 import uuid
 from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 import structlog
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import selectinload
 
 from app.celery_app import celery_app
 from app.config import settings
 from app.core.agent_wake import dns_group_channel, publish_wake
+from app.core.redis_client import make_async_redis
 from app.core.safe_fetch import FetchRefusedError, describe_fetch_error, safe_get_text
 from app.db import task_connect_args
 from app.models.dns import DNSBlockList, DNSBlockListEntry, DNSBlockListException, DNSServer
@@ -55,6 +58,18 @@ def _batched(items: Sequence[str], size: int) -> Iterator[Sequence[str]]:
 # Postgres advisory-lock namespace for feed refreshes (#4059). The two-int form
 # keeps it from colliding with any other advisory key in the tree.
 _REFRESH_LOCK_CLASS = 0x424C4631  # "BLF1"
+# Redis key of "refresh this list once more" (#7486): left by a request that
+# finds the list busy, taken by the refresh that made it busy.
+_REFRESH_AGAIN_KEY = "spatium:blocklist:refresh-again:"
+_REFRESH_AGAIN_TTL = 6 * 3600
+#: Countdown of a refresh this worker gave up on and queued again.
+_REFRESH_REQUEUE_SECONDS = 60
+#: Times one refresh starts over because the list changed under it (#7486).
+_SETTINGS_ATTEMPTS = 5
+#: Tries for the list's row lock, 0.2 s apart, before starting over.
+_ROW_LOCK_TRIES = 10
+#: ``_refresh_locked``'s answer when nothing was written and it must run again.
+_SETTINGS_CHANGED = "settings_changed"
 
 
 async def _try_lock_list(db: AsyncSession, list_id: str) -> bool:
@@ -86,6 +101,128 @@ async def _unlock_list(db: AsyncSession, list_id: str) -> None:
         logger.warning("blocklist_feed_unlock_failed", list_id=list_id, error=str(exc))
 
 
+def _queue_again(list_id: str, countdown: int = _REFRESH_REQUEUE_SECONDS) -> None:
+    try:
+        refresh_blocklist_feed.apply_async(args=[list_id], countdown=countdown)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("blocklist_feed_requeue_failed", list_id=list_id, error=str(exc))
+
+
+async def _set_again_mark(list_id: str, wanted: bool) -> bool | None:
+    """Leave the "once more" mark, or take it away. Says whether there was one
+    to take (True when leaving it); None when Redis does not answer."""
+    client = None
+    try:
+        client = make_async_redis(
+            settings.redis_url, socket_connect_timeout=2.0, socket_timeout=2.0
+        )
+        key = _REFRESH_AGAIN_KEY + list_id
+        if wanted:
+            await client.set(key, "1", ex=_REFRESH_AGAIN_TTL)
+            return True
+        return bool(await client.delete(key))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("blocklist_feed_mark_failed", list_id=list_id, error=str(exc))
+        return None
+    finally:
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("blocklist_feed_mark_close_failed", error=str(exc))
+
+
+async def _take_turn(db: AsyncSession, list_id: str, is_retry: bool) -> bool:
+    """Take the per-list lock, or see to it that the running refresh is
+    followed by another one (#7486).
+
+    A request that arrives while a refresh runs may be for something that
+    refresh has already read past, so it must not be dropped. Nor may it wait
+    here: a small node has two worker places for all its work. It leaves a
+    mark and ends. The mark comes before the second look at the lock, and the
+    running refresh looks for it after giving the lock back, so one of the two
+    always sees the other. Any number of requests leave one mark.
+
+    A celery retry leaves none. It follows a refresh that failed and gave the
+    lock back, so whoever holds the lock began after that and reads all the
+    retry would read. With a mark, a feed that fails slowly was downloaded
+    without end: each failure queued the marked refresh and a retry, and the
+    later of the two left the next mark.
+    """
+    if await _try_lock_list(db, list_id):
+        return True
+    if is_retry:
+        logger.info("blocklist_feed_retry_not_needed", list_id=list_id)
+        return False
+    await db.commit()
+    marked = await _set_again_mark(list_id, True)
+    if await _try_lock_list(db, list_id):
+        return True
+    if marked is None:
+        _queue_again(list_id)
+    logger.info("blocklist_feed_refresh_coalesced", list_id=list_id)
+    return False
+
+
+def _feed_settings(bl: DNSBlockList) -> tuple[str | None, str, str]:
+    """What decides which entries a refresh of ``bl`` stores."""
+    return (bl.feed_url, bl.feed_format, bl.feed_wildcard_mode)
+
+
+async def _lock_if_unchanged(
+    db: AsyncSession, list_id: str, seen: tuple[str | None, str, str]
+) -> bool:
+    """Row-lock the list for the write of a refresh's outcome, and say whether
+    it still reads as ``seen`` (#7486). False: write nothing and start over.
+
+    ``NOWAIT``, because an edit of the list holds this row while it restamps
+    entries the refresh has already written: waiting here would deadlock with
+    it. Call it before any change to the list object, which a flush would write
+    without that care.
+    """
+    for _ in range(_ROW_LOCK_TRIES):
+        try:
+            async with db.begin_nested():
+                row = (
+                    await db.execute(
+                        select(
+                            DNSBlockList.feed_url,
+                            DNSBlockList.feed_format,
+                            DNSBlockList.feed_wildcard_mode,
+                        )
+                        .where(DNSBlockList.id == list_id)
+                        .with_for_update(key_share=True, nowait=True)
+                    )
+                ).one_or_none()
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", None) != "55P03":  # lock_not_available
+                raise
+            await asyncio.sleep(0.2)
+            continue
+        return row is not None and tuple(row) == seen
+    return False
+
+
+async def _refresh_until_current(db: AsyncSession, list_id: str) -> dict[str, int | str]:
+    """Run the refresh again for as long as the list changes under it (#7486)."""
+    for _ in range(_SETTINGS_ATTEMPTS):
+        # The list is read after this, which covers every request made so far.
+        await _set_again_mark(list_id, False)
+        try:
+            result = await _refresh_locked(db, list_id)
+        except DBAPIError as exc:
+            # An edit restamping the same entries; Postgres aborted this side.
+            if getattr(exc.orig, "sqlstate", None) != "40P01":
+                raise
+        else:
+            if result["status"] != _SETTINGS_CHANGED:
+                return result
+        await db.rollback()
+        logger.info("blocklist_feed_refresh_restarted", list_id=list_id)
+    _queue_again(list_id)
+    return {"status": "requeued", "added": 0, "removed": 0}
+
+
 _ADD_FEED_ENTRIES_SQL = text(
     "INSERT INTO dns_blocklist_entry "
     "(id, list_id, domain, entry_type, source, is_wildcard, reason) "
@@ -115,6 +252,8 @@ async def _refuse_feed_refresh(
     db: AsyncSession, bl: DNSBlockList, error: str, event: str
 ) -> dict[str, int | str]:
     """Record a refused refresh (#3607): error state, entries untouched."""
+    if not await _lock_if_unchanged(db, str(bl.id), _feed_settings(bl)):
+        return {"status": _SETTINGS_CHANGED, "added": 0, "removed": 0}
     bl.last_sync_status = "error"
     bl.last_sync_error = error
     bl.last_synced_at = datetime.now(UTC)
@@ -123,7 +262,9 @@ async def _refuse_feed_refresh(
     return {"status": "error", "added": 0, "removed": 0}
 
 
-async def _refresh_blocklist_feed_async(list_id: str) -> dict[str, int | str]:
+async def _refresh_blocklist_feed_async(
+    list_id: str, is_retry: bool = False
+) -> dict[str, int | str]:
     """Core async logic for refresh_blocklist_feed, reusable from tests."""
     engine = create_async_engine(
         settings.database_url,
@@ -139,11 +280,10 @@ async def _refresh_blocklist_feed_async(list_id: str) -> dict[str, int | str]:
             # One refresh per list at a time (#4059): a second one, queued by
             # a subscribe followed by Refresh, would hold a second copy of the
             # feed beside the first and could OOM the worker.
-            if not await _try_lock_list(db, list_id):
-                logger.info("blocklist_feed_refresh_coalesced", list_id=list_id)
+            if not await _take_turn(db, list_id, is_retry):
                 return {"status": "already_refreshing", "added": 0, "removed": 0}
             try:
-                return await _refresh_locked(db, list_id)
+                return await _refresh_until_current(db, list_id)
             except (httpx.HTTPError, socket.gaierror):
                 raise  # already recorded on the row; Celery retries these
             except Exception as exc:
@@ -168,6 +308,8 @@ async def _refresh_blocklist_feed_async(list_id: str) -> dict[str, int | str]:
                 raise
             finally:
                 await _unlock_list(db, list_id)
+                if await _set_again_mark(list_id, False):
+                    _queue_again(list_id, countdown=0)
     finally:
         await engine.dispose()
 
@@ -191,7 +333,13 @@ async def _refresh_locked(db: AsyncSession, list_id: str) -> dict[str, int | str
     if bl is None:
         return {"status": "not_found", "added": 0, "removed": 0}
 
+    # Everything written below belongs to these; see ``_lock_if_unchanged``.
+    seen = _feed_settings(bl)
+    stale: dict[str, int | str] = {"status": _SETTINGS_CHANGED, "added": 0, "removed": 0}
+
     if not bl.feed_url:
+        if not await _lock_if_unchanged(db, list_id, seen):
+            return stale
         bl.last_sync_status = "error"
         bl.last_sync_error = "No feed_url configured"
         bl.last_synced_at = datetime.now(UTC)
@@ -225,6 +373,8 @@ async def _refresh_locked(db: AsyncSession, list_id: str) -> dict[str, int | str
             )
     except FetchRefusedError as e:
         # Permanent — the same URL gets the same answer; no retry.
+        if not await _lock_if_unchanged(db, list_id, seen):
+            return stale
         bl.last_sync_status = "error"
         bl.last_sync_error = f"Fetch refused: {e}"
         bl.last_synced_at = datetime.now(UTC)
@@ -242,6 +392,8 @@ async def _refresh_locked(db: AsyncSession, list_id: str) -> dict[str, int | str
         # below) backs off + retries. Issue #219 — pre-fix the
         # broad ``except`` swallowed every exception and the
         # task's ``max_retries=3`` was decorative.
+        if not await _lock_if_unchanged(db, list_id, seen):
+            return stale
         bl.last_sync_status = "error"
         bl.last_sync_error = f"Fetch failed: {describe_fetch_error(e)}"
         bl.last_synced_at = datetime.now(UTC)
@@ -257,6 +409,8 @@ async def _refresh_locked(db: AsyncSession, list_id: str) -> dict[str, int | str
     except Exception as e:  # noqa: BLE001
         # Permanent (parse error, unexpected shape) — same DB
         # shape but don't bubble; retrying won't help.
+        if not await _lock_if_unchanged(db, list_id, seen):
+            return stale
         bl.last_sync_status = "error"
         bl.last_sync_error = "Fetch failed: unexpected error (see server log)"
         bl.last_synced_at = datetime.now(UTC)
@@ -289,6 +443,8 @@ async def _refresh_locked(db: AsyncSession, list_id: str) -> dict[str, int | str
         # read (#3531). Storing the parse would swap a good list for
         # junk, so refuse: nothing is written and the existing
         # entries stay.
+        if not await _lock_if_unchanged(db, list_id, seen):
+            return stale
         bl.last_sync_status = "error"
         bl.last_sync_error = (
             f"Feed appears to be {parsed.format_mismatch} format but the list is "
@@ -368,6 +524,16 @@ async def _refresh_locked(db: AsyncSession, list_id: str) -> dict[str, int | str
     # All of it, and the bookkeeping below, is ONE transaction committed at
     # the end: a refresh killed or failing part-way rolls back to the
     # previous entries instead of leaving the list half-written or empty.
+    # Holds off a delete of the list, which the inserts below would meet as a
+    # foreign-key error; edits of its settings go on. Gone already: start over,
+    # which finds no list.
+    held = await db.scalar(
+        select(DNSBlockList.id)
+        .where(DNSBlockList.id == bl.id)
+        .with_for_update(read=True, key_share=True)
+    )
+    if held is None:
+        return stale
     await db.execute(text("DROP TABLE IF EXISTS _blocklist_feed_stage"))
     await db.execute(
         text(
@@ -474,6 +640,11 @@ async def _refresh_locked(db: AsyncSession, list_id: str) -> dict[str, int | str
             )
             .execution_options(synchronize_session=False)
         )
+    # The entries are staged and applied but not committed. Keep them only if
+    # the list still asks for what they were built from (#7486).
+    if not await _lock_if_unchanged(db, list_id, seen):
+        return stale
+
     # What the feed carried that the list does not enforce (#2123, #3531).
     skipped = parsed.skipped.as_dict() if parsed.skipped else None
     bl.feed_parse_skipped = skipped
@@ -585,7 +756,7 @@ async def _refresh_locked(db: AsyncSession, list_id: str) -> dict[str, int | str
     # ``autoretry_for`` is unaffected — a retry publishes a new message.
     acks_late=False,
 )
-def refresh_blocklist_feed(self: object, list_id: str) -> dict[str, int | str]:  # type: ignore[type-arg]
+def refresh_blocklist_feed(self: Any, list_id: str) -> dict[str, int | str]:
     """Fetch feed_url, parse as hosts/domain/adblock list, sync entries with source=feed.
 
     Idempotent — safe to retry. Only manages entries with source="feed"; manual
@@ -599,7 +770,7 @@ def refresh_blocklist_feed(self: object, list_id: str) -> dict[str, int | str]: 
     parse-shape failures don't get fixed by retrying).
     """
     logger.info("refresh_blocklist_feed_started", list_id=list_id)
-    return asyncio.run(_refresh_blocklist_feed_async(list_id))
+    return asyncio.run(_refresh_blocklist_feed_async(list_id, is_retry=self.request.retries > 0))
 
 
 # ── Agent stale-sweep ──────────────────────────────────────────────────────────

@@ -55,6 +55,8 @@ DEFAULT_RESOLVERS: list[dict[str, str]] = [
 # an ad-hoc query tool aren't asking for OPENPGPKEY.
 _VALID_RECORD_TYPES: frozenset[str] = frozenset(
     {"A", "AAAA", "CNAME", "MX", "TXT", "NS", "SOA", "PTR", "SRV", "CAA", "TLSA"}
+    # The rest of what the record form offers (#6560).
+    | {"SSHFP", "NAPTR", "LOC", "SVCB", "HTTPS", "DNAME"}
 )
 
 
@@ -112,7 +114,8 @@ class PropagationCheckRequest(BaseModel):
 class ResolverResult(BaseModel):
     resolver: str  # e.g. "1.1.1.1" — the IP that was queried
     name: str | None = None  # display name from the curated list, if known
-    status: str  # "ok" | "nxdomain" | "timeout" | "error"
+    # "nodata": the name exists and has no record of the asked type (#6560).
+    status: str  # "ok" | "nodata" | "nxdomain" | "timeout" | "error"
     rtt_ms: float | None = None
     answers: list[str] = []  # rendered RDATA strings
     error: str | None = None
@@ -151,7 +154,7 @@ async def _query_one(
             return ResolverResult(
                 resolver=resolver_ip,
                 name=display_name,
-                status="nxdomain",
+                status="nodata",
                 rtt_ms=rtt_ms,
                 answers=[],
             )
@@ -207,8 +210,8 @@ async def propagation_check(
 
     Surfaces propagation drift after a record edit — Cloudflare and
     Google often serve different versions during the TTL window after
-    a change. Returns per-resolver status (ok / nxdomain / timeout /
-    error), RTT, and the answer RDATA. All queries fire in parallel.
+    a change. Returns per-resolver status (ok / nodata / nxdomain /
+    timeout / error), RTT, and the answer RDATA. All queries fire in parallel.
 
     A token bound to subnets or zones is refused: the name and the resolvers
     are the caller's to choose, so the answer cannot be held to the binding.

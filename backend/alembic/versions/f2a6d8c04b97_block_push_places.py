@@ -13,7 +13,7 @@ tag now (the next pass writes down the one that is set then). Code from before t
 revision neither reads nor writes the column.
 
 Revision ID: f2a6d8c04b97
-Revises: c3a8f5d1b649
+Revises: d7443a1c9e02
 Create Date: 2026-12-31 09:30:00.000000
 """
 
@@ -22,7 +22,7 @@ from __future__ import annotations
 from alembic import op
 
 revision = "f2a6d8c04b97"
-down_revision = "c3a8f5d1b649"
+down_revision = "d7443a1c9e02"
 branch_labels = None
 depends_on = None
 

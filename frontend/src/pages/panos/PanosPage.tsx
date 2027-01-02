@@ -951,6 +951,7 @@ export function FirewallModal({
             >
               <input
                 className={`${inputCls} font-mono text-[11px]`}
+                autoComplete="new-password"
                 type="password"
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}

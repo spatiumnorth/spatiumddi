@@ -21,6 +21,7 @@ answers 202 at once and runs on in this process, to be followed at
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from typing import Any, Literal
 
@@ -62,6 +63,7 @@ from app.services.dhcp_import import (
     parse_kea_config,
     parse_windows_dhcp_server,
     runs,
+    windows_group_keeps_state,
 )
 from app.services.dhcp_import.canonical import (
     ConflictAction,
@@ -73,6 +75,7 @@ from app.services.dhcp_import.canonical import (
     ImportPreview,
     ScopeConflict,
 )
+from app.services.dhcp_import.serve import FOREGROUND_SECONDS, write_imported_scopes
 from app.services.dns.record_ops import zone_provision_warnings
 from app.services.dns.sync_job import SyncJobStoreUnavailable
 from app.services.time_bound_grants import load_user_with_grants
@@ -188,6 +191,11 @@ class PreviewOut(BaseModel):
     # #6197 — what a commit does to the scopes' enabled state unless
     # ``enable_scopes`` says otherwise. Set for a live Windows pull.
     activation_note: str | None = None
+    # The server a Windows pull read, handed back on commit.
+    source_server_id: uuid.UUID | None = None
+    # True when the target group holds that server: the scopes keep the state
+    # Windows has, and ``enable_scopes`` is not used.
+    keeps_source_state: bool = False
 
 
 class ConflictDecision(BaseModel):
@@ -209,7 +217,8 @@ class CommitIn(BaseModel):
     background: bool = False
     # #6197 — true enables each scope as the source has it; false creates it
     # disabled (an overwritten scope then keeps its current state). Unset:
-    # false for windows_dhcp, true for kea and isc_dhcp.
+    # false for windows_dhcp, true for kea and isc_dhcp. Not used when a Windows
+    # server is imported into its own group (``plan.keeps_source_state``).
     enable_scopes: bool | None = None
 
 
@@ -351,6 +360,7 @@ def _preview_to_pydantic(p: ImportPreview) -> PreviewOut:
         total_reservations=p.total_reservations,
         address_family_histogram=dict(p.address_family_histogram),
         mac_blocks=[ImportedMACBlockOut(**b.__dict__) for b in p.mac_blocks],
+        source_server_id=p.source_server_id,
     )
 
 
@@ -390,6 +400,7 @@ def _preview_from_pydantic(o: PreviewOut) -> ImportPreview:
         total_reservations=o.total_reservations,
         address_family_histogram=dict(o.address_family_histogram),
         mac_blocks=[ImportedMACBlock(**b.model_dump()) for b in o.mac_blocks],
+        source_server_id=o.source_server_id,
     )
 
 
@@ -449,6 +460,7 @@ def _actions(body: CommitIn) -> dict[str, ConflictAction]:
 async def _commit(
     db: DB, current_user: User, body: CommitIn, *, source: str, run: runs.ImportRun | None
 ) -> CommitOut:
+    started = time.monotonic()
     preview = _preview_from_pydantic(body.plan)
     result = await commit_import(
         db,
@@ -467,6 +479,21 @@ async def _commit(
     # or the background run's, flushes this after commit). All three sources
     # (kea / isc / windows) funnel through here, so this covers them all.
     collect_wake(dhcp_group_channel(body.target_group_id))
+
+    async def _writing(cidr: str) -> None:
+        if run is not None:
+            await run.update(current_scope=cidr)
+
+    # #7576 — a Windows DHCP server or a FortiGate serves only what is written.
+    await write_imported_scopes(
+        db.bind,  # type: ignore[arg-type]
+        result,
+        user=current_user,
+        skip_windows=preview.source == "windows_dhcp"
+        and await windows_group_keeps_state(db, body.target_group_id, preview.source_server_id),
+        deadline=None if run is not None and body.background else started + FOREGROUND_SECONDS,
+        on_scope=_writing,
+    )
     logger.info(
         "dhcp_import_commit",
         source=source,
@@ -593,6 +620,7 @@ async def _attach_conflicts(
     *,
     target_group_id: uuid.UUID,
     ipam_space_id: uuid.UUID | None,
+    keeps_state: bool = False,
 ) -> None:
     preview.conflicts = await detect_conflicts(
         db,
@@ -619,7 +647,7 @@ async def _attach_conflicts(
     # #3730 — an option the scope API refuses is never stored; say so here.
     preview.warnings.extend(drop_invalid_options(preview.scopes, preview.client_classes))
     # #6000 — what Overwrite would delete and keep, after the drops above.
-    await describe_overwrites(db, preview)
+    await describe_overwrites(db, preview, keeps_state=keeps_state)
     preview.total_pools = sum(len(s.pools) for s in preview.scopes)
     preview.total_reservations = sum(len(s.reservations) for s in preview.scopes)
     # #6663 — a router IPAM will not hold.
@@ -822,8 +850,13 @@ async def windows_preview(
         preview = await parse_windows_dhcp_server(server)
     except WindowsDHCPImportError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+    keeps_state = await windows_group_keeps_state(db, body.target_group_id, server.id)
     await _attach_conflicts(
-        db, preview, target_group_id=body.target_group_id, ipam_space_id=body.ipam_space_id
+        db,
+        preview,
+        target_group_id=body.target_group_id,
+        ipam_space_id=body.ipam_space_id,
+        keeps_state=keeps_state,
     )
     logger.info(
         "dhcp_import_windows_preview",
@@ -833,6 +866,13 @@ async def windows_preview(
         user=current_user.display_name,
     )
     out = _preview_to_pydantic(preview)
+    out.keeps_source_state = keeps_state
+    if keeps_state:
+        out.activation_note = (
+            "The target group holds the Windows server, so each scope is imported enabled or "
+            "disabled as Windows has it."
+        )
+        return out
     out.activation_note = (
         "Windows is still serving these scopes, so they are imported disabled. To enable "
         "them on commit, send enable_scopes=true; do that only if no client can reach "

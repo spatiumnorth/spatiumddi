@@ -1097,7 +1097,7 @@ function PropagationTool() {
   const statusColor = (s: string) =>
     s === "ok"
       ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-      : s === "nxdomain"
+      : s === "nxdomain" || s === "nodata"
         ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
         : "bg-destructive/15 text-destructive";
 

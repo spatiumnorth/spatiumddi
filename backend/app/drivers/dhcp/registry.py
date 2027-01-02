@@ -49,6 +49,12 @@ def get_driver(server_type: str) -> DHCPDriver:
     return cls()
 
 
+def enforces_mac_blocks(driver_name: str) -> bool:
+    """Whether the driver's servers are told of MAC blocks (#7468)."""
+    cls = _DRIVERS.get(driver_name)
+    return cls is not None and cls.enforces_mac_blocks
+
+
 def register_driver(name: str, driver_cls: type[DHCPDriver]) -> None:
     _DRIVERS[name] = driver_cls
 
@@ -69,6 +75,7 @@ __all__ = [
     "AGENTLESS_DRIVERS",
     "CLOUD_DHCP_DRIVERS",
     "READ_ONLY_DRIVERS",
+    "enforces_mac_blocks",
     "get_driver",
     "is_agentless",
     "is_cloud",

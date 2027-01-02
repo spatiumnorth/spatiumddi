@@ -15,7 +15,7 @@ from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp._mac import canonicalize_mac
 from app.api.v1.dhcp.scopes import validate_dhcp_options
 from app.core.agent_wake import collect_wake, dhcp_group_channel
-from app.core.dns_names import validate_optional_hostname
+from app.core.dns_names import hostname_text, same_dns_name, validate_optional_hostname
 from app.core.json_equality import json_equal
 from app.core.permissions import (
     require_resource_permission,
@@ -35,14 +35,17 @@ from app.services.dhcp.static_ipam import (
     hold_scope_for_reservation,
     lock_reservation_rows,
     publish_handover_ddns,
+    removed_static_value,
     settle_moved_reservation,
     static_aliases,
     static_hostname_cname_error,
+    static_hostname_taken_warnings,
     static_hostname_zone_error,
     upsert_ipam_for_static,
 )
 from app.services.dhcp.sync_notes import requested_labels, requested_of_new
 from app.services.dhcp.windows_writethrough import push_static_change
+from app.services.lock_order import lock_reservation_gate
 from app.services.tags import apply_tag_filter
 
 router = APIRouter(
@@ -104,6 +107,9 @@ class StaticCreate(BaseModel):
     options_override: dict[str, Any] | None = None
     ip_address_id: uuid.UUID | None = None
     tags: dict[str, Any] = Field(default_factory=dict)
+    # #6229 — reserve the hostname although another address already answers for
+    # it (round robin on purpose). Not stored.
+    force: bool = False
 
     # #6488 / #6489: take the address although it is the subnet's gateway or
     # IPAM holds it for another host. Not stored.
@@ -151,7 +157,7 @@ class StaticUpdate(BaseModel):
     options_override: dict[str, Any] | None = None
     ip_address_id: uuid.UUID | None = None
     tags: dict[str, Any] | None = None
-    # #6488 / #6489: as on create, for a move to another address. Not stored.
+    # #6229 / #6488 / #6489: as on create, for a new name or a move. Not stored.
     force: bool = False
 
     # A reservation cannot be re-pointed at another scope: the scope is part of
@@ -210,9 +216,10 @@ def _comparable(field: str, v: Any) -> Any:
 
     Spellings of one value compare equal: a MAC in any case or separator, an
     address in any IP notation (the column is INET, so it reads back as an
-    ``ipaddress`` object), a hostname with or without its root dot or capitals,
+    ``ipaddress`` object), a hostname with or without its root dot,
     a DUID with or without separators, and ``None`` / ``""`` for the optional
-    text fields.
+    text fields. A hostname's capitals are part of the value: it is stored as
+    typed (#5335), so a new case is a change (#6423).
     """
     if v is None or (isinstance(v, str) and v.strip() == ""):
         return None
@@ -226,7 +233,7 @@ def _comparable(field: str, v: Any) -> Any:
     if field == "duid":
         return norm_duid(text)
     if field == "hostname":
-        return text.rstrip(".").lower()
+        return hostname_text(text)
     return text
 
 
@@ -235,7 +242,7 @@ def _same_value(field: str, current: Any, sent: Any) -> bool:
     return json_equal(_comparable(field, current), _comparable(field, sent))
 
 
-async def _confirm_takeover(
+async def _confirm_reservation(
     db: DB,
     scope: DHCPScope,
     ip: str,
@@ -245,10 +252,21 @@ async def _confirm_takeover(
     *,
     user: CurrentUser,
     static_id: uuid.UUID | None = None,
+    takeover: bool = True,
 ) -> None:
-    """The address form's "save anyway" 409 for a reservation (#6488, #6489)."""
-    warnings = await static_takeover_warnings(
-        db, scope, ip, mac, duid, hostname, user=user, static_id=static_id
+    """The address form's "save anyway" 409 for a reservation: taking the gateway
+    or another host's address (#6488, #6489), and a name already in use (#6229).
+
+    One answer carries both, because the ``force`` that follows skips both.
+    ``takeover`` is False for an edit that leaves the address alone.
+    """
+    warnings: list[dict[str, Any]] = []
+    if takeover:
+        warnings += await static_takeover_warnings(
+            db, scope, ip, mac, duid, hostname, user=user, static_id=static_id
+        )
+    warnings += await static_hostname_taken_warnings(
+        db, scope, hostname, ip, user=user, static_id=static_id
     )
     if warnings:
         raise HTTPException(
@@ -324,9 +342,13 @@ async def create_static(
     if cname_err is not None:
         raise HTTPException(status_code=409, detail=cname_err)
     if not body.force:
-        await _confirm_takeover(
+        await _confirm_reservation(
             db, scope, body.ip_address, body.mac_address, body.duid, body.hostname, user=user
         )
+    # #6208 — before the row is inserted, so a lease pull that reads this
+    # reservation off the server waits for the commit (``lock_order``). Before
+    # the scope's gate, as the pull takes them.
+    await lock_reservation_gate(db, scope.group_id, exclusive=False)
     # #6829 — the address row before the reservation, the order an import and
     # a delete take them in.
     if not await hold_scope_for_reservation(db, scope.id):
@@ -361,8 +383,10 @@ async def create_static(
         resource_display=f"{body.mac_address or body.duid}->{body.ip_address}",
         new_value=body.model_dump(mode="json"),
     )
-    await db.commit()
+    # #6340 — read back before the commit: it frees the row for a delete.
+    await db.flush()
     await db.refresh(st)
+    await db.commit()
     st.warnings = notes
     return st
 
@@ -426,14 +450,17 @@ async def update_static(
         )
         if name_err is not None:
             raise HTTPException(status_code=422, detail=name_err)
-    if {"hostname", "ip_address"} & changes.keys():
+    # A new case of the same name moves no record, so no CNAME can be in its way.
+    renamed = "hostname" in changes and not same_dns_name(st.hostname, changes["hostname"])
+    if renamed or "ip_address" in changes:
         cname_err = await static_hostname_cname_error(
             db, scope, changes.get("hostname", st.hostname), new_ip, user=user
         )
         if cname_err is not None:
             raise HTTPException(status_code=409, detail=cname_err)
-    if "ip_address" in changes and not body.force:
-        await _confirm_takeover(
+    # #6229 — a move can change the zone the name lands in, too.
+    if {"hostname", "ip_address"} & changes.keys() and not body.force:
+        await _confirm_reservation(
             db,
             scope,
             new_ip,
@@ -442,10 +469,12 @@ async def update_static(
             changes.get("hostname", st.hostname),
             user=user,
             static_id=st.id,
+            takeover="ip_address" in changes,
         )
     if changes:
         # #6828 — the address rows, then the reservation, the order an import
         # and a delete take them in. One that got there first has removed it.
+        await lock_reservation_gate(db, scope.group_id, exclusive=False)  # #6208
         await hold_scope_for_reservation(db, scope.id)
         await lock_reservation_rows(db, [static_id], scope.subnet_id, [str(new_ip)])
         held = await db.scalar(
@@ -461,7 +490,6 @@ async def update_static(
     await db.flush()
     if not changes:
         # Nothing differs from what is stored: no push, no IPAM / DNS write.
-        await db.refresh(st)
         return st
     removed = await push_static_change(
         db,
@@ -494,8 +522,10 @@ async def update_static(
         changed_fields=changed_keys(before, changes),
         new_value=body.model_dump(mode="json", exclude_unset=True),
     )
-    await db.commit()
+    # #6340 — read back before the commit: it frees the row for a delete.
+    await db.flush()
     await db.refresh(st)
+    await db.commit()
     st.warnings = notes
     return st
 
@@ -543,6 +573,21 @@ async def delete_static(static_id: uuid.UUID, db: DB, user: CurrentUser) -> None
     scope = await db.get(DHCPScope, st.scope_id)
     if scope is not None:
         collect_wake(dhcp_group_channel(scope.group_id))
+        # #6208 — the locks of an edit, before the push: an address edit holding
+        # the row still sees the reservation and would push it to Windows again
+        # after it was removed there.
+        await lock_reservation_gate(db, scope.group_id, exclusive=False)
+        await hold_scope_for_reservation(db, scope.id)
+        await lock_reservation_rows(db, [static_id], scope.subnet_id, [str(st.ip_address)])
+        held = await db.scalar(
+            select(DHCPStaticAssignment.id)
+            .where(DHCPStaticAssignment.id == static_id)
+            .with_for_update()
+        )
+        if held is None:
+            raise HTTPException(status_code=404, detail="Static assignment not found")
+        # As the writer that was waited for left it.
+        await db.refresh(st)
     await push_static_change(db, st, action="delete")
     ip_audits: list[AuditLog] = []
     handovers = await detach_ipam_for_static(db, st, user=user, audits=ip_audits)
@@ -553,6 +598,9 @@ async def delete_static(static_id: uuid.UUID, db: DB, user: CurrentUser) -> None
         resource_type="dhcp_static_assignment",
         resource_id=str(st.id),
         resource_display=f"{st.mac_address or st.duid}->{st.ip_address}",
+        # A lease pull that read the server before this delete looks here
+        # (``pull_leases._removed_since``) and does not make it again.
+        old_value=removed_static_value(st),
     )
     await db.delete(st)
     # #1274 — a row handed to a live lease gets its DDNS back, but only once

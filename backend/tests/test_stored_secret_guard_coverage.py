@@ -27,7 +27,7 @@ def _block_sync(*names: str) -> dict[str, str]:
 # (module under app/api, function) -> (table, {column it need not count: why})
 _GUARDED: dict[tuple[str, str], tuple[str, dict[str, str]]] = {
     ("v1/ai/providers.py", "update_provider"): ("ai_provider", {}),
-    ("v1/auth_providers/router.py", "update_provider"): ("auth_provider", {}),
+    ("v1/auth_providers/router.py", "_require_secret_for_new_address"): ("auth_provider", {}),
     ("v1/ddi_mirror/router.py", "update_target"): ("ddi_mirror_target", {}),
     ("v1/ddi_mirror/router.py", "test_connection"): ("ddi_mirror_target", {}),
     ("v1/dhcp/servers.py", "update_server"): ("dhcp_server", {}),

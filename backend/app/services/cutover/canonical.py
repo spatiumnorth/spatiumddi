@@ -168,6 +168,7 @@ BLOCKER_NO_SOURCE_SERVER = "no_source_server"
 BLOCKER_SOURCE_ZONE_MISSING = "source_zone_missing"
 BLOCKER_SOURCE_SCOPE_MISSING = "source_scope_missing"
 BLOCKER_TARGET_GROUP_NO_SERVERS = "target_group_has_no_servers"
+BLOCKER_SOURCE_IN_TARGET_GROUP = "source_server_in_target_group"
 BLOCKER_MANAGED_SCOPE_ACTIVE = "managed_scope_active"
 BLOCKER_PARITY_NOT_VERIFIED = "parity_not_verified"
 BLOCKER_PARITY_DIFFERENCES = "parity_differences"
@@ -292,6 +293,8 @@ class TTLPreflightPlan:
     #: What the operator must do on the Windows side, which we deliberately
     #: do not do for them. See :mod:`app.services.cutover.preflight`.
     source_side_instructions: str = ""
+    #: The way back for it, kept apart so that one paste cannot run both.
+    source_side_restore_instructions: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -303,6 +306,7 @@ class TTLPreflightPlan:
             "unchanged": self.unchanged,
             "warnings": list(self.warnings),
             "source_side_instructions": self.source_side_instructions,
+            "source_side_restore_instructions": self.source_side_restore_instructions,
         }
 
 

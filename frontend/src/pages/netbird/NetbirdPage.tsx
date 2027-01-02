@@ -568,6 +568,7 @@ function InstanceModal({
           </Field>
           <Field label="API token" hint={mustEnter ? reask.hint : undefined}>
             <input
+              autoComplete="new-password"
               type="password"
               className={`${inputCls} font-mono text-[11px]`}
               value={apiKey}

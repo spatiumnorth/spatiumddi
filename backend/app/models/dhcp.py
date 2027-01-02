@@ -1368,6 +1368,21 @@ class DHCPConfigOp(UUIDPrimaryKeyMixin, Base):
 DHCPRecordOp = DHCPConfigOp
 
 
+class DHCPWindowsWriteMark(Base):
+    """How many write-throughs a Windows DHCP server has begun (#7443).
+
+    A lease pull compares it before and after its read
+    (``services.dhcp.windows_write_mark``). No foreign key: the row is written
+    on a connection of its own, which must never wait for a lock on
+    ``dhcp_server`` that the writer's own transaction holds.
+    """
+
+    __tablename__ = "dhcp_windows_write_mark"
+
+    server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    writes: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+
+
 class DHCPLeaseHistory(UUIDPrimaryKeyMixin, Base):
     """Historical record of a DHCP lease that left the active set.
 
@@ -1521,6 +1536,8 @@ class DHCPPhoneProfile(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     one client-class per profile (gated by the vendor-class match);
     Kea evaluates classes globally, so a profile attached to *any*
     scope drives lease-time options for matching clients group-wide.
+    A profile without a match reaches the clients of its own scopes only
+    (#6420).
     """
 
     __tablename__ = "dhcp_phone_profile"
@@ -1541,9 +1558,8 @@ class DHCPPhoneProfile(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # Yealink / Cisco SPA / etc). Optional — operators can roll their
     # own profile that doesn't map to a curated vendor.
     vendor: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    # Substring match on DHCP option-60 (vendor-class-id). Empty / null
-    # means "always match" (paired with a low priority + scope
-    # attachment for fencing).
+    # Prefix match on DHCP option-60 (vendor-class-id). Empty / null
+    # means every client of the attached scopes (#6420).
     vendor_class_match: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # Option set delivered when the match fires. Shape:
     # ``[{"code": 66, "name": "tftp-server-name", "value": "..."}, ...]``

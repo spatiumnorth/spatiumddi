@@ -143,6 +143,12 @@ Five sources, all reducing to canonical `ImportedZone` + `ImportedRecord`:
   the preview says once which zones it could not tell for. DigitalOcean,
   Hetzner and Linode do not sign zones. Windows DNS, PowerDNS and
   Technitium report signing too.
+  **What is not imported** is named in the preview and in the result,
+  with name and type: an Azure DNS alias record set, or a type the Azure
+  driver does not read; a Route 53 alias of any type but CNAME (a CNAME
+  alias comes in as a CNAME to its target); and a Hetzner secondary zone.
+  Make those by hand before you change name servers. **Overwrite** keeps
+  what SpatiumDDI already has at a named record set.
 
 Endpoints: `GET /dns/import/cloud/servers` (the credentialled
 server picker), `POST /dns/import/cloud/preview`, and
@@ -571,6 +577,22 @@ scope, and nothing is written for it. A change to a reservation that is being
 replaced waits for the import: it then answers 404, or, if the import takes
 longer than the change may wait, says that an import holds the rows (#6828).
 
+### A Windows DHCP server or a FortiGate in the target group (#7576)
+
+These have no agent, so the commit writes each enabled scope it made or
+overwrote to them, with its pools, exclusions and reservations, after the scope
+is stored. An overwritten scope that is disabled is written too when the server
+already has it, and the reservations the Overwrite removed are removed there.
+A Windows import into the Windows server's own group does not write to Windows:
+the scopes were read there.
+
+A scope that cannot be written is left **switched off** and named in the result,
+with the reason; if the server still serves what it had before, it stays on here
+and the result says so. The writes run one scope at a time. A commit that is
+waited for starts no write after 40 seconds, and after three failures in a row
+the rest are not tried; those scopes are reported the same way. A commit with
+`background: true` has no time limit.
+
 ### Whether imported scopes are enabled (#6197)
 
 A Windows DHCP server is read live and is still serving its scopes, so a
@@ -587,9 +609,17 @@ servers. A scope that is disabled on Windows stays disabled either way. A Kea
 or ISC file import keeps each new scope's state from the file, as before;
 unticking the box (`enable_scopes: false`) imports them disabled.
 
-**Overwrite** keeps the scope's enabled or disabled state. The one exception
-is a Windows import with enabling asked for, where the scope takes the state
-it has on Windows: a `dhcpd.conf` or Kea file has no such state.
+**Into the group the Windows server is in**, each scope keeps the state it has on
+Windows and the box is not offered: a scope stored as disabled there would be
+switched off on Windows by its next save. `enable_scopes: false` is not used
+there, and the result says why. Into the group of another Windows server, the
+scopes arrive disabled as described above, since the next save of a scope
+creates it on that server too.
+
+**Overwrite** keeps the scope's enabled or disabled state. The exceptions are a
+Windows import with enabling asked for, or one into the Windows server's own
+group, where the scope takes the state it has on Windows: a `dhcpd.conf` or Kea
+file has no such state.
 
 ### Not imported
 
@@ -673,14 +703,29 @@ The crux decision is which IP space each prefix / address lands in:
 Every created (or overwritten) row is stamped `import_source="netbox"`
 + `imported_at` + the NetBox primary key (`netbox_id`, carried in
 `custom_fields` for rows that have a custom-fields column, or `tags`
-for those that don't — `Site` / `VLAN`). On a re-run the matcher keys
-off `(import_source="netbox", netbox_id)`, so a second commit
-re-detects conflicts against the live DB and defaults every conflicting
-entity to **skip** — a double-"Commit" never duplicates or tramples.
-To intentionally refresh, set the entity's per-conflict action to
-**overwrite**. Pre-existing, hand-created rows look "not imported" to
-the matcher, so the importer never claims ownership of a row it didn't
-create.
+for those that don't — `Site` / `VLAN`). On a re-run a row is matched by
+its own key (block / subnet by space + CIDR, address by subnet + address,
+VRF by RD or name), not by `netbox_id`, so a second commit re-detects
+conflicts against the live DB and defaults every conflicting entity to
+**skip** — a double-"Commit" never duplicates or tramples. To
+intentionally refresh, set the entity's per-conflict action to
+**overwrite**. A skipped row is left untouched; an overwritten one, hand
+made or not, is stamped as imported.
+
+**What overwrite takes over** on a block or a subnet: the description and
+name, customer, site, subnet role and custom fields, and for a NetBox subnet
+its status. NetBox tags are not imported. A field the source leaves empty
+keeps the value here, and a subnet keeps a VLAN it is linked to; one that has
+only a VLAN tag gets the source's VLAN and its tag. An address takes status, role, name,
+description and custom fields, and a MAC only where it has none.
+A block or subnet that an integration mirrors is left as it is and reported as
+skipped; an address that one mirrors is overwritten, and the integration's sync
+then keeps your values. A block or subnet name is the source's description cut to
+255 characters; the description keeps the whole text, and the result warns.
+
+An imported subnet's total is its usable size, as for one made by hand. An
+address the source holds on an IPv4 network or broadcast address is imported
+and counts as used, so such a subnet can read over 100%.
 
 ### Connection + token
 
@@ -760,7 +805,9 @@ Each lands in `warnings` rather than being dropped silently.
 3. **Commit** (`POST …/commit`) takes the unmodified preview as `plan`.
    Conflicts are re-detected against current state and **default to
    skip**; `overwrite` is chosen per conflict key and never replaces a
-   custom-field definition. Each entity writes in its own savepoint with
+   custom-field definition. A block or subnet takes what *What overwrite
+   takes over* above lists (phpIPAM has no subnet status, so it is kept).
+   Each entity writes in its own savepoint with
    one audit row (`import_source=phpipam`, `phpipam_id`). A re-run is a
    no-op. A plan stamped `netbox` is refused by this endpoint (400) and
    the reverse.
@@ -895,6 +942,14 @@ by canonical subnet CIDR) with their readiness blockers pre-computed,
 so nobody types a zone name. The two halves are independent: a WinRM
 failure on the DHCP side is reported as an `error` string on that side
 while the DNS candidates still come back.
+
+A zone or scope that is imported or created after its item was added is
+linked by running Discover again: every item without a target (or whose
+target is gone) takes the match in the plan's target group, the answer
+names them in `linked`, and the plan's timeline records it. An item that
+is not cut over yet starts over from `pending`, without the TTL snapshot,
+lease handover or parity report of an earlier target. `POST …/items` with
+a `zone_id` / `scope_id` does the same for one item.
 
 Every mutating endpoint writes an `audit_log` row *and* a per-plan
 timeline event (`GET …/events`) — the audit row is the compliance
@@ -1075,8 +1130,9 @@ could not tell" must not read as "it is fine".
 The rest, in brief. Blocking: no source server; the source zone /
 scope could not be read (so it is unverified — the message is rewritten
 to name the transport error when that is what happened); no target zone
-/ scope linked; the target group has no servers; parity never verified
-or not trustworthy; and `managed_scope_active`, which refuses a DHCP
+/ scope linked; the target group has no servers; the source DHCP server is
+itself a member of the target group (writing the scope there would switch it
+on again, #7574); parity never verified or not trustworthy; and `managed_scope_active`, which refuses a DHCP
 item whose managed scope is already active while Windows is still
 serving — the parallel run must be structurally unreachable to clients.
 With the Windows scope already inactive it is a warning instead (see
@@ -1128,10 +1184,26 @@ snapshot, so a restore always returns the true pre-migration values.
 > done and buys nothing, which is why the instructions are part of
 > every response rather than an optional extra.
 
-Both sides then need waiting out. The preview warns with the real
-number: resolvers may keep serving the previous values for up to the
-zone's *current* TTL, so the drop has to happen at least that long
-before the window.
+The Windows script writes each record's old TTL to a file under
+`%ProgramData%\SpatiumDDI` on the machine that runs it, before it
+changes anything. The way back is a second script
+(`source_side_restore_instructions`) that reads that file, so it does
+not depend on the TTL a record has now. A value already in the file is
+never replaced: a second run, or one that stopped half way, keeps the
+first values. After a full restore the file is renamed, and running the
+restore again changes nothing. Both scripts are for Windows PowerShell
+5.1, and each is pasted as one block.
+
+It leaves two kinds of record alone: those Windows makes itself to sign
+a zone, and dynamically registered ones, because setting a TTL turns such
+a record into a static one that is never scavenged again. For the second
+kind it prints how many there are and their longest TTL: resolvers can
+hold those answers that long after the switch.
+
+Both sides then need waiting out. The Windows script prints how long:
+the longest TTL that Windows handed out for the zone. SpatiumDDI's copy
+can hold other values, so its own warning speaks for its side only. The
+drop has to happen at least that long before the window.
 
 ### Phase 3b — DHCP lease handover
 
@@ -1180,6 +1252,13 @@ its **own savepoint** together with its IPAM mirror, so one failure
 fails exactly one entry — the same ledger idiom the importers use — and
 the rollup lands on `cutover_item.lease_handover`.
 
+**A Windows DHCP server or a FortiGate in the target group** has no agent, so
+the commit also writes the managed scope to it, with its exclusions and every
+reservation (#7574). The scope stays switched on or off as that server has it,
+and a server that did not have it gets it switched off. A reservation the
+server refuses is reported `failed` and is not stored here; when the server
+cannot be written at all, none is stored.
+
 ### Phase 3c — the switch, and rollback
 
 `POST …/items/{id}/cutover` re-evaluates blockers first and returns
@@ -1192,12 +1271,22 @@ Windows scope is deactivated **first**
 the managed scope activated. Between the two steps the subnet has *no*
 DHCP server, which costs renewing clients nothing — they hold their
 lease until half its lifetime elapses — and lasts about one WinRM
-round-trip. The reverse order would leave **both** servers answering
+round-trip (a Windows or FortiGate target takes one write more). The reverse order would leave **both** servers answering
 the same subnet, which hands two clients the same address within
 seconds. If activating the managed scope then fails, the Windows scope
 is put back (best-effort, logged); if that compensation also fails, the
 log says in so many words that the subnet may currently have no active
 DHCP server.
+
+**A Windows DHCP server or a FortiGate in the target group is written at both
+presses** (#7574). Cut over reads it before Windows is deactivated, and refuses
+with nothing changed when it cannot be read. It then writes the whole scope. If
+that fails, the new server is switched off and read back, and only then is the
+Windows scope activated again; if it cannot be confirmed off, the Windows scope
+stays off and the answer says which server stands how. Roll back switches the
+new server off first and activates the Windows scope only once it reads off.
+While it cannot be read, Roll back is refused: switch the scope off there, or
+take a server that is gone for good out of the group.
 
 The item's stage, its time and the timeline entry are stored with the
 switch. When Windows does not change its scope (access denied, service
@@ -1214,7 +1303,7 @@ was serving, it is activated all the same, and the answer says to make
 sure that the Windows scope is not active too: a change whose answer was
 lost may have applied, and then both are answering. If the SpatiumDDI
 scope was already off (after an interrupted way back) and Windows cannot
-be read, it stays off and the answer says that the subnet may have no
+be read, or the group has a Windows or FortiGate server of its own, it stays off and the answer says that the subnet may have no
 active DHCP server.
 
 SpatiumDDI 1.1.0 and 1.1.1 switched a DHCP scope without storing the
@@ -1237,7 +1326,21 @@ moved removes the thing that is still serving.
 `POST …/items/{id}/rollback` reverses it. DHCP: deactivate the managed
 scope, re-activate the Windows one — the mirror image of the cutover
 ordering, with its own compensation. DNS: restore the TTL snapshot and
-return the revert instructions. Rollback deliberately does **not**
+return the revert instructions.
+
+A DHCP way back is not invisible to clients. A device that got its
+address after the switch is unknown to Windows, which has the address as
+free; so is, once its Windows lease has run out, a device that the lease
+handover reserved on the SpatiumDDI scope. The answer lists them in
+`clients_to_check`: every active SpatiumDDI
+lease of the scope for which Windows has no lease or reservation with the
+same address and MAC, or all of them when Windows cannot be read, or
+not within 45 seconds. The plan's timeline in the console lists them
+too. For
+each, renew its address on the device, or reserve it on Windows after
+checking that nobody else has it by now.
+
+Rollback deliberately does **not**
 re-evaluate blockers — it is the escape hatch, and gating it on
 readiness would mean the state that made the switch go wrong is also
 the state that stops you undoing it.
@@ -1246,7 +1349,8 @@ Both cutover and rollback return `recovery_estimate_seconds`, so the
 recovery-time expectation is a number rather than a hope: the zone's
 current TTL for DNS (which is exactly what the pre-flight exists to
 shrink — cutting over without it earns a warning saying a rollback will
-propagate at the zone's full TTL), and the scope's lease time for DHCP.
+propagate at the zone's full TTL), and the scope's lease time for DHCP,
+on the way back too.
 The generated runbook states the same figure in prose per item, derived
 from that item's real pre-flight TTL or lease time, and says so
 explicitly when it is falling back to an assumed default.
@@ -1273,6 +1377,13 @@ zones, reverse-zone ownership, zone-transfer ACLs, WINS / GlobalNames,
 the Windows DHCP failover relationship, DHCP option 6, monitoring and
 alerting, a retained final export, and stopping (not uninstalling) each
 Windows service.
+
+A plan shows the steps of what it moves (DNS zones, DHCP scopes) and
+the general ones; a step that was already ticked or annotated stays. The
+runbook's last chapter is the same: it has the commands for the services
+the plan moved, and no other. Each of those commands acts on a whole
+server, so both say to run it only when no zone or scope in use is left
+there, the ones outside the plan included.
 
 The catalog is versioned code and the ticks are data: seeding is an
 idempotent upsert on `(plan, key)` that refreshes an item's wording and
@@ -1309,7 +1420,8 @@ conflicting object to **skip**, so a fat-fingered "Commit" twice
 doesn't duplicate or trample. To intentionally refresh an imported
 object, set its conflict action to **overwrite** (for a DNS zone this updates
 it in place and keeps what IPAM and others put there; DNS also offers
-**rename**; NetBox keys re-runs off the stored `netbox_id`).
+**rename**; NetBox matches IPAM rows by CIDR / address / name, not by
+`netbox_id`).
 
 ---
 

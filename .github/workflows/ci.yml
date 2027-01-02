@@ -343,6 +343,18 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: python3 scripts/lint_migrations.py
 
+      # A database that a release brought up to date stands at that release's
+      # last migration, and Alembic takes everything before it here as done.
+      # So the migrations before it must be the ones the release had, or an
+      # upgrade from it skips some without a word (#7423). One ``*`` per
+      # refspec is all git takes; a pattern no tag matches is fine.
+      - name: Upgrades from a release run every migration
+        working-directory: ${{ github.workspace }}
+        run: |
+          git fetch --quiet --depth=1 --no-tags origin \
+            'refs/tags/1.*:refs/tags/1.*' 'refs/tags/2.*:refs/tags/2.*'
+          python3 scripts/release_schema_heads.py --order
+
       # #975 — every version pin Dependabot cannot see (Helm's five copies,
       # chart values.yaml, Dockerfile ARGs, the appliance bake arrays, CI
       # script defaults, action `with:` inputs) is declared in the root
@@ -572,6 +584,25 @@ jobs:
           command -v pg_dump
           pg_dump --version
           pg_dump --version | grep -Eq ' 16\.'
+
+      - name: Give the postgres service room for more locks
+        # #7648 — a full restore and ``DROP SCHEMA`` lock every table and index
+        # in one transaction, and the xdist workers share one server: with the
+        # default 64 a shard now and then ends in "out of shared memory". A
+        # service container takes no command, and the setting needs a restart.
+        env:
+          PG: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$PG" psql -U spatiumddi -d spatiumddi_test -c \
+            "ALTER SYSTEM SET max_locks_per_transaction = 512"
+          docker restart "$PG"
+          for _ in $(seq 60); do
+            if docker exec "$PG" pg_isready -h 127.0.0.1 -U spatiumddi; then break; fi
+            sleep 1
+          done
+          test "$(docker exec "$PG" psql -U spatiumddi -d spatiumddi_test -Atc \
+            "SHOW max_locks_per_transaction")" = 512
 
       - name: Run migrations
         env:
@@ -856,7 +887,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.22.2"
           # #1022 — both frontend jobs install from the same lockfile; without
@@ -907,7 +938,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.22.2"
           # #1022 — both frontend jobs install from the same lockfile; without

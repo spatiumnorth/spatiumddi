@@ -66,6 +66,7 @@ from app.core.auth_throttle import (
 from app.core.demo_mode import forbid_in_demo_mode
 from app.core.denial_audit import note_denial_audited
 from app.core.jwt_compat import JWTError
+from app.core.line_text import is_storable
 from app.core.mfa_enrol_proof import (
     ProofUnavailable,
     claim_flow,
@@ -95,6 +96,7 @@ from app.core.session_rotation import (
     revoke_session_chain,
     rotation_successor,
 )
+from app.core.web_url import is_absolute_web_url
 from app.models.audit import AuditLog
 from app.models.auth import User, UserSession
 from app.models.auth_provider import PASSWORD_PROVIDER_TYPES, AuthProvider
@@ -702,6 +704,13 @@ async def login(body: LoginRequest, request: Request, response: Response, db: DB
             detail="Too many login attempts. Try again shortly.",
             headers={"Retry-After": str(claim.retry_after)},
         )
+
+    # A name the database cannot hold belongs to nobody, and looking it up would
+    # fail the request without an audit row (#7469). Refused like any other.
+    if not is_storable(body.username):
+        burn_password_check(body.password)
+        await _audit_login_failure(db, request, body.username, reason="no_match")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
 
     result = await db.execute(select(User).where(User.username == body.username))
     user = result.scalar_one_or_none()
@@ -1462,9 +1471,17 @@ class MfaStatusResponse(BaseModel):
     #: local account; ``provider_password`` for an LDAP / RADIUS / TACACS+ one
     #: (the password, checked at its own provider); ``provider_reauth`` for an
     #: OIDC / SAML one (a forced re-login at its IdP); ``recent_sign_in`` only
-    #: for an external account whose provider is gone or disabled.
-    enrol_requires: Literal["password", "provider_password", "provider_reauth", "recent_sign_in"]
-    #: The provider named by ``provider_password`` / ``provider_reauth``.
+    #: for an external account whose provider is gone; ``provider_disabled``
+    #: while its provider is turned off, when no enrolment can be started.
+    enrol_requires: Literal[
+        "password",
+        "provider_password",
+        "provider_reauth",
+        "recent_sign_in",
+        "provider_disabled",
+    ]
+    #: The provider named by ``provider_password`` / ``provider_reauth`` /
+    #: ``provider_disabled``.
     enrol_provider_name: str | None = None
     #: For ``recent_sign_in``: whether this session's sign-in is still recent
     #: enough. False means sign out and back in first. Always true for
@@ -1502,6 +1519,18 @@ _MFA_LIMITER_UNAVAILABLE = (
     "Two-factor settings can't be changed right now because the "
     "attempt limiter is unavailable. Try again in a minute."
 )
+
+
+def _enrol_provider_off(provider_name: str) -> HTTPException:
+    """The refusal of every enrolment step while the account's provider is off."""
+    return HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=(
+            "Two-factor authentication can't be set up while the sign-in provider "
+            f"of your account ({provider_name}) is turned off. Ask an administrator "
+            "to turn it on again, then try again."
+        ),
+    )
 
 
 async def _refuse_if_stepup_blocked(user: User) -> None:
@@ -1617,6 +1646,9 @@ async def mfa_enroll_begin(
             )
         )
         await db.commit()
+        if outcome is ReauthOutcome.PROVIDER_DISABLED:
+            _, off = await resolve_enrol_stepup(db, current_user)
+            raise _enrol_provider_off(off.name if off is not None else "unknown")
         if outcome is ReauthOutcome.SIGN_IN_TOO_OLD:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1693,6 +1725,29 @@ async def mfa_enroll_verify(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="No enrolment in progress — call /mfa/enroll/begin first",
         )
+    # An enrolment started before the provider was turned off stops here too.
+    # It is left pending, so it can be finished if the provider comes back
+    # before it expires.
+    kind, provider = await resolve_enrol_stepup(db, current_user)
+    if kind is EnrolStepup.PROVIDER_DISABLED and provider is not None:
+        note_denial_audited()
+        db.add(
+            AuditLog(
+                user_id=current_user.id,
+                user_display_name=current_user.display_name,
+                auth_source=current_user.auth_source,
+                source_ip=_client_ip(request),
+                user_agent=clean_user_agent(request.headers.get("user-agent")),
+                action="mfa.enrol_verify",
+                resource_type="user",
+                resource_id=str(current_user.id),
+                resource_display=current_user.username,
+                result="denied",
+                error_detail=ReauthOutcome.PROVIDER_DISABLED.value,
+            )
+        )
+        await db.commit()
+        raise _enrol_provider_off(provider.name)
     if not enrolment_pending(current_user):
         clear_pending_enrolment(current_user)
         db.add(
@@ -2055,6 +2110,8 @@ async def mfa_enroll_reauth(current_user: CurrentUser, request: Request, db: DB)
             detail="MFA is already enabled — disable it first to re-enrol",
         )
     kind, provider = await resolve_enrol_stepup(db, current_user)
+    if kind is EnrolStepup.PROVIDER_DISABLED and provider is not None:
+        raise _enrol_provider_off(provider.name)
     if kind is not EnrolStepup.PROVIDER_REAUTH or provider is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -2120,6 +2177,9 @@ async def _complete_enrol_reauth(
     if reason is None:
         if user is None or not user.is_active:
             reason = "account_unavailable"
+        elif not provider.is_enabled:
+            # Turned off while the browser was away at the IdP.
+            reason = "provider_disabled"
         elif user.auth_provider_id != provider.id or not user.external_id:
             reason = "provider_mismatch"
         elif identity is None or (identity.external_id or "").strip() != user.external_id:
@@ -2621,6 +2681,14 @@ async def saml_metadata(provider_id: uuid.UUID, request: Request, db: DB) -> Res
         raise HTTPException(status_code=404, detail="Provider not found")
 
     base = await _app_base_url(db, request)
+    # A value stored before Settings checked it (#6587): the SAML library
+    # would refuse it in words that do not name the setting.
+    if not is_absolute_web_url(base):
+        raise HTTPException(
+            status_code=400,
+            detail="The External URL in Settings, Branding & URL is not a full "
+            "http:// or https:// address. Correct it, or leave it empty.",
+        )
     try:
         cfg = SAMLConfig.from_provider(provider, base)
         xml = sp_metadata_xml(cfg)

@@ -163,9 +163,8 @@ script will time out waiting for the navigation to clear `/login`.
 Two ways to handle this:
 1. Log in once via the UI, change the admin password, then pass the new
    password via `--password 'NewPass!'`.
-2. Reset the admin password from the API container per the README's
-   "Reset the admin password" snippet, setting
-   `force_password_change=False`.
+2. Reset the admin password with the README's "Reset the admin password"
+   command, then log in once via the UI to change it, as above.
 
 ## Troubleshooting
 

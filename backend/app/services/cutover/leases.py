@@ -18,6 +18,11 @@ trivially identifiable afterwards — an operator who wants the addresses back i
 the dynamic pool can find and drop exactly this set once leases have naturally
 churned.
 
+A Windows or FortiGate member of the managed scope's group has no agent, so
+the reservations are written to it here, with the rest of the scope (#7574).
+The state the scope has there is left alone, and a server that did not have it
+gets it switched off: the Windows source is still serving.
+
 Three things are load-bearing here:
 
 * **Only the item's own scope is read** (#6193): Windows is asked for the
@@ -54,7 +59,9 @@ from app.models.cutover import CutoverItem
 from app.models.dhcp import DHCPScope, DHCPServer, DHCPStaticAssignment
 from app.models.ipam import Subnet
 from app.services.cutover.canonical import LeaseHandoverEntry, LeaseHandoverPlan
+from app.services.dhcp.server_write import direct_servers, write_scope
 from app.services.dhcp.static_ipam import upsert_ipam_for_static
+from app.services.dhcp.windows_writethrough import push_static_change
 from app.services.dhcp_import.options import normalise_mac
 
 logger = structlog.get_logger(__name__)
@@ -286,6 +293,18 @@ async def preview_lease_handover(
     return plan
 
 
+def _row_failed(scope: DHCPScope, entry: LeaseHandoverEntry, error: object) -> None:
+    entry.result = "failed"
+    entry.error = str(error)
+    logger.warning(
+        "cutover_lease_handover_row_failed",
+        scope_id=str(scope.id),
+        ip=entry.ip_address,
+        mac=entry.mac_address,
+        error=str(error),
+    )
+
+
 async def commit_lease_handover(
     db: AsyncSession,
     *,
@@ -308,6 +327,10 @@ async def commit_lease_handover(
     the commit, and the unique indexes would turn that into an
     ``IntegrityError`` at flush.
 
+    On a group with a server SpatiumDDI writes itself, the scope is then written
+    there. A reservation the server refuses is reported ``failed`` and not
+    stored, so the next lease sync has nothing to delete.
+
     Does not commit — the calling router owns the transaction (and the audit
     row, and the timeline event).
     """
@@ -317,6 +340,9 @@ async def commit_lease_handover(
     now = datetime.now(UTC)
     description = f"Carried over from {source_server.name} at cutover"
     created = skipped = failed = 0
+    servers = await direct_servers(db, scope.group_id)
+    # Added here, and mirrored into IPAM only once the servers took them.
+    unwritten: list[tuple[LeaseHandoverEntry, DHCPStaticAssignment]] = []
 
     for entry in plan.entries:
         if entry.action != "create":
@@ -356,24 +382,71 @@ async def commit_lease_handover(
             async with db.begin_nested():
                 db.add(st)
                 await db.flush()
-                await upsert_ipam_for_static(db, scope, st, action="create")
+                if not servers:
+                    await upsert_ipam_for_static(db, scope, st, action="create")
         except Exception as exc:  # noqa: BLE001 — one bad row must not sink the batch
-            entry.result = "failed"
-            entry.error = str(exc)
+            _row_failed(scope, entry, exc)
             failed += 1
-            logger.warning(
-                "cutover_lease_handover_row_failed",
-                scope_id=str(scope.id),
-                ip=entry.ip_address,
-                mac=entry.mac_address,
-                error=str(exc),
-            )
             continue
 
-        entry.result = "created"
-        created += 1
+        if servers:
+            unwritten.append((entry, st))
+        else:
+            entry.result = "created"
+            created += 1
         mac_to_ip[entry.mac_address] = entry.ip_address
         ip_to_mac[entry.ip_address] = entry.mac_address
+
+    written_error: str | None = None
+    if servers:
+        refused: dict[str, str] = {}
+        try:
+            await write_scope(
+                db,
+                scope,
+                refused=refused,
+                # Before the switch the scope stays as the server has it.
+                keep_state=item.cut_over_at is None,
+            )
+        except Exception as exc:  # noqa: BLE001 — reported per entry, nothing stored
+            written_error = str(getattr(exc, "detail", None) or exc)
+            plan.warnings.append(
+                f"The scope could not be written to {', '.join(s.name for s in servers)}, so "
+                f"no reservation was created: {written_error}"
+            )
+            logger.warning("cutover_lease_handover_write_failed", error=written_error)
+        new_ips = {entry.ip_address for entry, _ in unwritten}
+        for entry, st in unwritten:
+            error = written_error or refused.get(entry.ip_address)
+            if error is None:
+                try:
+                    async with db.begin_nested():
+                        await upsert_ipam_for_static(db, scope, st, action="create")
+                except Exception as exc:  # noqa: BLE001 — as above
+                    error = str(exc)
+            if error is None:
+                entry.result = "created"
+                created += 1
+                continue
+            _row_failed(scope, entry, error)
+            failed += 1
+            if written_error is None:
+                # Another member of the group may have taken it.
+                try:
+                    await push_static_change(db, st, action="delete")
+                except Exception as exc:  # noqa: BLE001 — the entry says failed already
+                    plan.warnings.append(
+                        f"{entry.ip_address} could not be removed from the server again: "
+                        f"{getattr(exc, 'detail', None) or exc}"
+                    )
+            await db.delete(st)
+        await db.flush()
+        for ip, error in sorted(refused.items()):
+            if ip not in new_ips:
+                plan.warnings.append(
+                    f"The reservation {ip}, stored here already, was refused by {error}. A "
+                    "lease sync of that server would delete it here."
+                )
 
     # The commit's plan is rebuilt from the request body, so it has neither the
     # CIDR nor the preview's warnings; a lease left without a reservation has to
@@ -395,7 +468,7 @@ async def commit_lease_handover(
     # A clean run is the DHCP half of "pre-flight done" — the managed scope now
     # knows every address currently in use. A run with failures leaves the stage
     # alone so the operator is not told the pre-flight finished.
-    if failed == 0 and item.stage in {"pending", "parity_checked"}:
+    if failed == 0 and written_error is None and item.stage in {"pending", "parity_checked"}:
         item.stage = "preflight_done"
 
     if created:

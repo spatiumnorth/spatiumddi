@@ -32,6 +32,8 @@ A few Cloud-DNS-specific wrinkles the hooks paper over:
   single-value op never drops the sibling values that share the rrset
   (see ``_apply_record``); an update replaces the rrset with its single
   new value (per-row→RRset value-edit limitation, tracked in #29).
+* **TXT** goes as quoted strings of at most 255 bytes: Cloud DNS reads rdata
+  as RFC 1035, where unquoted text ends at a blank (#7076).
 * **Changes are transactional + asynchronous.** A write builds a
   ``Changes`` object (additions + deletions), commits it with
   ``changes.create()``, and the change goes ``pending`` → ``done``. We
@@ -55,11 +57,13 @@ from app.drivers.dns._cloud_base import (
     compose_structured_rdata,
     managed_value_index,
     normalize_fqdn,
+    parse_txt_rdata,
+    record_key,
     records_in_zone,
     split_structured_rdata,
     unmanaged_records,
-    value_is_managed,
 )
+from app.drivers.dns._txt import txt_value
 from app.drivers.dns.base import RecordChange, RecordData, first_ttl
 
 logger = structlog.get_logger(__name__)
@@ -130,6 +134,10 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
 
     name: str = "google_dns"
     honours_adopt_existing = True
+
+    def legacy_txt_strings(self, value: str) -> list[list[bytes]]:
+        # The value went as typed, and Cloud DNS read it as zone-file text.
+        return [parse_txt_rdata(value.strip())]
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         project = str(creds.get("project_id") or "").strip().lower()
@@ -255,6 +263,8 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
                 # — split it into the structured columns so the stored
                 # shape matches the record API's split contract (#1526).
                 bare, priority, weight, port = split_structured_rdata(rtype, str(rdata))
+                if rtype == "TXT":
+                    bare = txt_value(parse_txt_rdata(str(rdata)))
                 records.append(
                     RecordData(
                         name=name,
@@ -311,6 +321,9 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
         # columns into the rdata string Cloud DNS stores (#1526). The live
         # rrset's rrdatas are already in that form.
         composed = compose_structured_rdata(rr)
+        wanted = record_key(rr, apex)
+        members = change.rrset.as_records(rr) if change.rrset else []
+        legacy = self._legacy_live_keys(rr, members, apex)
 
         # Cloud DNS groups every same-{name,type} value under a single
         # rrset (round-robin A, multiple MX/NS/TXT, …) but SpatiumDDI
@@ -324,7 +337,12 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
 
             if change.op == "create":
                 existing = self._find_rrset(zone, absolute, rtype)
-                merged, ttl = self._merge_create(existing, composed, rr.ttl)
+                values = [] if existing is None else self._rrdatas(existing)
+                kept = [v for v in values if self._live_key(rtype, v, apex) not in legacy]
+                present = wanted in {self._live_key(rtype, v, apex) for v in kept}
+                merged, ttl = self._merge_create(
+                    existing, kept, None if present else composed, rr.ttl
+                )
                 if existing is not None and self._rrdatas(existing) == merged:
                     # Value already present with an unchanged set — no-op.
                     return None
@@ -339,12 +357,14 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
 
             if change.op == "delete":
                 existing = self._find_rrset(zone, absolute, rtype)
-                if existing is None or composed not in self._rrdatas(existing):
+                values = [] if existing is None else self._rrdatas(existing)
+                doomed = self._doomed(rr, members, apex)
+                reduced = [v for v in values if not doomed(v)]
+                if existing is None or reduced == values:
                     # Value (or whole rrset) already gone — idempotent
                     # no-op. Skip the commit so we don't fire an empty
                     # change set (Cloud DNS rejects those).
                     return None
-                reduced = [v for v in self._rrdatas(existing) if v != composed]
                 changes.delete_record_set(existing)
                 if reduced:
                     # Siblings remain — re-add the reduced rrset rather
@@ -365,7 +385,9 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
             # ``rrset_action``) the single-value replace is kept — right for
             # the common single-value rrset (CNAME, a host with one A/TXT).
             if change.rrset is not None and change.rrset.members:
-                values = [compose_structured_rdata(m) for m in change.rrset.as_records(rr)]
+                values = self._distinct_rdata(
+                    rtype, [compose_structured_rdata(m) for m in members], apex
+                )
                 ttl = first_ttl(change.rrset.ttl, rr.ttl, default=300)
             else:
                 values = [composed]
@@ -400,18 +422,15 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
         return [str(v) for v in (getattr(rrset, "rrdatas", None) or [])]
 
     def _merge_create(
-        self, existing: Any | None, value: str, change_ttl: int | None
+        self, existing: Any | None, kept: list[str], value: str | None, change_ttl: int | None
     ) -> tuple[list[str], int]:
         """Compute the merged value set + ttl for a create.
 
-        New values = existing values ∪ {``value``}, order-preserving + de-
-        duped (an already-present value yields an unchanged set, which the
-        caller treats as a no-op). TTL is the change's ttl, falling back to
+        New values = ``kept`` (the existing values that stay) plus ``value``,
+        which is None when it is already among them. TTL is the change's ttl, falling back to
         the existing rrset's ttl, then the 300 s default.
         """
-        merged: list[str] = list(self._rrdatas(existing)) if existing is not None else []
-        if value not in merged:
-            merged.append(value)
+        merged = kept if value is None else [*kept, value]
         if change_ttl is not None:
             ttl = int(change_ttl)
         elif existing is not None and existing.ttl is not None:
@@ -520,7 +539,13 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
                 # was imported); one holding none of it is somebody else's,
                 # left as it is when ours is gone.
                 live = records_in_zone(await self._list_records_of(managed, name), name)
-                ours = [r for r in live if not unmanaged_records([r], name, managed_records or [])]
+                ours = [
+                    r
+                    for r in live
+                    if not unmanaged_records(
+                        [r], name, managed_records or [], self.legacy_txt_strings
+                    )
+                ]
                 if not ours:
                     logger.info(
                         "google_dns.apply_zone.delete_left_private_zone",
@@ -580,7 +605,9 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
                 zone=apex,
             )
             return
-        index = managed_value_index(managed_records, apex, self._absolutize)
+        index = managed_value_index(
+            managed_records, apex, self._absolutize, self.legacy_txt_strings
+        )
         apex_fqdn = normalize_fqdn(apex)
         rrsets = await asyncio.to_thread(
             self._wrap_call,
@@ -599,7 +626,7 @@ class GoogleCloudDNSDriver(CloudDNSDriverBase):
             if not candidates:
                 continue
             rrdatas = self._rrdatas(rrset)
-            kept = [v for v in rrdatas if not value_is_managed(v, candidates)]
+            kept = [v for v in rrdatas if self._live_key(rtype, v, apex) not in candidates]
             if len(kept) == len(rrdatas):
                 continue  # none of this rrset's values are ours
             ops.append((rrset, kept or None))

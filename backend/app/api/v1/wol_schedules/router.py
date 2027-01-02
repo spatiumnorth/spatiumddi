@@ -620,6 +620,7 @@ async def run_now(schedule_id: uuid.UUID, db: DB, current_user: CurrentUser) -> 
             trigger="manual",
             actor_id=current_user.id,
             actor_display=current_user.display_name,
+            actor_source=current_user.auth_source,
             apply_gate=False,
             resolve_user=principal,
             db=db,
@@ -979,6 +980,11 @@ async def delete_calendar(calendar_id: uuid.UUID, db: DB, current_user: CurrentU
     await db.commit()
 
 
+# The web server ends a request after 60 s, so Sync now gives the calendar's
+# server less than that, or its answer is never seen (#6946).
+SYNC_NOW_FETCH_SECONDS = 20.0
+
+
 @router.post(
     "/calendars/{calendar_id}/sync-now",
     response_model=CalendarSyncResult,
@@ -991,7 +997,7 @@ async def sync_calendar_now(
     operator feedback) reusing the shared reconciler. A transient fetch failure
     surfaces as a generic 502 (the specific error is persisted on the row's
     ``last_sync_error`` and the audit log, never echoed to the caller); a parse
-    failure returns a ``status='error'`` result (the row's error state is
+    failure or a refused address returns a ``status='error'`` result (the row's error state is
     persisted either way)."""
     row = await db.get(WolCalendar, calendar_id)
     if row is None:
@@ -1004,7 +1010,7 @@ async def sync_calendar_now(
     try:
         # force=True: an explicit operator click may legitimately empty a
         # cleared calendar (the beat sweep keeps the zero-result guard).
-        summary = await sync_calendar(db, row, force=True)
+        summary = await sync_calendar(db, row, force=True, fetch_deadline=SYNC_NOW_FETCH_SECONDS)
     except Exception as exc:  # noqa: BLE001 — transient re-raise from the reconciler
         await db.refresh(row)
         write_audit(

@@ -40,6 +40,7 @@ const catalog: ZoneTemplateCatalog = {
           default: null,
           placeholder: null,
           hint: null,
+          name_target: false,
         },
       ],
     },
