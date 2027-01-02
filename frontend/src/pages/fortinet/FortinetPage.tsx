@@ -39,6 +39,8 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
+import { uncoveredTitle } from "@/lib/driftTitle";
 
 // ── Page ─────────────────────────────────────────────────────────────
 
@@ -46,10 +48,8 @@ export function FortinetPage() {
   // #1340 — every write on this integration takes a superadmin (its
   // router's create / update / delete / sync / test handlers take
   // SuperAdmin), so a read-only user is offered none of them.
-  const superadminGate = permissionGate(
-    usePermissions().isSuperadmin,
-    NEEDS_SUPERADMIN,
-  );
+  const { isSuperadmin } = usePermissions();
+  const superadminGate = permissionGate(isSuperadmin, NEEDS_SUPERADMIN);
   const qc = useQueryClient();
   const {
     data: firewalls = [],
@@ -107,7 +107,9 @@ export function FortinetPage() {
               <Flame className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">FortiGate Firewalls</h1>
               <span className="text-xs text-muted-foreground">
-                {firewalls.length} configured
+                {listError
+                  ? "count unavailable"
+                  : `${firewalls.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">
@@ -144,9 +146,11 @@ export function FortinetPage() {
         <div className="mt-3 flex items-start gap-2 rounded-md border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-xs text-sky-800 dark:text-sky-300 max-w-3xl">
           <Rss className="mt-0.5 h-3.5 w-3.5 flex-shrink-0" />
           <span>
-            FortiGate enforcement is credential-free — create a block-list feed
-            (Security → Firewall feeds) and point the FortiGate External Threat
-            Feed at it. No write access to the FortiGate is required.
+            FortiGate enforcement is credential-free —{" "}
+            {isSuperadmin
+              ? "create a block-list feed (Security → Firewall feeds) and point the FortiGate External Threat Feed at it."
+              : "a superadmin can create a block-list feed (Security → Firewall feeds) to point the FortiGate External Threat Feed at."}{" "}
+            No write access to the FortiGate is required.
           </span>
         </div>
       </div>
@@ -321,7 +325,7 @@ export function FortinetPage() {
                               syncMut.isPending && syncMut.variables === f.id
                             }
                             className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-50"
-                            title="Sync Now"
+                            title="Queue a sync of this FortiGate now instead of waiting for its interval. It only reads from it and updates the rows mirrored from it."
                             aria-label="Sync Now"
                             {...superadminGate}
                           >
@@ -426,11 +430,7 @@ function DriftBadge({ firewall }: { firewall: FortinetFirewall }) {
   return (
     <span
       className="inline-flex rounded bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-400"
-      title={
-        data.subnets_uncovered_cidrs.length > 0
-          ? `Uncovered: ${data.subnets_uncovered_cidrs.join(", ")}`
-          : undefined
-      }
+      title={uncoveredTitle(data)}
     >
       {data.objects_unlinked} unlinked · {data.subnets_uncovered} uncovered
     </span>
@@ -448,7 +448,11 @@ function ObjectsModal({
 }) {
   // #5099 — Sync Now takes a superadmin (its route does too).
   const { isSuperadmin } = usePermissions();
-  const { data: objects = [], isLoading } = useQuery<FirewallObject[]>({
+  const {
+    data: objects = [],
+    isLoading,
+    error: objectsError,
+  } = useQuery<FirewallObject[]>({
     queryKey: ["fortinet-objects", firewall.id],
     queryFn: () => fortinetApi.listObjects(firewall.id),
   });
@@ -462,9 +466,11 @@ function ObjectsModal({
           </p>
         ) : objects.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            {isSuperadmin
-              ? "No address objects mirrored from this firewall yet. Run a sync first."
-              : "No address objects mirrored from this firewall yet. A superadmin can run a sync."}
+            <ListEmpty error={objectsError} what="the mirrored objects">
+              {isSuperadmin
+                ? "No address objects mirrored from this firewall yet. Run a sync first."
+                : "No address objects mirrored from this firewall yet. A superadmin can run a sync."}
+            </ListEmpty>
           </p>
         ) : (
           <div className="max-h-[60vh] overflow-auto rounded-md border">
@@ -586,6 +592,11 @@ function FirewallModal({
     { host, port },
     firewall && { host: firewall.host, port: firewall.port },
     () => setApiToken(""),
+    firewall && {
+      stored: { verifyTls: firewall.verify_tls },
+      verifyTls,
+      caBundle: caBundlePem,
+    },
   );
   const mustEnter = reask.asks(firewall?.api_token_present);
   const [spaceId, setSpaceId] = useState(firewall?.ipam_space_id ?? "");
@@ -607,20 +618,21 @@ function FirewallModal({
   );
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<FortinetTestResult | null>(null);
+  const testBody = {
+    firewall_id: firewall?.id,
+    host: host || undefined,
+    port,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundlePem || undefined,
+    vdom: vdom || undefined,
+    api_token: apiToken || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<FortinetTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      fortinetApi.test({
-        firewall_id: firewall?.id,
-        host: host || undefined,
-        port,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundlePem || undefined,
-        vdom: vdom || undefined,
-        api_token: apiToken || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => fortinetApi.test(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

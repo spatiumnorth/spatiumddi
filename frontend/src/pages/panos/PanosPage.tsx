@@ -41,6 +41,8 @@ import {
 } from "@/hooks/usePermissions";
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
+import { uncoveredTitle } from "@/lib/driftTitle";
 
 // ── Setup guide ─────────────────────────────────────────────────────
 // Steps an operator follows in the PAN-OS / Panorama web UI to mint a
@@ -133,7 +135,9 @@ export function PanosPage() {
               <ShieldAlert className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">Palo Alto Firewalls</h1>
               <span className="text-xs text-muted-foreground">
-                {firewalls.length} configured
+                {listError
+                  ? "count unavailable"
+                  : `${firewalls.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">
@@ -342,7 +346,7 @@ export function PanosPage() {
                               syncMut.isPending && syncMut.variables === f.id
                             }
                             className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-50"
-                            title="Sync Now"
+                            title="Queue a sync of this PAN-OS firewall or Panorama now instead of waiting for its interval. It only reads from it and updates the rows mirrored from it."
                             aria-label="Sync Now"
                             {...superadminGate}
                           >
@@ -447,11 +451,7 @@ function DriftBadge({ firewall }: { firewall: PANOSFirewall }) {
   return (
     <span
       className="inline-flex rounded bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-700 dark:text-amber-400"
-      title={
-        data.subnets_uncovered_cidrs.length > 0
-          ? `Uncovered: ${data.subnets_uncovered_cidrs.join(", ")}`
-          : undefined
-      }
+      title={uncoveredTitle(data)}
     >
       {data.objects_unlinked} unlinked · {data.subnets_uncovered} uncovered
     </span>
@@ -469,7 +469,11 @@ function ObjectsModal({
 }) {
   // #5099 — Sync Now takes a superadmin (its route does too).
   const { isSuperadmin } = usePermissions();
-  const { data: objects = [], isLoading } = useQuery<FirewallObject[]>({
+  const {
+    data: objects = [],
+    isLoading,
+    error: objectsError,
+  } = useQuery<FirewallObject[]>({
     queryKey: ["panos-objects", firewall.id],
     queryFn: () => panosApi.listObjects(firewall.id),
   });
@@ -483,9 +487,11 @@ function ObjectsModal({
           </p>
         ) : objects.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            {isSuperadmin
-              ? "No address objects mirrored from this firewall yet. Run a sync first."
-              : "No address objects mirrored from this firewall yet. A superadmin can run a sync."}
+            <ListEmpty error={objectsError} what="the mirrored objects">
+              {isSuperadmin
+                ? "No address objects mirrored from this firewall yet. Run a sync first."
+                : "No address objects mirrored from this firewall yet. A superadmin can run a sync."}
+            </ListEmpty>
           </p>
         ) : (
           <div className="max-h-[60vh] overflow-auto rounded-md border">
@@ -612,6 +618,11 @@ export function FirewallModal({
     { host, port },
     firewall && { host: firewall.host, port: firewall.port },
     () => setApiKey(""),
+    firewall && {
+      stored: { verifyTls: firewall.verify_tls },
+      verifyTls,
+      caBundle: caBundlePem,
+    },
   );
   const mustEnter = reask.asks(firewall?.api_key_present);
   const [username, setUsername] = useState("");
@@ -636,31 +647,44 @@ export function FirewallModal({
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<PANOSTestResult | null>(null);
+  const testBody = {
+    firewall_id: firewall?.id,
+    host: host || undefined,
+    port,
+    verify_tls: verifyTls,
+    ca_bundle_pem: caBundlePem || undefined,
+    api_version: apiVersion || undefined,
+    is_panorama: isPanorama,
+    vsys: vsys || undefined,
+    device_group: deviceGroup || undefined,
+    api_key: authMode === "api_key" && apiKey ? apiKey : undefined,
+    username: authMode === "keygen" && username ? username : undefined,
+    password: authMode === "keygen" && password ? password : undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<PANOSTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      panosApi.test({
-        firewall_id: firewall?.id,
-        host: host || undefined,
-        port,
-        verify_tls: verifyTls,
-        ca_bundle_pem: caBundlePem || undefined,
-        api_version: apiVersion || undefined,
-        is_panorama: isPanorama,
-        vsys: vsys || undefined,
-        device_group: deviceGroup || undefined,
-        api_key: authMode === "api_key" && apiKey ? apiKey : undefined,
-        username: authMode === "keygen" && username ? username : undefined,
-        password: authMode === "keygen" && password ? password : undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => panosApi.test(testBody),
+    onMutate: startTest,
     onSuccess: (result) => {
-      setTestResult(result);
       // A keygen test mints and returns a fresh API key — capture it into the
       // form so the operator doesn't have to paste it manually.
-      if (result.ok && result.api_key) {
-        setApiKey(result.api_key);
+      const minted = result.ok ? result.api_key : undefined;
+      setTestResult(
+        result,
+        minted
+          ? // The answer is for the form as it stands with the minted key.
+            (tested) => ({
+              ...tested,
+              api_key: minted,
+              username: undefined,
+              password: undefined,
+            })
+          : undefined,
+      );
+      if (minted) {
+        setApiKey(minted);
         setAuthMode("api_key");
       }
     },
@@ -927,6 +951,7 @@ export function FirewallModal({
             >
               <input
                 className={`${inputCls} font-mono text-[11px]`}
+                autoComplete="new-password"
                 type="password"
                 value={apiKey}
                 onChange={(e) => setApiKey(e.target.value)}

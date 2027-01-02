@@ -49,6 +49,10 @@ IP_STATUSES_INTEGRATION_OWNED: frozenset[str] = frozenset(
         "kubernetes-service",
         "proxmox-vm",
         "proxmox-lxc",
+        # VMware vSphere mirror (issue #4740): a VM guest address / an ESXi host
+        # whose vCenter inventory name is its IP.
+        "vsphere-vm",
+        "vsphere-host",
         "tailscale-node",
         # NetBird peer mirror (issue #603). One row per NetBird peer's
         # overlay IP, mirrored from the management API. Read-only — the
@@ -135,15 +139,35 @@ class IPSpace(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         # see it and the INSERT 500'd on the constraint (#491). Scoping
         # uniqueness to live rows matches the soft-delete semantics — same
         # pattern as uq_dhcp_scope_group_subnet (b67286f).
+        #
+        # Multi-tenancy (#4263): a name is unique install-wide among spaces
+        # without a tenant (exactly as before) and unique per tenant among
+        # spaces with one, so two customers may both own "Corporate".
         Index(
             "ix_ip_space_name",
             "name",
             unique=True,
-            postgresql_where=sa_text("deleted_at IS NULL"),
+            postgresql_where=sa_text("deleted_at IS NULL AND tenant_id IS NULL"),
+        ),
+        Index(
+            "ix_ip_space_tenant_name",
+            "tenant_id",
+            "name",
+            unique=True,
+            postgresql_where=sa_text("deleted_at IS NULL AND tenant_id IS NOT NULL"),
         ),
     )
 
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    # The tenant boundary (#4263). NULL = an ordinary install-wide space that
+    # only non-tenant users see. Blocks, subnets and addresses inherit it from
+    # their space. RESTRICT: a tenant that still owns a space cannot be deleted.
+    tenant_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("tenant.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     tags: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
@@ -394,6 +418,14 @@ class IPBlock(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     meraki_org_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("meraki_org.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
+    # VMware vSphere provenance (issue #4740) — IP rows mirrored from a vCenter
+    # VM guest address or ESXi host. Cascades on target delete.
+    vsphere_target_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("vsphere_target.id", ondelete="CASCADE"),
         nullable=True,
         index=True,
     )
@@ -700,6 +732,14 @@ class Subnet(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     last_discovery_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # #6268 — the latest sweep, while it has not finished: ``running`` from its
+    # first ping (``discovery_unfinished_at`` is then its start), or why it was
+    # stopped or withheld (and when). Both NULL once a sweep finishes;
+    # ``last_discovery_at`` above keeps the last one that did.
+    discovery_unfinished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    discovery_unfinished_reason: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     # ── Fragile-device probe suppression (issue #722) ─────────────────
     # "Do not send SpatiumDDI's own active probes at anything in here."
@@ -942,6 +982,14 @@ class Subnet(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         nullable=True,
         index=True,
     )
+    # VMware vSphere provenance (issue #4740) — IP rows mirrored from a vCenter
+    # VM guest address or ESXi host. Cascades on target delete.
+    vsphere_target_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("vsphere_target.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
 
     # Computed / cached. ``total_ips`` is BigInteger because IPv6 subnets can
     # be as large as 2^64 addresses (a /64 — the standard LAN size) which
@@ -997,6 +1045,11 @@ class Subnet(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     )
 
 
+# The end of the description that the cloud mirror writes for an address beside
+# a network card's own one. ``IPAddress.unnamed_cloud_secondary`` reads it.
+CLOUD_SECONDARY = ", secondary address"
+
+
 class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """Individual IP address within a subnet."""
 
@@ -1004,7 +1057,20 @@ class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __table_args__ = (
         Index("ix_ip_address_address", "address"),
         Index("ix_ip_address_decom_date", "decom_date"),
+        # #6411: every device sighting looks its MAC up. Partial, because
+        # equality never matches a null and many addresses have no MAC.
+        Index(
+            "ix_ip_address_mac_address",
+            "mac_address",
+            postgresql_where=sa_text("mac_address IS NOT NULL"),
+        ),
         UniqueConstraint("subnet_id", "address", name="uq_ip_address_subnet_address"),
+        # The foreign key's own lookup when the row pointed at is deleted (#6277).
+        Index(
+            "ix_ip_address_dns_record_id",
+            "dns_record_id",
+            postgresql_where=sa_text("dns_record_id IS NOT NULL"),
+        ),
     )
 
     subnet_id: Mapped[uuid.UUID] = mapped_column(
@@ -1035,6 +1101,9 @@ class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     hostname: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     fqdn: Mapped[str | None] = mapped_column(String(512), nullable=True)
     mac_address: Mapped[str | None] = mapped_column(MACADDR, nullable=True)
+    # DHCPv6 DUID (#3900) — the reservation identifier for a ``static_dhcp``
+    # IPv6 address that has no MAC. Canonical colon-hex; IPv6 rows only.
+    duid: Mapped[str | None] = mapped_column(String(400), nullable=True)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
 
     # Ownership
@@ -1080,7 +1149,14 @@ class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     # Linked DNS record (A/AAAA).
     dns_record_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("dns_record.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True),
+        ForeignKey(
+            "dns_record.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_ip_address_dns_record",
+        ),
+        nullable=True,
     )
     # DHCP linkage: stored as a string (the DHCP models didn't exist yet when
     # this column landed).
@@ -1204,6 +1280,14 @@ class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
         index=True,
     )
+    # VMware vSphere provenance (issue #4740) — IP rows mirrored from a vCenter
+    # VM guest address or ESXi host. Cascades on target delete.
+    vsphere_target_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("vsphere_target.id", ondelete="CASCADE"),
+        nullable=True,
+        index=True,
+    )
 
     # ── Device profiling — populated by the auto-profile pipeline ────
     # ``last_profiled_at`` is the timestamp of the last *successful*
@@ -1218,7 +1302,12 @@ class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     last_profile_scan_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("nmap_scan.id", ondelete="SET NULL"),
+        ForeignKey(
+            "nmap_scan.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_ip_address_last_profile_scan",
+        ),
         nullable=True,
     )
 
@@ -1235,6 +1324,11 @@ class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     device_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
     device_class: Mapped[str | None] = mapped_column(String(50), nullable=True)
     device_manufacturer: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    # #5022 — the operator's explicit icon (``mdi:<name>``). NULL = automatic:
+    # the effective icon resolves from the device class / role at read time.
+    # Never touches ``user_modified_at``: choosing an icon must not lock the
+    # row's soft fields against integration reconcilers.
+    icon: Mapped[str | None] = mapped_column(String(80), nullable=True)
 
     # Stamped by the API write path when an operator edits the row's
     # soft fields (hostname / description / status / mac_address).
@@ -1259,6 +1353,21 @@ class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     imported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     subnet: Mapped[Subnet] = relationship("Subnet", back_populates="addresses")
+
+    @property
+    def unnamed_cloud_secondary(self) -> bool:
+        """An address that the cloud mirror knows, and not whose it is (#7008).
+
+        A network card at AWS has secondary addresses beside its own one, on
+        EKS those of the pods. Nobody has named this one, so a mirror that
+        knows who has it takes the row over, and it is no host of its own. The
+        words tell it from a machine whose name has no letter that DNS allows.
+        """
+        return (
+            self.cloud_endpoint_id is not None
+            and not self.hostname
+            and self.description.endswith(CLOUD_SECONDARY)
+        )
 
 
 class SubnetDomain(UUIDPrimaryKeyMixin, TimestampMixin, Base):
@@ -1315,8 +1424,8 @@ class IpMacHistory(UUIDPrimaryKeyMixin, Base):
     Doubles as the new-device-watch sighting store (issue #459): each row's
     ``classification`` distinguishes a never-before-seen MAC (``new``) from one
     the operator has acknowledged (``acknowledged``) or that is part of the
-    known fleet / allowlist (``known``). ``source`` records which ingestion path
-    first/last touched it; ``is_randomized`` flags a locally-administered
+    known fleet / allowlist (``known``). ``source`` records which path last
+    saw it, or wrote it if none has; ``is_randomized`` flags a locally-administered
     (privacy-randomised) MAC so the ``new_mac_seen`` alert can skip it by
     default and avoid a reconnection storm.
     """
@@ -1345,7 +1454,8 @@ class IpMacHistory(UUIDPrimaryKeyMixin, Base):
     classification: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default=sa_text("'new'")
     )
-    # sweep | snmp | dhcp_lease | l2_sniff  — which path first/last observed it
+    # sweep | snmp | dhcp_lease | l2_sniff (observations), ipam | dhcp_static |
+    # unifi | proxmox (writes, #5966) — a write never replaces an observation
     source: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default=sa_text("'sweep'")
     )
@@ -1377,7 +1487,6 @@ class MACAllowlist(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "mac_address IS NOT NULL OR oui_prefix IS NOT NULL",
             name="ck_mac_allowlist_one_key",
         ),
-        Index("ix_mac_allowlist_mac", "mac_address"),
         # Partial-unique so an OUI prefix can't be allowlisted twice (the DB is
         # the source of truth, not a racy check-then-insert). NULLs are exempt
         # (rows keyed on mac_address only).

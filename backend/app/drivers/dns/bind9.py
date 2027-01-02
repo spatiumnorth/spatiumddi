@@ -22,10 +22,18 @@ from typing import Any
 import structlog
 from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
 
+from app.core.address_text import parse_address
+from app.core.blocklist_names import exception_name, max_rendered_length, render_name
 from app.core.dns_names import strip_control_chars
 from app.drivers.dns._axfr import resolve_server_address, send_rfc2136_update
 from app.drivers.dns._caa import caa_presentation
-from app.drivers.dns._forwarders import bind_zone_forwarders, bind_zone_tls_statement
+from app.drivers.dns._forwarders import (
+    bind_zone_forwarder,
+    bind_zone_forwarders,
+    bind_zone_tls_statement,
+    safe_tls_hostname,
+    zone_tls_statement_name,
+)
 from app.drivers.dns._txt import quote_txt as _quote_txt
 from app.drivers.dns.base import (
     ConfigBundle,
@@ -136,11 +144,15 @@ def _redirect_rdata(target: str) -> str | None:
     different policy from the same rows.
     """
     text = str(target).strip()
+    if "%" in text:
+        # A zone index: neither an address nor a name a zone file can hold.
+        return None
     try:
         ip = ipaddress.ip_address(text)
     except ValueError:
-        name = strip_control_chars(text.rstrip("."))
-        if not name or any(c.isspace() for c in name) or ".." in name:
+        # The rendered form, not the text: the A-label of a non-ASCII target.
+        name = render_name(strip_control_chars(text.rstrip(".")))
+        if name is None:
             return None
         return f"CNAME {name}."
     return f"{'AAAA' if ip.version == 6 else 'A'} {ip}"
@@ -167,7 +179,7 @@ def _sinkhole_rdatas(sinkhole_ip: str | None) -> tuple[str, ...]:
     text = str(sinkhole_ip).strip() if sinkhole_ip is not None else ""
     if text:
         try:
-            ip = ipaddress.ip_address(text)
+            ip = parse_address(text)
         except ValueError:
             pass  # unusable: answer with the defaults, as the agent does
         else:
@@ -256,6 +268,31 @@ def _shared_zone_views(
     return shared
 
 
+def _master_tokens(zone: ZoneData, tsig_keys: Sequence[Any] = ()) -> list[str]:
+    """``primaries`` tokens of a secondary / stub zone (#3568).
+
+    Mirrors ``_format_master`` in the agent's BIND9 renderer: ``ip [port n]
+    [key k] [tls t]``, a key the bundle does not hold left off, an explicit
+    port 53 never given ``tls``.
+    """
+    opts = {m: (key, host) for m, key, host in zone.master_options}
+    known = {
+        (getattr(k, "name", "") or "").rstrip(".").lower(): getattr(k, "name", "")
+        for k in tsig_keys
+    }
+    out: list[str] = []
+    for master in zone.masters:
+        key, host = opts.get(master, (None, None))
+        safe = safe_tls_hostname(host)
+        token = bind_zone_forwarder(master, zone_tls_statement_name(safe) if safe else None)
+        token, _sep, tls_part = token.partition(" tls ")
+        name = known.get((key or "").rstrip(".").lower()) if key else None
+        if name:
+            token += f' key "{name}"'
+        out.append(f"{token} tls {tls_part}" if tls_part else token)
+    return out
+
+
 def _zone_forward_view(zone: ZoneData) -> dict[str, Any]:
     """The bundle-shaped mapping ``_forwarders`` reads, from a ``ZoneData``."""
     return {
@@ -307,7 +344,7 @@ class BIND9Driver(DNSDriver):
         # Key by (view_name, name): under split-horizon (issue #24) the same
         # zone name appears once per view, so a name-only key would collapse
         # the copies and drop all but one view's stanza from the preview.
-        zone_stanzas = {(z.view_name, z.name): self.render_zone_config(z) for z in zones}
+        zone_stanzas = {(z.view_name, z.name): self.render_zone_config(z, tsig_keys) for z in zones}
         zone_in_view = _shared_zone_views(zones, views)
         # One ``tls`` statement per upstream hostname a TLS forward zone uses
         # (#2121), rendered above ``options`` exactly as the agent does.
@@ -317,6 +354,13 @@ class BIND9Driver(DNSDriver):
             if z.zone_type == "forward"
             for host in [bind_zone_forwarders(_zone_forward_view(z))[1]]
             if host
+        } | {
+            safe
+            for z in zones
+            if z.zone_type in ("secondary", "slave", "stub")
+            for _m, _key, host in z.master_options
+            for safe in [safe_tls_hostname(host)]
+            if safe
         }
         zone_tls_statements = "".join(bind_zone_tls_statement(h) for h in sorted(zone_tls_hosts))
 
@@ -331,6 +375,12 @@ class BIND9Driver(DNSDriver):
             tsig_keys=tsig_keys,
             allow_transfer_items=_allow_transfer_items(
                 getattr(options, "allow_transfer", None), tsig_keys
+            ),
+            allow_transfer_transport=(
+                "transport tls "
+                if getattr(options, "allow_transfer_tls_only", False)
+                and getattr(options, "dot_enabled", False)
+                else ""
             ),
             blocklists=blocklists,
             dnssec_policies=dnssec_policies,
@@ -348,7 +398,7 @@ class BIND9Driver(DNSDriver):
             tls_cert_present=True,
         )
 
-    def render_zone_config(self, zone: ZoneData) -> str:
+    def render_zone_config(self, zone: ZoneData, tsig_keys: Sequence[Any] = ()) -> str:
         env = _env()
         tmpl = env.get_template("zone.stanza.j2")
         forwarder_tokens: list[str] = []
@@ -365,6 +415,7 @@ class BIND9Driver(DNSDriver):
             zone=zone,
             update_clause=_render_update_clause(zone),
             forwarder_tokens=forwarder_tokens,
+            master_tokens=_master_tokens(zone, tsig_keys),
         )
 
     def render_zone_file(self, zone: ZoneData, records: list[RecordData]) -> str:
@@ -391,7 +442,12 @@ class BIND9Driver(DNSDriver):
         tmpl = env.get_template("rpz.zone.j2")
 
         rendered: list[str] = []
-        excluded = {d.lower() for d in blocklist.exceptions}
+        max_len = max_rendered_length(blocklist.rpz_zone_name)
+        excluded = {
+            name
+            for d in blocklist.exceptions
+            if (name := render_name(exception_name(d.lower()), max_len)) is not None
+        }
         # One record per owner name, first writer wins. Two CNAMEs at one
         # owner is "multiple RRs of singleton type" and BIND then refuses
         # the ENTIRE zone, so a single collision disables every other
@@ -402,7 +458,11 @@ class BIND9Driver(DNSDriver):
         for e in blocklist.entries:
             # Feed-sourced domains are untrusted; neutralize control chars
             # so a malformed feed entry can't inject a zone-file line (#597).
-            dom = strip_control_chars(e.domain.lower().rstrip("."))
+            raw = strip_control_chars(e.domain.lower().rstrip("."))
+            # #6418 — one owner named cannot parse refuses the whole zone.
+            dom = render_name(raw, max_len)
+            if dom is None:
+                continue
             # An exception emits ``N`` and ``*.N`` as passthru, so a subdomains-
             # only entry ``*.N`` (adblock ``.N^``, #4037) is the same owner.
             if dom in excluded or dom in seen or dom.removeprefix("*.") in excluded:
@@ -433,6 +493,10 @@ class BIND9Driver(DNSDriver):
                 # otherwise fell through to NXDOMAIN, while the agent
                 # rendered ``rpz-drop`` — two renderers, two policies.
                 rdatas = _sinkhole_rdatas(e.sinkhole_ip)
+            elif e.block_mode == "nodata":  # a list's rpz_policy override (#3575)
+                rdatas = ("CNAME *.",)
+            elif e.block_mode == "drop":
+                rdatas = ("CNAME rpz-drop.",)
             else:  # nxdomain, and a legacy ``refused`` (#2124)
                 # BIND's RPZ has no REFUSED action. ``refused`` used to
                 # render ``rpz-drop`` here and NXDOMAIN on the agent; the
@@ -504,7 +568,8 @@ class BIND9Driver(DNSDriver):
                 update.delete(rel_name, rdtype)
             rdata = rr.value
             if rr.record_type.upper() == "MX":
-                rdata = f"{rr.priority or 10} {rr.value}"
+                prio = rr.priority if rr.priority is not None else 10
+                rdata = f"{prio} {rr.value}"
             elif rr.record_type.upper() == "SRV":
                 rdata = f"{rr.priority or 0} {rr.weight or 0} {rr.port or 0} {rr.value}"
             elif rr.record_type.upper() == "TXT":
@@ -623,6 +688,9 @@ class BIND9Driver(DNSDriver):
             # name so the query-log ingest never has to know which
             # daemon wrote a line (non-negotiable #10).
             "response_log": True,
+            # ``xfer-out`` / ``security`` zone-transfer log lines, shipped
+            # on the query-log stream and stored per zone (#4495).
+            "xfer_log": True,
             "dnssec_inline_signing": True,
             "incremental_updates": "rfc2136",
             "zone_types": ["primary", "secondary", "stub", "forward"],

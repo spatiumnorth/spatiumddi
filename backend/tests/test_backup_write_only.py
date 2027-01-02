@@ -20,6 +20,7 @@ construction, so it is the case that exercises the forcing logic.
 from __future__ import annotations
 
 import errno
+import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -31,6 +32,7 @@ from app.api.v1.backup.targets import (
     _resolve_write_only,
 )
 from app.core.http_etag import etag_matches, format_etag
+from app.services.backup import ownership
 from app.services.backup.targets import (
     DESTINATIONS,
     RetentionLockedError,
@@ -49,6 +51,19 @@ from app.services.backup.targets.https_put import (
     is_single_object_url,
 )
 from app.services.backup.targets.s3 import _lock_headers, _lock_mode
+
+
+@pytest.fixture(autouse=True)
+def _every_archive_is_ours(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are about retention's arithmetic, not about whose archives
+    it may count (test_backup_retention_ownership_6578.py)."""
+
+    async def _identity(_db: object) -> str:
+        return "cluster"
+
+    monkeypatch.setattr(ownership, "database_identity", _identity)
+    monkeypatch.setattr(ownership, "is_own", lambda _name, _tag: True)
+
 
 # ── item 1: the locked-object classification ──────────────────────────
 
@@ -737,7 +752,8 @@ async def test_the_probe_still_runs_on_a_collection_url(monkeypatch):
         config={"url": "https://nexus.internal-example.test/repository/backups"}
     )
     assert result["ok"] is True
-    assert sent["url"].endswith("/spatiumddi-test-probe.bin")
+    # A name of its own for each test (#7139).
+    assert re.search(r"/spatiumddi-test-\d{8}-\d{6}-[0-9a-f]{6}\.bin$", sent["url"])
 
 
 async def _noop():

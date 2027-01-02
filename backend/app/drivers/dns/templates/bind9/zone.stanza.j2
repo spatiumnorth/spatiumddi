@@ -10,12 +10,15 @@ zone "{{ zone.name }}" {
 zone "{{ zone.name }}" {
     type {{ "stub" if zone.zone_type == "stub" else "slave" }};
     file "/var/cache/bind/zones/{{ zone.name }}db";
-    masters { {% for m in zone.masters %}{{ m.replace("@", " port ") }}; {% endfor %}};
+    masters { {% for m in master_tokens %}{{ m }}; {% endfor %}};
     {%- if zone.allow_query %}
     allow-query { {% for a in zone.allow_query %}{{ a }}; {% endfor %}};
     {%- endif %}
     {%- if zone.allow_transfer %}
     allow-transfer { {% for a in zone.allow_transfer %}{{ a }}; {% endfor %}};
+    {%- endif %}
+    {%- if zone.allow_update_forwarding and zone.zone_type != "stub" %}
+    allow-update-forwarding { {% for a in zone.allow_update_forwarding %}{{ a }}; {% endfor %}};
     {%- endif %}
 };
 {%- else %}

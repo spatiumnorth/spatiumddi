@@ -1,4 +1,5 @@
 import { useModuleOn } from "@/hooks/useModuleOn";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import { Field } from "@/components/ui/field";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
@@ -38,6 +39,7 @@ import {
 import { secondsFieldError, SYNC_INTERVAL_BOUNDS } from "@/lib/seconds";
 import { CredentialChip } from "@/components/CredentialChip";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 // ── Setup guide ─────────────────────────────────────────────────────
 // One-shot snippet operators can paste into the Tailscale admin
@@ -93,6 +95,9 @@ export function TailscalePage() {
     mutationFn: (id: string) => tailscaleApi.deleteTenant(id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["tailscale-tenants"] });
+      // Its zone and records go with it (#7613).
+      qc.invalidateQueries({ queryKey: ["dns-zones"] });
+      qc.invalidateQueries({ queryKey: ["dns-records"] });
       setDel(null);
     },
   });
@@ -128,7 +133,9 @@ export function TailscalePage() {
               <Waypoints className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">Tailscale Tenants</h1>
               <span className="text-xs text-muted-foreground">
-                {tenants.length} configured
+                {listError
+                  ? "count unavailable"
+                  : `${tenants.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">
@@ -312,7 +319,7 @@ export function TailscalePage() {
                               syncMut.isPending && syncMut.variables === t.id
                             }
                             className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-50"
-                            title="Sync Now"
+                            title="Queue a sync of this tailnet now instead of waiting for its interval. It only reads from it and updates the rows mirrored from it."
                             aria-label="Sync Now"
                             {...superadminGate}
                           >
@@ -432,18 +439,17 @@ function TenantModal({
   const [showGuide, setShowGuide] = useState(!editing);
   const [error, setError] = useState("");
 
-  const [testResult, setTestResult] = useState<TailscaleTestResult | null>(
-    null,
-  );
+  const testBody = {
+    tenant_id: tenant?.id,
+    tailnet: tailnet || undefined,
+    api_key: apiKey || undefined,
+  };
+  const [testResult, setTestResult, startTest] =
+    useTestResult<TailscaleTestResult>(testBody);
 
   const testMut = useMutation({
-    mutationFn: () =>
-      tailscaleApi.testConnection({
-        tenant_id: tenant?.id,
-        tailnet: tailnet || undefined,
-        api_key: apiKey || undefined,
-      }),
-    onMutate: () => setTestResult(null),
+    mutationFn: () => tailscaleApi.testConnection(testBody),
+    onMutate: startTest,
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
@@ -456,6 +462,7 @@ function TenantModal({
 
   const saveMut = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       if (editing) {
         const update: TailscaleTenantUpdate = {
           name,
@@ -500,6 +507,9 @@ function TenantModal({
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["tailscale-tenants"] });
+      // Another DNS group, or none, gives the mesh's zone back (#7613).
+      qc.invalidateQueries({ queryKey: ["dns-zones"] });
+      qc.invalidateQueries({ queryKey: ["dns-records"] });
       onClose();
     },
     onError: (e) => setError(errMsg(e, "Failed to save tenant")),
@@ -594,6 +604,7 @@ function TenantModal({
           </Field>
           <Field label="API key">
             <input
+              autoComplete="new-password"
               type="password"
               className={`${inputCls} font-mono text-[11px]`}
               value={apiKey}

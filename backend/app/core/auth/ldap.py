@@ -23,6 +23,8 @@ from ldap3.core.exceptions import (
 )
 from ldap3.utils.conv import escape_filter_chars
 
+from app.core.auth.backup_list import split_backup_list
+from app.core.auth.number_config import read_number
 from app.core.auth.user_sync import ExternalAuthResult
 from app.core.crypto import decrypt_dict
 from app.models.auth_provider import AuthProvider
@@ -90,7 +92,10 @@ class LDAPConfig:
     @classmethod
     def from_provider(cls, provider: AuthProvider) -> LDAPConfig:
         cfg = provider.config or {}
-        secrets = decrypt_dict(provider.secrets_encrypted) if provider.secrets_encrypted else {}
+        try:
+            secrets = decrypt_dict(provider.secrets_encrypted) if provider.secrets_encrypted else {}
+        except ValueError as exc:
+            raise LDAPServiceError(f"stored secrets cannot be read: {exc}") from exc
 
         host = str(cfg.get("host") or "").strip()
         if not host:
@@ -107,18 +112,12 @@ class LDAPConfig:
             raise LDAPServiceError("config.user_filter must contain the {username} placeholder")
 
         use_ssl = bool(cfg.get("use_ssl", True))
-        port_raw = cfg.get("port")
-        port = int(port_raw) if port_raw is not None else (636 if use_ssl else 389)
+        try:
+            port = read_number(cfg, "port", 636 if use_ssl else 389)
+        except ValueError as exc:
+            raise LDAPServiceError(str(exc)) from exc
 
-        backup_raw = cfg.get("backup_hosts") or []
-        backup_hosts: list[str] = []
-        if isinstance(backup_raw, list):
-            backup_hosts = [str(h).strip() for h in backup_raw if str(h).strip()]
-        elif isinstance(backup_raw, str):
-            # Accept a comma-or-newline-separated string for convenience.
-            backup_hosts = [
-                tok.strip() for tok in backup_raw.replace("\n", ",").split(",") if tok.strip()
-            ]
+        backup_hosts = split_backup_list(cfg.get("backup_hosts"))
 
         return cls(
             host=host,
@@ -202,8 +201,13 @@ def _open(cfg: LDAPConfig, user: str, password: str) -> Connection:
         receive_timeout=10,
     )
     if cfg.start_tls and not cfg.use_ssl:
-        conn.open()
-        conn.start_tls()
+        # Nothing is asked of the directory before the bind (#6683): left to
+        # itself ldap3 reads the schema here, which Active Directory / Samba
+        # refuse with operationsError to anyone not bound yet. ``bind`` reads
+        # the same facts afterwards. Never bind before StartTLS instead: that
+        # sends the password in clear text.
+        conn.open(read_server_info=False)
+        conn.start_tls(read_server_info=False)
     conn.bind()
     return conn
 
@@ -238,7 +242,10 @@ def _attr_list(entry: Any, name: str) -> list[str]:
 
 def _search_user(conn: Connection, cfg: LDAPConfig, username: str) -> dict | None:
     """Returns a dict like {'dn': ..., 'attributes': {...}} or None if not found."""
-    filt = cfg.user_filter.format(username=escape_filter_chars(username))
+    try:
+        filt = cfg.user_filter.format(username=escape_filter_chars(username))
+    except Exception as exc:  # a stray brace or another {name} in the stored filter
+        raise LDAPServiceError("config.user_filter is not a usable filter") from exc
     conn.search(
         search_base=cfg.user_base_dn,
         search_filter=filt,
@@ -309,6 +316,8 @@ def authenticate_ldap(
 
     try:
         found = _search_user(service, cfg, username)
+    except LDAPException as exc:  # e.g. a user_base_dn the server does not have
+        raise LDAPServiceError(f"LDAP error during user search: {exc}") from exc
     finally:
         service.unbind()
 
@@ -342,7 +351,23 @@ def test_connection(
     """Structured probe for the admin "Test connection" button.
 
     Never raises — returns ``{ok, message, details}``.
+    ``details["user_bind"]`` is ``"rejected"`` only when the server itself
+    refused the tested user's password, which is what the caller counts as a
+    wrong answer.
     """
+    try:
+        return _probe(provider, username, password)
+    except LDAPException as exc:
+        return {"ok": False, "message": f"LDAP error: {exc}", "details": {}}
+    except LDAPServiceError as exc:
+        return {"ok": False, "message": str(exc), "details": {}}
+    except Exception as exc:  # noqa: BLE001 — e.g. a user_filter with stray braces
+        # The type only: some of these errors quote the value they choked on.
+        logger.warning("ldap_probe_failed", error_type=type(exc).__name__)
+        return {"ok": False, "message": f"probe failed: {type(exc).__name__}", "details": {}}
+
+
+def _probe(provider: AuthProvider, username: str | None, password: str | None) -> dict[str, Any]:
     try:
         cfg = LDAPConfig.from_provider(provider)
     except LDAPServiceError as exc:
@@ -374,7 +399,10 @@ def test_connection(
                 },
             }
 
-        found = _search_user(service, cfg, username)
+        try:
+            found = _search_user(service, cfg, username)
+        except (LDAPServiceError, LDAPException) as exc:
+            return {"ok": False, "message": f"user search failed: {exc}", "details": {}}
         if found is None:
             return {
                 "ok": False,
@@ -399,9 +427,17 @@ def test_connection(
                 user_conn.unbind()
                 details["user_bind"] = "ok"
             except (LDAPInvalidCredentialsResult, LDAPBindError):
+                details["user_bind"] = "rejected"
                 return {
                     "ok": False,
                     "message": "user password rejected",
+                    "details": details,
+                }
+            except LDAPException as exc:
+                # The server went away or would not try: no answer either way.
+                return {
+                    "ok": False,
+                    "message": f"the user's password could not be checked: {exc}",
                     "details": details,
                 }
 

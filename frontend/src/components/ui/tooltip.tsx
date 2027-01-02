@@ -277,7 +277,7 @@ export function TooltipLayer() {
         zIndex: 100000,
         pointerEvents: "none",
       }}
-      className="rounded-md border border-border bg-popover px-2 py-1 text-xs leading-snug text-popover-foreground shadow-md [overflow-wrap:anywhere]"
+      className="rounded-md border border-border bg-popover px-2 py-1 text-xs leading-snug text-popover-foreground shadow-md whitespace-pre-line [overflow-wrap:anywhere]"
     >
       {shown.text}
     </div>,

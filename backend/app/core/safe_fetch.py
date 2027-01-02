@@ -68,6 +68,8 @@ DEFAULT_MAX_REDIRECTS = 5
 TARGET_REFUSED_MESSAGE = "feed URL target is not permitted"
 SCHEME_REFUSED_MESSAGE = "feed URL must use http or https"
 REDIRECT_LIMIT_MESSAGE = "feed URL exceeded the redirect limit"
+CROSS_HOST_REDIRECT_MESSAGE = "feed URL redirected to a different host"
+RESPONSE_TOO_LARGE_MESSAGE = "feed response is larger than the allowed size"
 
 Resolver = Callable[[str, int], Awaitable[list[str]]]
 
@@ -345,12 +347,20 @@ async def safe_get_text(
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     transport: httpx.AsyncBaseTransport | None = None,
     refuse_html: bool = False,
+    max_bytes: int | None = None,
+    same_host_redirects: bool = False,
 ) -> str:
     """GET ``url`` through all three checks and return the body text.
 
     With ``refuse_html`` a ``Content-Type: text/html`` (or xhtml) answer is
     refused with :class:`FetchRefusedError` (#3607): a captive portal, login
     page or 404 page served with status 200 is not the data feed asked for.
+
+    With ``max_bytes`` the body is read as a stream and the fetch is refused
+    (:class:`FetchRefusedError`) the moment it passes that size, so an
+    oversized or hostile answer is never held in memory whole. With
+    ``same_host_redirects`` a redirect to a different host is refused: for a
+    fixed vendor URL whose documented destination is that one host.
 
     Raises :class:`FetchRefusedError` (permanent, generic message) when a
     check refuses the URL or a redirect hop, or the hop limit is exceeded;
@@ -370,20 +380,53 @@ async def safe_get_text(
     try:
         async with client:
             for _hop in range(max_redirects + 1):
-                resp = await client.get(current)
-                if resp.is_redirect:
-                    location = resp.headers.get("location")
-                    if not location:
-                        # A 3xx with nowhere to go: report it as the status
-                        # failure it is.
-                        resp.raise_for_status()
-                    current = str(resp.url.join(location))
-                    guard_url(current, label=label)
-                    continue
-                resp.raise_for_status()
-                if refuse_html and _is_html_content_type(resp.headers.get("content-type")):
-                    raise FetchRefusedError(HTML_RESPONSE_MESSAGE)
-                return resp.text
+                if max_bytes is None and not same_host_redirects:
+                    # Original path, untouched: callers that opt into neither
+                    # option (and their test fakes) see exactly one client.get.
+                    resp = await client.get(current)
+                    if resp.is_redirect:
+                        location = resp.headers.get("location")
+                        if not location:
+                            # A 3xx with nowhere to go: report it as the status
+                            # failure it is.
+                            resp.raise_for_status()
+                        current = str(resp.url.join(location))
+                        guard_url(current, label=label)
+                        continue
+                    resp.raise_for_status()
+                    if refuse_html and _is_html_content_type(resp.headers.get("content-type")):
+                        raise FetchRefusedError(HTML_RESPONSE_MESSAGE)
+                    return resp.text
+                async with client.stream("GET", current) as sresp:
+                    if sresp.is_redirect:
+                        location = sresp.headers.get("location")
+                        if not location:
+                            sresp.raise_for_status()
+                        nxt = str(sresp.url.join(location))
+                        if same_host_redirects and (
+                            httpx.URL(nxt).host.lower() != httpx.URL(current).host.lower()
+                        ):
+                            raise FetchRefusedError(CROSS_HOST_REDIRECT_MESSAGE)
+                        current = nxt
+                        guard_url(current, label=label)
+                        continue
+                    sresp.raise_for_status()
+                    if refuse_html and _is_html_content_type(sresp.headers.get("content-type")):
+                        raise FetchRefusedError(HTML_RESPONSE_MESSAGE)
+                    if max_bytes is None:
+                        await sresp.aread()
+                        return sresp.text
+                    declared = sresp.headers.get("content-length", "")
+                    if declared.isdigit() and int(declared) > max_bytes:
+                        raise FetchRefusedError(RESPONSE_TOO_LARGE_MESSAGE)
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in sresp.aiter_bytes():
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise FetchRefusedError(RESPONSE_TOO_LARGE_MESSAGE)
+                        chunks.append(chunk)
+                    return b"".join(chunks).decode(sresp.encoding or "utf-8", errors="replace")
     except SSRFBlockedError as exc:
         # Raised by the connect-time check inside the transport.
         logger.warning("safe_fetch_target_refused", label=label, detail=str(exc))
@@ -404,6 +447,8 @@ async def safe_get_text(
 
 __all__ = [
     "ALLOWED_SCHEMES",
+    "CROSS_HOST_REDIRECT_MESSAGE",
+    "RESPONSE_TOO_LARGE_MESSAGE",
     "CREDENTIAL_MASK",
     "FetchFailedError",
     "HTML_RESPONSE_MESSAGE",

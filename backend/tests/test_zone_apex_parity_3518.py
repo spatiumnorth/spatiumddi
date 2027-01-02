@@ -26,6 +26,20 @@ R = tuple[str, str, str]
 
 # (id, zone name, primary_ns, admin_email, records)
 ZONES: list[tuple[str, str, Any, Any, list[R]]] = [
+    *(
+        (f"ns-address-{i}", "example.com.", "", "", [("@", "NS", target), *extra])
+        for i, (target, extra) in enumerate(
+            [
+                ("ns2", [("ns2", "CNAME", "www")]),
+                ("ns2", [("*", "A", "10.0.0.1")]),
+                ("ns2", [("*", "A", "10.0.0.1"), ("ns2", "TXT", "x")]),
+                ("ns.child", [("child", "NS", "ns.example.org.")]),
+                ("a.d", [("d", "DNAME", "example.org.")]),
+                ("a.d", [("d", "DNAME", "example.org."), ("d", "NS", "ns.example.org.")]),
+                ("ns2.sub", [("*", "A", "10.0.0.1"), ("x.sub", "A", "10.0.0.1")]),
+            ]
+        )
+    ),
     ("bare", "example.com.", "", "", []),
     ("nulls", "example.com.", None, None, []),
     ("primary-outside", "example.com.", "ns.provider.net.", "", []),
@@ -107,6 +121,8 @@ def test_the_helper_matches_the_agent(case: Any, agent_zone_apex: Any) -> None:
     assert served.soa_mname == agent.soa_mname
     assert served.soa_rname == agent.soa_rname
     assert served.placeholder_glue == agent.placeholder_glue
+    # #6242: both judge the same name servers as having no address.
+    assert served.unaddressed_ns == tuple(n for k, n in agent.notes if k == "unaddressed_ns")
     if served.source == "declared":
         # The agent writes nothing beside the zone's own NS records.
         assert agent.ns == ()

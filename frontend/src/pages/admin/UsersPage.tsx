@@ -16,19 +16,24 @@ import {
   ShieldOff,
   Lock,
   LockOpen,
+  Ban,
+  SmartphoneNfc,
 } from "lucide-react";
 import {
+  authApi,
   authProvidersApi,
   formatApiError,
   formatDialogError,
   usersApi,
+  type ApiTokenOutcome,
   type AppUser,
 } from "@/lib/api";
 import { apiErrorStatus } from "@/lib/refusal";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { StepUpSection } from "@/components/StepUpSection";
-import { stepUpBody } from "@/lib/stepup";
+import { isStepUpRequired, stepUpBody } from "@/lib/stepup";
 import { parsePasswordError } from "@/lib/password-policy";
 import { FormError } from "@/components/ui/form-error";
 import { FreshRowError } from "@/components/FreshRowError";
@@ -167,6 +172,7 @@ function CreateUserModal({ onClose }: { onClose: () => void }) {
           <Field label="Password">
             <input
               className={inputCls}
+              autoComplete="new-password"
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -410,13 +416,34 @@ function ProviderLink({ user }: { user: AppUser }) {
   });
   const [providerId, setProviderId] = useState(user.auth_provider_id ?? "");
   const [error, setError] = useState<string | null>(null);
+  // #1359 — a link ends the account's sessions, not its API tokens, unless
+  // asked.
+  const [revokeTokens, setRevokeTokens] = useState(false);
+  // Shown once the server says the account holds superadmin.
+  const [needsStepUp, setNeedsStepUp] = useState(false);
+  const [stepPassword, setStepPassword] = useState("");
+  const [stepTotp, setStepTotp] = useState("");
   const link = useMutation({
-    mutationFn: () => usersApi.linkProvider(user.id, providerId),
+    mutationFn: () =>
+      usersApi.linkProvider(
+        user.id,
+        providerId,
+        revokeTokens,
+        needsStepUp ? stepUpBody(stepPassword, stepTotp) : undefined,
+      ),
     onSuccess: () => {
       setError(null);
+      setNeedsStepUp(false);
+      setStepPassword("");
+      setStepTotp("");
       qc.invalidateQueries({ queryKey: ["users"] });
     },
     onError: (err: unknown) => {
+      if (isStepUpRequired(err)) {
+        setNeedsStepUp(true);
+        setError(null);
+        return;
+      }
       setError(userDialogError(err, "Failed to link"));
     },
   });
@@ -439,8 +466,28 @@ function ProviderLink({ user }: { user: AppUser }) {
           </>
         )}{" "}
         Linking clears the stored identifier: the next sign-in through the
-        chosen provider as <code>{user.username}</code> claims this account.
+        chosen provider as <code>{user.username}</code> claims this account. It
+        ends the account's sessions; its API tokens keep working unless you
+        revoke them.
       </p>
+      <label className="flex items-start gap-2 text-sm">
+        <input
+          type="checkbox"
+          className="mt-0.5"
+          checked={revokeTokens}
+          onChange={(e) => setRevokeTokens(e.target.checked)}
+        />
+        <span>Also revoke all of this user's API tokens</span>
+      </label>
+      {needsStepUp && (
+        <StepUpSection
+          reason="This account is a superadmin, and whoever signs in as it at the chosen provider gets it. Confirm it's you to link it."
+          password={stepPassword}
+          onPassword={setStepPassword}
+          totp={stepTotp}
+          onTotp={setStepTotp}
+        />
+      )}
       <div className="flex flex-col gap-2 sm:flex-row">
         <select
           className={inputCls}
@@ -456,15 +503,24 @@ function ProviderLink({ user }: { user: AppUser }) {
         </select>
         <button
           onClick={() => link.mutate()}
-          disabled={!providerId || link.isPending}
+          disabled={
+            !providerId ||
+            link.isPending ||
+            (needsStepUp && !stepPassword && !stepTotp)
+          }
           className="shrink-0 rounded-md border px-3 py-1.5 text-sm hover:bg-muted disabled:opacity-50"
         >
           {link.isPending ? "Linking…" : "Link"}
         </button>
       </div>
       {link.isSuccess && (
-        <p className="text-xs text-emerald-700 dark:text-emerald-300">
+        <p
+          role="status"
+          className="text-xs text-emerald-700 dark:text-emerald-300"
+        >
           Linked. The next sign-in as {user.username} claims the account.
+          {(link.data?.api_token_count ?? 0) > 0 &&
+            ` ${link.data?.api_token_count} API token(s) are still active.`}
         </p>
       )}
       {error && (
@@ -489,6 +545,11 @@ function ResetPasswordModal({
   const [stepTotp, setStepTotp] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [policyErrors, setPolicyErrors] = useState<string[]>([]);
+  // #1359 — a reset ends the user's sessions, not their API tokens, unless
+  // asked. After it the modal reports how many are still live.
+  const [revokeTokens, setRevokeTokens] = useState(false);
+  const [outcome, setOutcome] = useState<ApiTokenOutcome | null>(null);
+  const qc = useQueryClient();
   // The server asks for a step-up on an effective superadmin (flag or a
   // wildcard role), the caller's own account included.
   const needsStepUp = user.is_effective_superadmin ?? user.is_superadmin;
@@ -499,8 +560,13 @@ function ResetPasswordModal({
         user.id,
         password,
         needsStepUp ? stepUpBody(stepPassword, stepTotp) : {},
+        revokeTokens,
       ),
-    onSuccess: onClose,
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ["users"] });
+      if (res && res.api_token_count > 0) setOutcome(res);
+      else onClose();
+    },
     onError: (err: unknown) => {
       const rules = passwordPolicyErrors(err);
       setPolicyErrors(rules);
@@ -512,12 +578,41 @@ function ResetPasswordModal({
 
   const mismatch = confirm.length > 0 && password !== confirm;
 
+  if (outcome) {
+    return (
+      <Modal title={`Reset password — ${user.username}`} onClose={onClose}>
+        <div className="space-y-3">
+          <p role="status" className="text-sm">
+            Password reset; the user's sessions were ended.{" "}
+            <strong>
+              {outcome.api_token_count} API token
+              {outcome.api_token_count === 1 ? " is" : "s are"} blocked until
+              the user sets a new password
+            </strong>
+            : every call with them is refused (403) until then, and a reset does
+            not revoke them, so they work again after that change. Use "Revoke
+            all API tokens" on the Users page to end them for good.
+          </p>
+          <div className="flex justify-end pt-2">
+            <button
+              onClick={onClose}
+              className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      </Modal>
+    );
+  }
+
   return (
     <Modal title={`Reset password — ${user.username}`} onClose={onClose}>
       <div className="space-y-3">
         <Field label="New Password">
           <input
             className={inputCls}
+            autoComplete="new-password"
             type="password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
@@ -527,6 +622,7 @@ function ResetPasswordModal({
         <Field label="Confirm Password">
           <input
             className={cn(inputCls, mismatch && "border-destructive")}
+            autoComplete="new-password"
             type="password"
             value={confirm}
             onChange={(e) => setConfirm(e.target.value)}
@@ -538,6 +634,23 @@ function ResetPasswordModal({
         <p className="text-xs text-muted-foreground">
           The user will be required to change their password on next login.
         </p>
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="mt-0.5"
+            checked={revokeTokens}
+            onChange={(e) => setRevokeTokens(e.target.checked)}
+          />
+          <span>
+            Also revoke all of this user's API tokens
+            <span className="block text-xs text-muted-foreground">
+              A reset ends the user's sessions and leaves API tokens in place,
+              but every call with them is refused (403) until the user sets a
+              new password; after that they work again. Revoking them ends them
+              for good and can break automation that runs on them.
+            </span>
+          </span>
+        </label>
         {needsStepUp && (
           <StepUpSection
             reason="This account is a superadmin, and its password passes every re-confirmation, so resetting it needs yours."
@@ -576,6 +689,87 @@ function ResetPasswordModal({
           </button>
         </div>
       </div>
+    </Modal>
+  );
+}
+
+// ── Reset Second Factor Modal ─────────────────────────────────────────────────
+
+function ResetMfaModal({
+  user,
+  onClose,
+}: {
+  user: AppUser;
+  onClose: () => void;
+}) {
+  const qc = useQueryClient();
+  const [stepPassword, setStepPassword] = useState("");
+  const [stepTotp, setStepTotp] = useState("");
+  const mutation = useMutation({
+    mutationFn: () =>
+      usersApi.resetMfa(user.id, stepUpBody(stepPassword, stepTotp)),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["users"] });
+      onClose();
+    },
+    // 409: already off (another admin, or the user), so refresh the list.
+    onError: (err: unknown) => {
+      if (apiErrorStatus(err) === 409) {
+        qc.invalidateQueries({ queryKey: ["users"] });
+      }
+    },
+  });
+  const ready = !!(stepPassword || stepTotp) && !mutation.isPending;
+
+  return (
+    <Modal title={`Reset second factor — ${user.username}`} onClose={onClose}>
+      <form
+        className="space-y-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (ready) mutation.mutate();
+        }}
+      >
+        <p className="text-sm text-muted-foreground">
+          For someone who lost their authenticator and recovery codes. It
+          removes <strong className="text-foreground">{user.username}</strong>'s
+          authenticator and recovery codes and ends their sessions. Their API
+          tokens keep working.
+        </p>
+        <p className="text-sm text-muted-foreground">
+          {user.auth_source === "local"
+            ? "They can then sign in with the password alone, and can set up an authenticator again under Account."
+            : "Sign-in through their identity provider is unchanged. They can set up an authenticator again under Account."}
+        </p>
+        <StepUpSection
+          reason="Confirm it's you to reset another user's second factor."
+          password={stepPassword}
+          onPassword={setStepPassword}
+          totp={stepTotp}
+          onTotp={setStepTotp}
+        />
+        {mutation.isError && (
+          <FormError className="text-xs text-destructive">
+            {formatApiError(mutation.error)}
+          </FormError>
+        )}
+        <div className="flex justify-end gap-2 pt-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={!ready}
+            className="rounded-md bg-destructive px-3 py-1.5 text-sm text-destructive-foreground hover:bg-destructive/90 disabled:opacity-50"
+          >
+            {mutation.isPending ? "Resetting…" : "Reset second factor"}
+          </button>
+        </div>
+      </form>
     </Modal>
   );
 }
@@ -652,6 +846,23 @@ export function UsersPage() {
   const [editUser, setEditUser] = useState<AppUser | null>(null);
   const [resetUser, setResetUser] = useState<AppUser | null>(null);
   const [deleteUser, setDeleteUser] = useState<AppUser | null>(null);
+  const [revokeUser, setRevokeUser] = useState<AppUser | null>(null);
+  const [mfaUser, setMfaUser] = useState<AppUser | null>(null);
+  // Your own second factor is turned off under Account, with a code.
+  const me = useQuery({ queryKey: ["me"], queryFn: authApi.me });
+  const qc = useQueryClient();
+  const revokeMut = useMutation({
+    mutationFn: (u: AppUser) => usersApi.revokeApiTokens(u.id),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["users"] });
+      qc.invalidateQueries({ queryKey: ["api-tokens"] });
+      setRevokeUser(null);
+    },
+  });
+  const closeRevoke = () => {
+    setRevokeUser(null);
+    revokeMut.reset();
+  };
 
   const {
     data: users,
@@ -811,11 +1022,42 @@ export function UsersPage() {
                         <button
                           onClick={() => setResetUser(user)}
                           className="rounded p-1 text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                          title="Reset password"
+                          title="Set a new password for this user, who must change it at next sign-in."
                           aria-label="Reset password"
                           {...superadminGate}
                         >
                           <KeyRound className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {/* #7260 — for a lost authenticator. Not your own, and
+                          only once we know which row is yours. */}
+                      {user.totp_enabled &&
+                        me.data &&
+                        me.data.id !== user.id && (
+                          <button
+                            onClick={() => setMfaUser(user)}
+                            className="rounded p-1 text-muted-foreground hover:text-destructive disabled:cursor-not-allowed disabled:opacity-50"
+                            title="Reset second factor"
+                            aria-label="Reset second factor"
+                            {...superadminGate}
+                          >
+                            <SmartphoneNfc className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      {/* #1359 — revoke every API token the user holds. Shown
+                          while they hold any; the route takes a superadmin. */}
+                      {(user.api_token_count ?? 0) > 0 && (
+                        <button
+                          onClick={() => setRevokeUser(user)}
+                          className="rounded p-1 text-muted-foreground hover:text-destructive disabled:cursor-not-allowed disabled:opacity-50"
+                          title={
+                            superadminGate.title ??
+                            `Revoke all API tokens (${user.api_token_count})`
+                          }
+                          aria-label="Revoke all API tokens"
+                          disabled={superadminGate.disabled}
+                        >
+                          <Ban className="h-3.5 w-3.5" />
                         </button>
                       )}
                       {user.locked && <UnlockButton userId={user.id} />}
@@ -847,6 +1089,36 @@ export function UsersPage() {
           onClose={() => setResetUser(null)}
         />
       )}
+      {mfaUser && (
+        <ResetMfaModal user={mfaUser} onClose={() => setMfaUser(null)} />
+      )}
+      <ConfirmModal
+        open={revokeUser !== null}
+        title="Revoke all API tokens"
+        message={
+          revokeUser && (
+            <>
+              Revoke the {revokeUser.api_token_count} unexpired API token(s) of{" "}
+              <strong>{revokeUser.username}</strong>? Automation using them
+              stops working for good. If the user still has to set a new
+              password (after a reset, say), these tokens are refused until then
+              anyway; revoking them means they do not work again after it. The
+              account and its sessions are not affected. The user can mint new
+              tokens.
+            </>
+          )
+        }
+        confirmLabel="Revoke all"
+        tone="destructive"
+        loading={revokeMut.isPending}
+        error={
+          revokeMut.error
+            ? formatApiError(revokeMut.error, "Failed to revoke API tokens")
+            : null
+        }
+        onConfirm={() => revokeUser && revokeMut.mutate(revokeUser)}
+        onClose={closeRevoke}
+      />
       {deleteUser && (
         <DeleteUserModal
           user={deleteUser}
@@ -868,7 +1140,8 @@ function UnlockButton({ userId }: { userId: string }) {
       onClick={() => m.mutate()}
       disabled={m.isPending}
       className="rounded p-1 text-amber-600 hover:text-amber-700 disabled:opacity-50 dark:text-amber-400"
-      title="Clear lockout"
+      title="Unlock this account now (no confirm): clears its failed-login count so the user can sign in again."
+      aria-label="Clear lockout"
     >
       <LockOpen className="h-3.5 w-3.5" />
     </button>

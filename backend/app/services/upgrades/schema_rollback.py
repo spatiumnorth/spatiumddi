@@ -35,13 +35,15 @@ others: a nightly that predates the table, or a slot whose version was never
 reported, cannot be judged, and refusing on "do not know" would block every
 rollback on an install that has never recorded anything. Only
 ``incompatible`` refuses, and the operator can still proceed with an explicit
-acknowledgement, because rolling back and then restoring a pre-upgrade copy of
-the database by hand is a legitimate plan.
+acknowledgement, because rolling back and then putting the pre-upgrade snapshot
+back (#5101) is a legitimate plan.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sys
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
 from functools import lru_cache
@@ -185,8 +187,11 @@ def judge(
             f"release migrated it to. {target_version} was built with {target_head} and "
             "cannot run on it: its migrate step would fail with \"Can't locate "
             'revision", and its api, worker and beat would never start. Stay on this '
-            "release, or go back only with a plan to restore a copy of the database "
-            "taken before the upgrade. On a single node, going back to a 1.0.0 beta also "
+            "release, or go back only with a plan for the database: put the pre-upgrade "
+            "snapshot back (POST /api/v1/backup/pre-upgrade-snapshot/put-back, when the "
+            "migrate step took one), because restoring a backup is refused while the "
+            "host and the console run different releases. On a single node, going back "
+            "to a 1.0.0 beta also "
             "takes the API and the web UI away (#3780): boot this release again from the "
             "console with 'spatium-upgrade-slot set-next-boot' and a reboot. "
             "See 'Rolling back' in docs/deployment/APPLIANCE.md.",
@@ -281,14 +286,56 @@ def enforce(check: SchemaRollbackCheck, *, acknowledged: bool) -> None:
         detail: dict[str, Any] = {
             "code": REFUSAL_CODE,
             **check.to_dict(),
-            "hint": "Resend with acknowledge_schema_rollback=true to proceed anyway.",
+            "hint": "Resend with acknowledge_schema_rollback=true to proceed anyway. "
+            "A restore of a backup is refused after the rollback; boot the newer "
+            "release again and restore there, or reinstall the older release and "
+            "restore its own backup.",
         }
         snapshot = matching_pre_upgrade_snapshot(check)
         if snapshot is not None:
             # The third choice (#5101): roll back, then put the database as it
             # was before the upgrade back with the snapshot's put-back.
             detail["pre_upgrade_snapshot"] = snapshot
+            taken = snapshot["created_at"] or "the snapshot was taken"
+            detail["hint"] = (
+                "Resend with acknowledge_schema_rollback=true to proceed anyway, then "
+                "put the database back with POST /api/v1/backup/pre-upgrade-snapshot/"
+                f"put-back (confirm_filename {snapshot['filename']!r}); everything "
+                f"changed after {taken} is lost. A restore of a "
+                "backup is refused after the rollback."
+            )
         raise HTTPException(status.HTTP_409_CONFLICT, detail)
+
+
+async def explain_not_converged(
+    db: AsyncSession, cluster_health: dict[str, Any], installed_version: str | None
+) -> dict[str, Any]:
+    """Say why, when a node's "not converged" record is a rollback (#6321).
+
+    The firstboot of a slot that was rolled back to is the OLDER release's,
+    and one before 1.1.2 words the record as for an upgrade: "a revert would
+    put the old api on a newer schema". Here it is the other way round, and
+    only the newer release, which serves this, can tell. The record is left
+    alone unless it names the release the node is running and that release
+    cannot run on the database.
+    """
+    record = cluster_health.get("control_plane_not_converged")
+    if not isinstance(record, dict):
+        return cluster_health
+    version = str(record.get("version") or "").strip()
+    if not version or not _slot_is_this_build((installed_version or "").strip(), version):
+        return cluster_health
+    check = await check_release_can_run(db, version)
+    if check.verdict != "incompatible":
+        return cluster_health
+    snapshot = matching_pre_upgrade_snapshot(check)
+    named = f" ({snapshot['filename']})" if snapshot else ""
+    detail = (
+        f"{version} cannot run on this database, which a newer release migrated. "
+        f"Put the pre-upgrade snapshot back{named}, or boot the other slot again. "
+        "See 'Rolling back' in docs/deployment/APPLIANCE.md."
+    )
+    return {**cluster_health, "control_plane_not_converged": {**record, "detail": detail}}
 
 
 async def record_running_release(db: AsyncSession, versions: Iterable[str | None]) -> list[str]:
@@ -382,6 +429,17 @@ async def record_this_release() -> None:
 RESTORE_REFUSAL_CODE = "restore_refused_mixed_release"
 
 
+async def _print_check(version: str) -> None:
+    """One ``SCHEMA_CHECK {json}`` line, which the appliance console reads."""
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as db:
+        check = await check_release_can_run(db, version)
+    snapshot = matching_pre_upgrade_snapshot(check) if check.verdict == "incompatible" else None
+    answer = {"verdict": check.verdict, "snapshot": snapshot["filename"] if snapshot else None}
+    print(f"SCHEMA_CHECK {json.dumps(answer)}", flush=True)
+
+
 def mixed_release_state(booted: str | None, version: str | None) -> bool:
     """True when the booted slot's release is not the release serving this api.
 
@@ -441,3 +499,9 @@ def assert_restore_allowed_for_release() -> None:
             ),
         },
     )
+
+
+if __name__ == "__main__":
+    # #6321 — the console's slot switch has no API credential; it runs this in
+    # a running api or worker pod: ``python -m ... <version>``.
+    asyncio.run(_print_check(sys.argv[1]))

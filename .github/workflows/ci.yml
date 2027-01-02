@@ -4,8 +4,8 @@ on:
   # #3948 — ``release/X.Y.Z`` branches carry the next releases' work while
   # main is frozen for a release candidate; they merge into main before
   # their tag. A PR into one gets the same checks as a PR into main. A push
-  # to one always runs the full backend suite: ci-tested-on-pr-head.sh only
-  # recognises merges into main, and fails safe for anything else.
+  # to one skips the backend shards when its own merge queue just passed the
+  # full suite on that exact commit (ci-tested-on-pr-head.sh).
   push:
     branches: [main, "release/**"]
   pull_request:
@@ -105,6 +105,7 @@ jobs:
           # by ci-tested-on-pr-head.sh, which validates their shape.
           SHA: ${{ github.sha }}
           BEFORE: ${{ github.event.before }}
+          BRANCH: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -221,6 +222,20 @@ jobs:
             echo "→ nothing the backend suite covers changed; shards will be skipped"
           fi
 
+      # Two PRs that pass on their own can break each other: one removes a
+      # name the other starts to use. ruff sees that in seconds, but the
+      # shards ran on for half an hour beside the failed lint job, eight times
+      # in one day. In the queue the shards wait for this job anyway, so check
+      # here: a failure skips them and ``Backend — Tests`` reports red. Not on a
+      # PR, whose author wants the test results as well.
+      - name: ruff check (merge queue only, before the shards)
+        if: github.event_name == 'merge_group' && steps.detect.outputs.backend == 'true'
+        working-directory: backend
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ruff"
+          "$RUNNER_TEMP/ruff/bin/pip" install --quiet "$(grep -E '^ruff==' requirements.txt | cut -d' ' -f1)"
+          "$RUNNER_TEMP/ruff/bin/ruff" check app tests
+
       # #1020 — WHICH backend tests can this change set affect? Reads the
       # test-impact map the most recent successful full main run (a push that
       # ran the shards, the daily schedule, or a dispatch — #2429) built from
@@ -328,6 +343,18 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: python3 scripts/lint_migrations.py
 
+      # A database that a release brought up to date stands at that release's
+      # last migration, and Alembic takes everything before it here as done.
+      # So the migrations before it must be the ones the release had, or an
+      # upgrade from it skips some without a word (#7423). One ``*`` per
+      # refspec is all git takes; a pattern no tag matches is fine.
+      - name: Upgrades from a release run every migration
+        working-directory: ${{ github.workspace }}
+        run: |
+          git fetch --quiet --depth=1 --no-tags origin \
+            'refs/tags/1.*:refs/tags/1.*' 'refs/tags/2.*:refs/tags/2.*'
+          python3 scripts/release_schema_heads.py --order
+
       # #975 — every version pin Dependabot cannot see (Helm's five copies,
       # chart values.yaml, Dockerfile ARGs, the appliance bake arrays, CI
       # script defaults, action `with:` inputs) is declared in the root
@@ -413,6 +440,29 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: python3 scripts/changelog_assemble.py --check
 
+  # #5623 — every new UI feature in the release notes gets a screenshot. A PR
+  # that changes frontend/src/pages/ (or adds a component) and adds or changes
+  # a changelog.d/ fragment with ``### Added`` bullets must say which route
+  # shows each one (``Screenshot: <id>``) or why none does (``Screenshot:
+  # none — <why>``). A PR with no fragment, or no UI change, is out of scope.
+  # Pull requests only: the diff is the PR's own, and a queue run has none.
+  # stdlib-only; the diff needs the base's history, hence fetch-depth 0.
+  changelog-screenshots:
+    name: Changelog — Release-note screenshots
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Added bullets of a UI change cite a screenshot
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # A release/* head (a release carried into main) is skipped.
+          PR_HEAD_REF: ${{ github.head_ref }}
+        run: python3 scripts/release_screenshots.py check-pr "$BASE_SHA" "$HEAD_SHA"
+
   # The ~4,200-test suite is DB-bound (conftest TRUNCATEs every table per
   # test), so we fan it out across 12 parallel jobs via pytest-split; each
   # job still runs ``-n auto`` (4 xdist workers on a 4-vCPU runner).
@@ -445,6 +495,7 @@ jobs:
     # dumps carry `SET transaction_timeout`, which a 16 server refuses on
     # replay. Pinned to 26.04 so every shard runs on one image.
     runs-on: ubuntu-26.04
+    timeout-minutes: 80  # the slowest job takes under an hour
     # #813 — skipped when the PR touches nothing the suite covers. The
     # aggregator below stays green in that case, so no required check
     # notices. ``changes`` failing leaves this skipped too, and the
@@ -460,9 +511,12 @@ jobs:
       run:
         working-directory: backend
 
+    # Both service images come from Google's Docker Hub mirror, the same
+    # official images under the same tags: anonymous Docker Hub pulls from
+    # runners get rate-limited, and then every shard fails before a test runs (#5757).
     services:
       postgres:
-        image: postgres:16-alpine
+        image: mirror.gcr.io/library/postgres:16-alpine
         env:
           POSTGRES_USER: spatiumddi
           POSTGRES_PASSWORD: test
@@ -476,7 +530,7 @@ jobs:
           --health-retries 5
 
       redis:
-        image: redis:8.10.2-alpine
+        image: mirror.gcr.io/library/redis:8.10.2-alpine
         ports:
           - 6379:6379
         options: >-
@@ -513,6 +567,10 @@ jobs:
             https://www.postgresql.org/media/keys/ACCC4CF8.asc
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(. /etc/os-release && echo "$VERSION_CODENAME")-pgdg main" \
             | sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+          # The runner image ships a packages.microsoft.com source that nothing
+          # here installs from. It answered 403 on some runners (#5969), and
+          # apt-get update then exits 100 and fails the shard: drop it first.
+          for f in /etc/apt/sources.list.d/*; do if [ -f "$f" ] && grep -q packages.microsoft.com "$f"; then sudo rm -f "$f"; fi; done
           sudo apt-get -o Acquire::Retries=5 update -qq
           sudo apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends postgresql-client-16
           # Ahead of the runner's own client on PATH for every later step.
@@ -526,6 +584,25 @@ jobs:
           command -v pg_dump
           pg_dump --version
           pg_dump --version | grep -Eq ' 16\.'
+
+      - name: Give the postgres service room for more locks
+        # #7648 — a full restore and ``DROP SCHEMA`` lock every table and index
+        # in one transaction, and the xdist workers share one server: with the
+        # default 64 a shard now and then ends in "out of shared memory". A
+        # service container takes no command, and the setting needs a restart.
+        env:
+          PG: ${{ job.services.postgres.id }}
+        run: |
+          set -euo pipefail
+          docker exec "$PG" psql -U spatiumddi -d spatiumddi_test -c \
+            "ALTER SYSTEM SET max_locks_per_transaction = 512"
+          docker restart "$PG"
+          for _ in $(seq 60); do
+            if docker exec "$PG" pg_isready -h 127.0.0.1 -U spatiumddi; then break; fi
+            sleep 1
+          done
+          test "$(docker exec "$PG" psql -U spatiumddi -d spatiumddi_test -Atc \
+            "SHOW max_locks_per_transaction")" = 512
 
       - name: Run migrations
         env:
@@ -572,9 +649,11 @@ jobs:
             pull_request | merge_group) ;;
             *) extra=(--cov=app --cov-context=test --cov-report=) ;;
           esac
+          # A stuck test fails by name after 15 minutes. Without --timeout the
+          # shard hangs in silence and holds the merge queue for 3 hours.
           rc=0
           python -m pytest "$@" -n auto --splits 12 --group ${{ matrix.shard }} \
-            --store-durations --clean-durations "${extra[@]}" || rc=$?
+            --timeout=900 --store-durations --clean-durations "${extra[@]}" || rc=$?
           # A narrowed run can leave this shard's slice empty; pytest reports
           # that as exit 5, which is not a failure of anything.
           if [ "$rc" -eq 5 ]; then echo "no tests in this shard's slice"; exit 0; fi
@@ -790,6 +869,8 @@ jobs:
           if ! command -v google-chrome >/dev/null 2>&1 \
              && ! command -v chromium >/dev/null 2>&1 \
              && ! command -v chromium-browser >/dev/null 2>&1; then
+            # The runner's packages.microsoft.com source can 403 (#5969).
+            for f in /etc/apt/sources.list.d/*; do if [ -f "$f" ] && grep -q packages.microsoft.com "$f"; then sudo rm -f "$f"; fi; done
             sudo apt-get update && sudo apt-get install -y chromium
           fi
 
@@ -799,13 +880,14 @@ jobs:
   frontend-lint:
     name: Frontend — Lint & Type Check
     runs-on: ubuntu-latest
+    timeout-minutes: 80  # the slowest job takes under an hour
     defaults:
       run:
         working-directory: frontend
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.22.2"
           # #1022 — both frontend jobs install from the same lockfile; without
@@ -818,8 +900,13 @@ jobs:
       # it), so a lockfile that `npm ci` refuses on node 22's npm 10 passed CI
       # twice: before #3280, and again after a Dependabot group bump dropped
       # the entry #3280 added. --dry-run checks the tree without downloading.
+      # #5505 — and the job's own node 24 ships npm 11, which tolerates the
+      # skew too, so this step was green on a lock `npm ci` refused (picomatch
+      # after #5448). Run it under npm 10 — node 22's npm, the one frontend/
+      # Dockerfile.ubi and anyone on an LTS node installs with — not the
+      # runner's default.
       - name: Lockfile in sync (npm ci)
-        run: npm ci --dry-run --ignore-scripts
+        run: npx --yes npm@10.9.9 ci --dry-run --ignore-scripts
 
       - name: Install dependencies
         run: npm install
@@ -851,7 +938,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.22.2"
           # #1022 — both frontend jobs install from the same lockfile; without
@@ -882,6 +969,7 @@ jobs:
   agent-test-shard:
     name: Agent — Tests (${{ matrix.agent }})
     runs-on: ubuntu-latest
+    timeout-minutes: 80  # the slowest job takes under an hour
     strategy:
       fail-fast: false
       matrix:
@@ -924,9 +1012,9 @@ jobs:
   # regress silently.
   #
   # Deliberately hermetic: no root, no block devices, no Docker, no database.
-  # The only runtime dependency beyond pytest is PyYAML, which
-  # ``spatium-preseed-parse`` imports (the appliance image ships
-  # python3-yaml). Whole suite is ~10 s.
+  # The runtime dependencies beyond pytest are PyYAML, which
+  # ``spatium-preseed-parse`` imports, and rich, which the console's frame
+  # tests render with (the appliance image ships both). Whole suite is ~10 s.
   #
   # Like the agent job above, this runs *tests only* — appliance scripts are
   # not under ruff/black (Backend Lint scopes to ``backend/``), and the two
@@ -935,6 +1023,7 @@ jobs:
   appliance-test:
     name: Appliance — Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 80  # the slowest job takes under an hour
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -943,7 +1032,8 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install pytest pyyaml
+        # rich: the console's frame tests render the real dashboard (#6738).
+        run: pip install pytest pyyaml rich
 
       - name: Run tests
         run: python -m pytest appliance/tests -q
@@ -992,6 +1082,9 @@ jobs:
         with:
           path: ${{ runner.temp }}/kubeconform-schemas
           key: kubeconform-schemas-v0.8.0-k8s-1.36.0-${{ hashFiles('.github/scripts/charts-render-check.sh') }}
+          # A merge-queue run may read only the caches of its own ref and of main,
+          # and main's script has another hash than a release branch's.
+          restore-keys: kubeconform-schemas-v0.8.0-k8s-1.36.0-
 
       - name: Lint, render and validate both charts
         env:
@@ -1045,6 +1138,22 @@ jobs:
 
       - name: Run tests
         run: python -m pytest perf -q
+
+  # ── MIB validation (#2149) ──────────────────────────────────────────────────
+  # ``mibs/`` holds the SNMP MIB modules SpatiumDDI publishes. Their OIDs are
+  # permanent once released, so three independent toolchains must accept them
+  # (smilint -l 6 with no output, Net-SNMP, pysmi) before a change merges.
+  # Unconditional like every other job here — see the header on why ``paths``
+  # filters are absent — and ~30 s. ``make mibs-check`` runs the identical
+  # script in the same container image.
+  mibs-check:
+    name: MIBs — Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate mibs/*.mib
+        run: make mibs-check
 
   # Required-status-check aggregator: branch protection can gate on the stable
   # name "Agent — Tests"; this job passes only if all three agent suites did.

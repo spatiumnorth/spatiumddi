@@ -259,6 +259,14 @@ class PeerRead(BaseModel):
     last_flap_at: datetime | None
     rpki_invalid_count: int
     down_since: datetime | None
+    # #4625 — ``bmp`` rows are neighbours a router reported over BMP: observed,
+    # not configured, so they can't be edited.
+    source: str
+    bmp_router_id: uuid.UUID | None
+    # RFC 7854 peer type: 0 global, 1 RD, 2 local, 3 Loc-RIB (RFC 9069).
+    bmp_peer_type: int | None
+    peer_distinguisher: str
+    last_down_reason: str | None
     created_at: datetime
     modified_at: datetime
 
@@ -266,6 +274,104 @@ class PeerRead(BaseModel):
     @classmethod
     def _coerce_peer_address(cls, v: Any) -> Any:
         # asyncpg returns INET columns as ipaddress.IPv4Address/IPv6Address.
+        return str(v) if v is not None else v
+
+
+# ── BMP routers (#4625) ────────────────────────────────────────────────
+
+_BMP_VIEWS = ("pre_policy", "post_policy", "loc_rib")
+_BMP_MAX_ROUTES = 2_000_000
+
+
+def _validate_bmp_source(v: str) -> str:
+    try:
+        addr = ipaddress.ip_address(v)
+    except ValueError as exc:
+        raise ValueError(f"source_address must be a bare IP address: {v!r}") from exc
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.scope_id is not None:
+            raise ValueError("source_address must not carry a zone id")
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+    if addr.is_unspecified or addr.is_multicast:
+        raise ValueError("source_address must be a router's own unicast address")
+    return str(addr)
+
+
+def _validate_bmp_views(v: list[str]) -> list[str]:
+    bad = sorted(set(v) - set(_BMP_VIEWS))
+    if bad:
+        raise ValueError(f"unknown views {bad}; choose from {list(_BMP_VIEWS)}")
+    if not v:
+        raise ValueError("at least one view is required")
+    return [view for view in _BMP_VIEWS if view in v]
+
+
+class BMPRouterCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    collector_id: uuid.UUID
+    source_address: str
+    enabled: bool = True
+    views: list[str] = Field(default_factory=lambda: ["post_policy", "loc_rib"])
+    max_routes: int = Field(default=500_000, ge=1, le=_BMP_MAX_ROUTES)
+    description: str = Field(default="", max_length=4000)
+
+    @field_validator("source_address")
+    @classmethod
+    def _v_source(cls, v: str) -> str:
+        return _validate_bmp_source(v)
+
+    @field_validator("views")
+    @classmethod
+    def _v_views(cls, v: list[str]) -> list[str]:
+        return _validate_bmp_views(v)
+
+
+class BMPRouterUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    source_address: str | None = None
+    enabled: bool | None = None
+    views: list[str] | None = None
+    max_routes: int | None = Field(default=None, ge=1, le=_BMP_MAX_ROUTES)
+    description: str | None = Field(default=None, max_length=4000)
+
+    @field_validator("source_address")
+    @classmethod
+    def _v_source(cls, v: str | None) -> str | None:
+        return _validate_bmp_source(v) if v is not None else v
+
+    @field_validator("views")
+    @classmethod
+    def _v_views(cls, v: list[str] | None) -> list[str] | None:
+        return _validate_bmp_views(v) if v is not None else v
+
+
+class BMPRouterRead(BaseModel):
+    id: uuid.UUID
+    name: str
+    collector_id: uuid.UUID
+    source_address: str
+    enabled: bool
+    views: list[str]
+    max_routes: int
+    description: str
+    # never | connected | disconnected
+    state: str
+    sys_name: str | None
+    sys_descr: str | None
+    connected_at: datetime | None
+    disconnected_at: datetime | None
+    last_error: str | None
+    route_count: int
+    stats: dict[str, Any] | None
+    created_at: datetime
+    modified_at: datetime
+
+    model_config = {"from_attributes": True}
+
+    @field_validator("source_address", mode="before")
+    @classmethod
+    def _coerce_source(cls, v: Any) -> Any:
         return str(v) if v is not None else v
 
 
@@ -296,6 +402,13 @@ class SessionRead(BaseModel):
     last_flap_at: datetime | None
     rpki_invalid_count: int
     down_since: datetime | None
+    source: str
+    bmp_router_id: uuid.UUID | None
+    bmp_router_name: str | None = None
+    bmp_router_state: str | None = None
+    bmp_peer_type: int | None
+    peer_distinguisher: str
+    last_down_reason: str | None
 
     @field_validator("peer_address", mode="before")
     @classmethod
@@ -321,6 +434,10 @@ class RouteRead(BaseModel):
     # Route Distinguisher (RFC 4364) — non-empty only for vpnv4/vpnv6 paths;
     # part of the row's identity server-side (issue #566 Phase 6).
     route_distinguisher: str
+    # #4625 — ``bgp`` (peering), ``pre_policy`` / ``post_policy`` / ``loc_rib``
+    # (BMP), and the add-path id (0 when the router sends none).
+    rib_view: str
+    path_id: int
     rpki_status: str
     is_best: bool
     matched_block_id: uuid.UUID | None
@@ -553,6 +670,8 @@ class RouteDetailPath(BaseModel):
     large_communities: list[str]
     ext_communities: list[str]
     route_distinguisher: str
+    rib_view: str = "bgp"
+    path_id: int = 0
     rpki_status: str
     is_best: bool
     first_seen_at: datetime

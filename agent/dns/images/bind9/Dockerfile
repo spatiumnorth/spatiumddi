@@ -32,10 +32,11 @@ FROM alpine:3.24 AS runtime
 # they pin the fixed version AND, by changing the string, guarantee the
 # layer is rebuilt. When a new CVE lands, bump the bound here.
 #
-# * ``bind`` / ``bind-tools`` ``>=9.20.29-r0`` — CVE-2026-19666, -19667,
-#   -76163, -77692, -80274, -81563, -81736 (7 HIGH remote DoS, all fixed
-#   in 9.20.29-r0; #1218). The release 2026.09.04-1 shipped 9.20.26.
-#   The previous floor, 9.20.26-r0, covered CVE-2026-11331, -11605,
+# * ``bind`` / ``bind-tools`` ``>=9.20.30-r0`` — CVE-2026-19630, -94300,
+#   -96888, -97313 (fixed in 9.20.30). The previous floor, 9.20.29-r0,
+#   covered CVE-2026-19666, -19667, -76163, -77692, -80274, -81563,
+#   -81736 (7 HIGH remote DoS; #1218). The release 2026.09.04-1 shipped
+#   9.20.26. The floor before that, 9.20.26-r0, covered CVE-2026-11331, -11605,
 #   -11622, -11721, -12617, -13204, -13321, caught by CI on PR #716 after
 #   the image had been building from a cached layer carrying 9.20.23-r0.
 #   The floor is also a ``versions.json`` component (``bind``, #1240), so
@@ -53,7 +54,7 @@ ARG APK_SNAPSHOT=dev
 RUN echo "apk snapshot ${APK_SNAPSHOT}" >/dev/null \
  && apk upgrade --no-cache \
  && apk add --no-cache \
-      'bind>=9.20.29-r0' 'bind-tools>=9.20.29-r0' \
+      'bind>=9.20.30-r0' 'bind-tools>=9.20.30-r0' \
       tini su-exec \
       python3 py3-pip \
       libcap jemalloc \
@@ -95,7 +96,9 @@ RUN echo "apk snapshot ${APK_SNAPSHOT}" >/dev/null \
 COPY --from=agent-build /install /usr/local
 COPY agent/dns/images/bind9/entrypoint.sh /usr/local/bin/spatium-dns-entrypoint
 COPY agent/dns/images/bind9/malloc-conf.sh /usr/local/bin/spatium-malloc-conf
-RUN chmod +x /usr/local/bin/spatium-dns-entrypoint /usr/local/bin/spatium-malloc-conf
+COPY agent/dns/images/spatium-dns-ready.sh /usr/local/bin/spatium-dns-ready
+RUN chmod +x /usr/local/bin/spatium-dns-entrypoint /usr/local/bin/spatium-malloc-conf /usr/local/bin/spatium-dns-ready
+RUN test -x "$(command -v dig)" && dig -v >/dev/null  # #5596: spatium-dns-ready needs dig; a missing one fails the build
 
 ARG PYTHON_VERSION
 ENV AGENT_DRIVER=bind9 \
@@ -118,7 +121,7 @@ VOLUME ["/var/lib/spatium-dns-agent", "/var/cache/bind"]
 EXPOSE 53/udp 53/tcp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s \
-  CMD dig @127.0.0.1 -p 53 . NS +short +timeout=2 || exit 1
+  CMD /usr/local/bin/spatium-dns-ready ready
 
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/spatium-dns-entrypoint"]
 

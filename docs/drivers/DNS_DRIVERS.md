@@ -123,6 +123,7 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic, and ever
 | `recursion_enabled` | yes | no | yes |
 | `allow_recursion` | yes | no | yes |
 | `dnssec_validation` | yes | no | yes |
+| `trust_anchor_telemetry` | yes | no | no |
 | `notify_enabled` | yes | yes | yes |
 | `also_notify` | yes | yes | partial: Technitium notifies bare IP addresses only |
 | `allow_notify` | yes | no | no |
@@ -130,6 +131,7 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic, and ever
 | `allow_query_cache` | yes | no | no |
 | `allow_transfer` | yes | partial: PowerDNS applies addresses and keys; a negated element is dropped | partial: applied per zone, for the address-match grammar Technitium can express |
 | `blackhole` | yes | no | no |
+| `allow_update_forwarding` | yes | no | no |
 | `query_log_enabled` | yes | yes | no |
 | `query_log_channel` | no | no | no |
 | `query_log_file` | no | no | no |
@@ -138,6 +140,7 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic, and ever
 | `query_log_print_severity` | yes | no | no |
 | `query_log_print_time` | no | no | no |
 | `response_log_enabled` | yes | no | no |
+| `query_log_sample_rate` | yes | yes | no |
 | `rrl_enabled` | yes | no | yes |
 | `rrl_responses_per_second` | yes | no | yes |
 | `rrl_window` | yes | no | yes |
@@ -151,8 +154,15 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic, and ever
 | `max_clients_per_query` | yes | no | no |
 | `recursive_clients` | yes | no | no |
 | `serve_stale_enabled` | yes | no | no |
+| `dnstap` | yes | no | no |
 | `stale_answer_ttl` | yes | no | no |
 | `max_stale_ttl` | yes | no | no |
+| `ixfr_from_differences` | yes | no | no |
+| `max_journal_size` | yes | no | no |
+| `notify_defer` | yes | no | no |
+| `stale_refresh_time` | yes | no | no |
+| `max_recursion_queries` | yes | no | no |
+| `max_query_count` | yes | no | no |
 | `dnsdist_enabled` | no | yes | no |
 | `dnsdist_max_qps_per_client` | no | yes | no |
 | `dnsdist_action` | no | yes | no |
@@ -162,7 +172,7 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic, and ever
 | `dot_port` | yes | yes | yes |
 | `doh_enabled` | yes | yes | yes |
 | `doh_port` | yes | yes | yes |
-| `doh_path` | yes | yes | yes |
+| `doh_path` | yes | yes | no (`/dns-query` only) |
 | `doq_enabled` | no | no | yes |
 | `doq_port` | no | no | yes |
 | `tls_certificate_id` | yes | yes | yes |
@@ -250,6 +260,12 @@ error text and order are what they always were. Other drivers keep the per-op
 path (`plan_op_batches` on the driver base returns one run per op). The TSIG key
 file is parsed once and re-read only when it changes.
 
+Because an apex NS goes to `named` in a message of its own, the order of the ops
+matters: `named` refuses an apex NS whose in-zone name server has no address
+yet, or no longer. So the control plane queues one change's ops for a BIND9
+server with the apex NS behind the addresses the change adds and ahead of the
+addresses it removes ([#6388](https://github.com/spatiumnorth/spatiumddi/issues/6388)).
+
 The served-serial sweep (every 60 s, one SOA read per primary zone, #2835) no
 longer holds the next page back: while ops are being drained it waits, for at
 most 10 minutes, and the sweep that then runs leaves out the zones an op
@@ -331,14 +347,24 @@ PowerShell paths and as an RFC 2136 `replace` on its Path A path; Route 53,
 Azure DNS and Google Cloud DNS apply it on their `update` path, which
 previously replaced the whole RRset with the op's single value (their
 create/delete paths already read-merged and were never affected).
-Cloudflare stores one row per value and applies it on create and update as
-a set write (#1494): rows matching a member are kept, missing members are
-created, then the remaining rows at that name + type are deleted. That
-includes a row added in the Cloudflare dashboard, by design: SpatiumDDI
-owns the RRsets it manages, so a value it does not know is removed on the
-next create or update at that name + type, as with the other drivers that
-write whole RRsets. A delete stays a single-value delete. A driver that sees
-`rrset=None` keeps its previous per-value behaviour.
+Cloudflare, DigitalOcean, Linode and Vultr store one row per value and share
+one set of writes (`drivers/dns/_rows.py`, #1494, #7075, #7078). The rows at a
+name + type are read, all pages, and compared with the wanted values in one
+canonical form, because a provider does not spell a value as it was typed: host
+names with or without the root dot and in any case, SRV and MX parts, TXT with
+or without quotation marks, CAA values quoted or split. On create and update,
+rows matching a member are kept (TTL corrected in place), missing members are
+created, and then the remaining rows at that name + type are deleted, so the
+name is never left empty. A CNAME holds one value, so its row is rewritten in
+place. The deleted rows include one added at the provider's own console, by
+design: SpatiumDDI owns the RRsets it manages, so a value it does not know is
+removed on the next create or update at that name + type, as with the other
+drivers that write whole RRsets. That holds whoever makes the change, an
+operator or IPAM publishing an address. To keep such a value, bring it in first
+with *Sync with Servers*; the zone's Drift lists them as extra on the server. The provider's own name servers at the apex
+are left in place. A delete removes only the rows that hold the deleted value,
+and logs any other rows it found there. Without a resolved set (`rrset=None`)
+a driver changes only the op's own value.
 
 ### TSIG Authentication
 
@@ -372,13 +398,17 @@ builders (`app.services.dns.pool_geo`), so the driver itself needs no
 special-casing. A catch-all `spatium-geo-default` view (`match-clients
 { any; }`) renders last so non-matching clients get the default member
 set. v1 steers on **resolver source IP**; ECS (RFC 7871) is a
-documented future improvement. See DNS.md §17.
+documented future improvement. A geo view and the catch-all have no RPZ
+zone of their own: the driver gives them the group's (`view_name` null,
+#6081). See DNS.md §17.
 
 ### Serial Number Management
 
 Zone serial follows `YYYYMMDDnn` format:
 - On each record change via `nsupdate`, serial auto-increments (BIND handles this)
 - The agent reads the serial back from `rndc zonestatus` after a reload
+
+**Serial adoption ([#5297](https://github.com/spatiumnorth/spatiumddi/issues/5297)).** Every record op carries the control plane's serial (`target_serial`), and the agent puts it in the same RFC 2136 message as the records whenever it is later than the one named serves, so named serves exactly that serial (#2835). A change that still reaches named in several updates (one larger than about 60 KB, or a failed batch replayed one op at a time) cannot do that: named numbers each update that carries no later SOA itself, so the zone ends one or more past our serial, and there is no free serial between the updates to set explicitly. The zone-state report then moves the zone's `last_serial` up to what the group serves, so the next change is numbered from there (adopted + 1, which the agent carries into named as usual) and the zone reads in sync. For BIND9 the serial taken is the **lowest** one served across the group's servers that receive record ops (enabled, not being removed, agent-managed; a paused server counts), and only when every one of them runs an agent that reports the serial named serves (`served-serials`), has reported the zone since it last changed (`reported_at` after the zone's `modified_at`, both database time), and serves it ahead of ours in RFC 1982 terms. So a server the change has not reached yet holds the serial where it is, a server that has not reported since the change (down, or behind) does too, and a group with an older agent never adopts. A server left above the adopted serial (it took more updates than the others) is counted as **ahead** in its per-server zone-state summary (`summary.ahead`, a subset of `drift`) and the group's *Zone serials* line names it ahead, not behind. Primary zones only; an inline-signed zone serves the signed copy's serial, which signing moves on its own, and is never adopted; a primary zone of a group with views reports the rendered serial (never ahead of ours), so adoption does not apply there. The zone row is locked before it is read again, so two servers reporting at once adopt once and the serial never moves backwards. Each adoption writes a `dns.zone.serial_adopted` audit row and is bounded the way PowerDNS's is (one year of `YYYYMMDDNN` headroom; see §4.1). PowerDNS adopts per server, as described in §4.1 *Serial ownership*: its agent floors the serial itself, so any PowerDNS server ahead of ours is taken.
 
 ### BIND9 Driver Configuration
 
@@ -466,9 +496,28 @@ the control-plane preview template `named.conf.j2`.
   dry-run (count + log drops, drop nothing) for sizing the limit safely.
 - `minimal_responses`, `tcp_clients`, `clients_per_query`,
   `max_clients_per_query`, `recursive_clients` each render only when set.
-- `serve_stale_enabled` renders `stale-answer-enable yes;`; `stale_answer_ttl`
+- `serve_stale_enabled` renders `stale-cache-enable yes;` (keep expired
+  records; without it nothing stale is ever served, #6419) and `stale-answer-enable yes;`; `stale_answer_ttl`
   and `max_stale_ttl` (`stale-answer-ttl`, `max-stale-ttl`) render only while
-  it is on (#3567).
+  it is on (#3567), as does `stale_refresh_time` (`stale-refresh-time`, #3570).
+  `max_recursion_queries` and `max_query_count` (`max-recursion-queries`,
+  `max-query-count`; BIND 9.20.5+, below the pinned floor) render when set.
+- `allow_update_forwarding` renders `allow-update-forwarding { … };` in
+  `options {}` (#3570): who a secondary may forward RFC 2136 updates for to
+  the primary. It is a grant, so it is empty (not rendered; BIND's own
+  `none`) until an operator lists someone, and it is an address-match list, so
+  the API refuses an undefined ACL or key and anything outside the grammar. A
+  secondary zone carries its own list (`DNSZone.allow_update_forwarding`,
+  `null` inherits); BIND refuses the clause in any other zone type, so the API
+  does too. The bundle carries both keys only when set, so a group that does
+  not use them keeps its etag. PowerDNS and Technitium groups, and a zone in
+  such a group, refuse them.
+- `ixfr_from_differences` (`yes` / `no` / `primary` / `secondary`),
+  `max_journal_size` (bytes, 4096 to 1 TiB) and `notify_defer` (seconds,
+  `notify-defer`, BIND 9.20.10+; the shipped image is newer) render in
+  `options {}` next to `notify`, each only when set (#3576). `yes` makes named
+  build IXFR journals from the diff of a reload, so external secondaries get
+  IXFR rather than AXFR. Group scope only; a per-zone override is not built.
 - **Every field defaults to a no-op**, so adding the feature renders
   byte-identical config for groups that haven't opted in (the bundle etag
   shifts once on upgrade, causing a single graceful `rndc reconfig`).
@@ -477,6 +526,10 @@ the control-plane preview template `named.conf.j2`.
   drop counters (`RateDropped`/`RateSlipped` → `dns_metric_sample` →
   Stats-tab "RRL drops/s" line) + the default-off `dns_rate_limit_dropping`
   alert are #146 Phase 3 (shipped).
+
+### 2.6a dnstap and per-zone statistics (issue #5974)
+
+The bundle carries `options.dnstap` and a zone's `statistics: true` only while switched on, so other groups' bundles and ETags do not change. The agent renders `dnstap { … };`, `dnstap-output unix "/var/run/named/dnstap.sock";` and `dnstap-version none;` (only if `named -V` shows `--enable-dnstap`), and for statistics `zone-statistics none;` in `options` plus `zone-statistics full;` per selected zone. `telemetry.json` in the rendered tree records what was rendered; the agent's watcher starts and stops the Frame Streams reader from it, so a revert to the last good config and an agent restart follow too. `dnstap-output` is global and cannot change until `named` restarts, which is why the path is fixed. The metrics poller reads `/xml/v3/zones` only while a zone is selected and sends per-zone deltas in the `zones` field of `POST /dns/agents/metrics`.
 
 ### 2.7 dnsdist front for PowerDNS (issue #146 Phase 2)
 
@@ -532,7 +585,7 @@ The catalog is for BIND secondaries outside the group. They point `catalog-zones
 
 Located at [`app/drivers/dns/windows.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dns/windows.py). Class: `WindowsDNSDriver`. Two capability tiers coexist on the same driver class; which one applies at runtime depends on whether `DNSServer.credentials_encrypted` is set.
 
-### 3.1 Path A — RFC 2136 (always available)
+### 3.1 Path A — RFC 2136 (no credentials)
 
 | Operation | Mechanism | Notes |
 |---|---|---|
@@ -542,20 +595,30 @@ Located at [`app/drivers/dns/windows.py`](https://github.com/spatiumnorth/spatiu
 | Rendering (`render_server_config`, etc.) | Returns empty string | SpatiumDDI does not write named.conf-style config for Windows DNS. |
 | `reload_*` | No-op | AD replication handles zone propagation across DCs. |
 
-Supported record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `PTR`, `SRV`, `NS`, `TLSA`.
+Supported record types: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `PTR`, `SRV`, `NS`, `TLSA`, `CAA`, `SSHFP`, `NAPTR`.
 
 ### 3.2 Path B — WinRM + PowerShell (credentials required)
 
-Activated when `DNSServer.credentials_encrypted` is set. Does **not** replace Path A for record writes; it complements it.
+Activated when `DNSServer.credentials_encrypted` is set. Record writes then go over WinRM instead of Path A.
 
 | Operation | Mechanism | Notes |
 |---|---|---|
 | List zones | `Get-DnsServerZone \| Where { -not $_.IsAutoCreated }` | Feeds the group-level "Sync with Servers" step 1. |
-| Create zone | `Add-DnsServerPrimaryZone -Name <n> -ReplicationScope Domain -DynamicUpdate Secure` | Guarded by a strict `Get-DnsServerZone -ErrorAction Stop` probe: only Win32 9601 (zone does not exist) reads as absent, so access-denied and other probe failures fail the op instead of passing as converged (#1537). An existing zone, or a lost create race (Win32 9609), is success. |
-| Delete zone | `Remove-DnsServerZone -Name <n> -Force` | Same probe — no-op when the zone is already absent (9601, including a zone that vanishes between probe and remove). |
+| Create zone | `Add-DnsServerPrimaryZone -Name <n> -ReplicationScope Domain -DynamicUpdate Secure`; `-ZoneFile` when that reports 9901 (not a domain controller). Primary only: other types are refused (#6170). | Guarded by a strict `Get-DnsServerZone -ErrorAction Stop` probe: only Win32 9601 (zone does not exist) reads as absent, so access-denied and other probe failures fail the op instead of passing as converged (#1537). An existing zone, or a lost create race (Win32 9609), is success. |
+| Delete zone | `Remove-DnsServerZone -Name <n> -Force`, only if the server holds it as Primary (#6164). For a forward, stub or secondary zone in SpatiumDDI, also only if that primary zone holds nothing but its apex SOA and NS (#7388); what is left is named in the delete's answer and audit row | Same probe — no-op when the zone is already absent (9601, including a zone that vanishes between probe and remove). |
 | Pull records | `Get-DnsServerResourceRecord -ZoneName <n>` | Sidesteps AXFR ACLs on AD-integrated zones. Returns JSON that the driver normalises into `RecordData`. |
 | Test connection | `(Get-DnsServerSetting -All).BuildNumber` | Cheap probe used by the `POST /dns/test-windows-credentials` endpoint and the UI's Test button. |
-| Record writes | **Still RFC 2136** | PowerShell-per-record would be too slow for hot writes. |
+| Record writes | `Add-` / `Remove-DnsServerResourceRecord`, batched per zone | See below for TXT, NAPTR, CAA, SSHFP, TLSA and the apex NS. |
+
+**Writes never leave less than they found (#6163).** A write reads the records at `(name, type)`, removes them and adds the new set; if an add is refused it removes what it added and puts the old records back, then reports the failure.
+
+**Types the cmdlets cannot carry** live in [`drivers/dns/_windows_rrset.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dns/_windows_rrset.py), verified on Windows Server 2025:
+
+* `Get-DnsServerResourceRecord` returns only the **first string** of a TXT record, so TXT is read with `Resolve-DnsName` against the server itself; if the answer count does not match, the names are marked partial and never overwritten (#6166).
+* `-DescriptiveText` takes one string of at most 254 bytes. Longer TXT and NAPTR are added with `dnscmd /RecordAdd` and removed with `Remove-DnsServerResourceRecord -Name -RRType` (piping the records into `Remove-` silently does nothing for them).
+* CAA, SSHFP and TLSA are added with `-Type <n> -RecordData <hex>` and read back from the raw record data (#6167).
+* The apex NS set is only added to, and a deleted value removed, never the last one (#6156).
+* A single-label target is qualified against the zone before writing (#6162).
 
 ### 3.3 Credentials
 
@@ -598,13 +661,13 @@ await db.commit()
 
 If the push fails, the 502 response prevents the DB commit — the Windows DNS state and SpatiumDDI state stay consistent. Record ops follow the same pattern via the agent-side op queue for agented drivers and direct calls for agentless.
 
-**Zone create / delete converge on retry (#1537).** Because a multi-server push can fail partway (the DB rolls back, servers already done are not), the agentless drivers treat the end state as success: a zone create that finds the zone already there, and a zone delete that finds it already gone, return normally. Only the provider's own "exists" / "not found" signal counts, never auth, throttling or 5xx errors: Windows Win32 9609 / 9601; Cloudflare error code 1061 on create, confirmed by a name lookup scoped to the configured `account_id` (Cloudflare also returns 1061 when a different account holds the domain), and an empty scoped lookup or HTTP 404 on delete; Route 53 a hosted zone carrying this zone row's deterministic `CallerReference` on create (a same-named zone SpatiumDDI did not create is refused with a 409, never adopted) and `NoSuchHostedZone` on delete; Azure a create-only PUT (`If-None-Match: *`, 412 = exists) and 404 on delete; Google Cloud DNS HTTP 409 on create (only when a managed zone with the same `dns_name` is visible) and 404 on delete; Technitium API `Zone already exists: <zone>` on create and `No such zone was found` on delete; Hetzner HTTP 404 on delete; DigitalOcean HTTP 404 carrying `{"id": "not_found"}`, Linode HTTP 404 carrying its `errors` envelope or a domain absent from the account's `X-Filter`ed domain list, and Vultr HTTP 404, all on delete (#1889). A zone create that finds the zone already there is not yet idempotent on DigitalOcean, Linode and Vultr.
+**Zone create / delete converge on retry (#1537).** Because a multi-server push can fail partway (the DB rolls back, servers already done are not), the agentless drivers treat the end state as success: a zone create that finds the zone already there, and a zone delete that finds it already gone, return normally. Only the provider's own "exists" / "not found" signal counts, never auth, throttling or 5xx errors: Windows Win32 9609 / 9601; Cloudflare error code 1061 on create, confirmed by a name lookup scoped to the configured `account_id` (Cloudflare also returns 1061 when a different account holds the domain), and an empty scoped lookup or HTTP 404 on delete; Route 53 a hosted zone carrying this zone row's deterministic `CallerReference` on create (a same-named zone SpatiumDDI did not create is refused with a 409, never adopted) and `NoSuchHostedZone` on delete; Azure a create-only PUT (`If-None-Match: *`, 412 = exists) and 404 on delete; Google Cloud DNS a public managed zone of that `dns_name` in the zone list, or HTTP 409 on create with one visible, and 404 on delete; Technitium API `Zone already exists: <zone>` on create and `No such zone was found` on delete; Hetzner HTTP 404 on delete; DigitalOcean HTTP 404 carrying `{"id": "not_found"}`, Linode HTTP 404 carrying its `errors` envelope or a domain absent from the account's `X-Filter`ed domain list, and Vultr HTTP 404, all on delete (#1889). DigitalOcean, Linode, Vultr and Hetzner look the zone up in the account after a refused create ([#7114](https://github.com/spatiumnorth/spatiumddi/issues/7114)); the refusal's words alone are not taken, as they can mean another customer's account.
 
 **Zones created outside the zone endpoints (#1771).** A DNS import commit queues the zone's create for the group's agentless servers the same way an auto-created reverse zone does (#1932): marked in the importing transaction, sent after the commit and ahead of the imported records. Sync with Servers' "push missing zones" step is skipped when the server's zone list could not be read (the error is reported), and a zone the server already held is not counted as pushed.
 
-**Retiring an auto reverse zone deletes only what SpatiumDDI created ([#1771](https://github.com/spatiumnorth/spatiumddi/issues/1771)).** `dns_zone.agentless_created_server_ids` lists the agentless servers where the provider create *reported a change*. A same-named zone the operator already had there (Technitium adopts an empty one, a cloud provider refuses a foreign one) is not listed. Retiring the zone with its subnet, or purging it from the Trash, sends `delete` only to the listed servers; every other server keeps its copy. Zones created before the column existed have no list, so they are treated as not ours: retiring one deletes nothing at the provider, and a leftover zone there has to be removed by hand. A zone delete the operator asks for explicitly is unchanged.
+**Retiring an auto reverse zone deletes only what SpatiumDDI created ([#1771](https://github.com/spatiumnorth/spatiumddi/issues/1771)).** `dns_zone.agentless_created_server_ids` lists the agentless servers where the provider create *reported a change*. A same-named zone the operator already had there (Technitium adopts an empty one, a cloud provider refuses a foreign one) is not listed. Retiring the zone with its subnet, or purging it from the Trash, sends `delete` only to the listed servers; every other server keeps its copy. Zones created before the column existed have no list, so they are treated as not ours: retiring one deletes nothing at the provider, and a leftover zone there has to be removed by hand. A zone delete the operator asks for explicitly is sent to every server, subject to the delete check below.
 
-Unlike Route 53, Windows, Azure, Google and Cloudflare adopt a same-named zone that already exists, whoever created it. Technitium (agentless) adopts only an empty Primary (§4C), and the agent-managed Technitium driver adopts a same-named zone only if it is in its own ledger of zones it created, carries the owner marker (the comment `managed by SpatiumDDI agent` on the apex SOA, stamped on every Primary the agent creates and, as a self-heal, on a ledger zone that lacks it; it survives a lost state dir; Secondary / Stub / Forwarder zones rest on the ledger alone), or `TECHNITIUM_ADOPT_EXISTING_ZONES=true` is set on the agent; otherwise the zone is left untouched and reported as a refused zone (#1775).
+**A zone that is at the provider already ([#7080](https://github.com/spatiumnorth/spatiumddi/issues/7080)).** Azure, Cloudflare, Google, DigitalOcean, Linode, Vultr and Hetzner take over a same-named zone on create only when it holds no records (apex NS and SOA do not count), or when a zone move reaches SpatiumDDI's own copy through another server of the same account; otherwise the create is refused with a 409 that names *Import existing zones*. The background create (imports, auto reverse zones) reads that refusal as "the zone is there" and writes records into it. Their zone delete, and Route 53's, is refused while the zone holds a record SpatiumDDI does not have, so neither *Delete permanently* nor the nightly purge destroys it. All of them check before anything is touched, and the refusal names the records. Route 53 and Google do not delete a zone that holds records, so after that check SpatiumDDI removes its own records and then the zone ([#7306](https://github.com/spatiumnorth/spatiumddi/issues/7306)); Route 53 also refuses up front a zone it is signing with DNSSEC, where the credentials can read that (`route53:GetDNSSEC`). If the zone delete still fails after the records are gone, the error says so: restore the zone from the Trash if it is there, then use *Sync with Servers*. A cloud import does not queue a create for the server it read the zone from. Windows adopts a same-named zone whoever created it. Technitium (agentless) adopts only an empty Primary (§4C), and the agent-managed Technitium driver adopts a same-named zone only if it is in its own ledger of zones it created, carries the owner marker (the comment `managed by SpatiumDDI agent` on the apex SOA, stamped on every Primary the agent creates and, as a self-heal, on a ledger zone that lacks it; it survives a lost state dir; Secondary / Stub / Forwarder zones rest on the ledger alone), or `TECHNITIUM_ADOPT_EXISTING_ZONES=true` is set on the agent; otherwise the zone is left untouched and reported as a refused zone (#1775).
 
 `apply_zone_change` returns whether it changed anything (`False` = already in the requested state; a driver returning `None` counts as a change). `_push_zone_to_agentless_servers` compensates only the servers it changed, so a partial failure never deletes a zone the create merely found, nor re-creates one the delete found already gone; those servers are named in the error as "Left as found".
 
@@ -631,9 +694,7 @@ class DNSDriver(ABC):
 
 BIND9 + any future driver gets the plural interface for free via the default loop.
 
-**Windows batch sizing — length-measured chunks (issue #426).** The real constraint isn't WinRM's envelope cap (`MaxEnvelopeSize` defaults to 500 KB) but the way `pywinrm.run_ps` ships the script: UTF-16-LE → base64 → `powershell.exe -EncodedCommand <b64>` → **single CMD.EXE command line, hard-capped at ~8191 chars by Windows**. Base64 costs ×1.33, UTF-16-LE costs ×2, so each raw script char eats ~2.67 chars of command-line budget.
-
-Rather than a fixed op count, `_pack_record_chunks` greedily packs each chunk and measures the **actual built script** against `MAX_ENCODED_COMMAND` (7800, in [`drivers/_winrm.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/_winrm.py)) via `encoded_command_len`, so a chunk of large TXT (DKIM/SPF/DMARC) records can't silently overflow the cmdline. `_WINRM_MAX_BATCH_OPS = 25` is a coarse sanity cap on top of the length check. A single op that won't fit even alone still ships as a one-op chunk; the dispatcher catches the resulting too-long error and fails just that op. (The previous fixed count of 6 had no length check — a few big TXT records would blow the cap and fail the whole chunk.)
+**Windows batch sizing.** `pywinrm.run_ps` ships a script as UTF-16-LE → base64 → `powershell.exe -EncodedCommand <b64>`, a **single CMD.EXE command line capped at ~8191 chars by Windows**, about 2 900 characters of script (#426). The DNS driver packs `_WINRM_MAX_BATCH_OPS = 25` record sets into each script whatever its size, and a script over `MAX_ENCODED_COMMAND` (7800, in [`drivers/_winrm.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/_winrm.py)) is handed to PowerShell on **stdin** instead (`stdin_if_too_long`), so a long zone name, a name with many values or a long TXT is never refused for its size. Windows DHCP still packs its batches under the command-line budget.
 
 **Script layout.** One invocation carries data-only JSON with short keys (`i/op/z/n/t/v/ttl/pr/w/p`) and a single dispatch wrapper:
 
@@ -902,18 +963,22 @@ Each driver's `capabilities()` returns the same dict shape Windows / PowerDNS us
 | | Cloudflare | Route 53 | Azure DNS | Google Cloud DNS |
 |---|:---:|:---:|:---:|:---:|
 | `dnssec_online` | ❌ | ❌ | ❌ | ❌ |
-| ALIAS records | apex CNAME auto-flattened | read-only (`AliasTarget`, null TTL; authoring deferred) | deferred | — |
+| ALIAS records | apex CNAME auto-flattened | read-only (`AliasTarget`, null TTL; authoring deferred) | protected, not listed (`targetResource`; authoring deferred) | — |
 | Apex handling | Cloudflare flattens CNAME-at-apex | apex SOA / NS provider-managed | apex SOA Azure-managed (skipped on read) | apex SOA provider-managed |
 
-**No cloud driver advertises online DNSSEC sign/unsign (#29).** Cloud DNSSEC is a zone-level *provider* toggle — Route 53 needs a KMS asymmetric key, Cloudflare/Google a managed-zone enable — not the per-record online signing the `dnssec_sign`/`unsign` ops model, so every cloud driver's capability dict carries `dnssec_online: False` and the DNSSEC sign/unsign operations stay gated server-side by `_DRIVER_GATED_OPERATIONS` to BIND9 / PowerDNS (rollover to BIND9 alone). Likewise **cloud ALIAS authoring is deferred** — Route 53 / Azure alias targets need a provider resource id the generic `ALIAS` record type can't express (so `alias_records: False` and `ALIAS` is gated to PowerDNS), though existing alias rrsets are still read back. Wiring real cloud DNSSEC (provider enable + DS retrieval) and cloud ALIAS authoring is a #29 follow-up.
+**No cloud driver advertises online DNSSEC sign/unsign (#29).** Cloud DNSSEC is a zone-level *provider* toggle — Route 53 needs a KMS asymmetric key, Cloudflare/Google a managed-zone enable — not the per-record online signing the `dnssec_sign`/`unsign` ops model, so every cloud driver's capability dict carries `dnssec_online: False` and the DNSSEC sign/unsign operations stay gated server-side by `_DRIVER_GATED_OPERATIONS` to BIND9 / PowerDNS (rollover to BIND9 alone). Likewise **cloud ALIAS authoring is deferred** — Route 53 / Azure alias targets need a provider resource id the generic `ALIAS` record type can't express (so `alias_records: False` and `ALIAS` is gated to PowerDNS), though existing Route 53 alias rrsets are still read back (Azure alias record sets are not listed: they hold a resource id, no values). Wiring real cloud DNSSEC (provider enable + DS retrieval) and cloud ALIAS authoring is a #29 follow-up.
 
 ### 4A.4 Provider-specific wrinkles the hooks paper over
 
-- **Cloudflare** — every reply is wrapped in a `{success, errors, result, result_info}` envelope; `_unwrap` raises `CloudDNSError` on non-2xx *or* a `success: false` (the API returns 200 with `success: false` for some validation failures). The opaque zone id is resolved by name per call. "Automatic" TTL is the sentinel `1`, surfaced as `ttl=None`. A create or update with its RRset is a set write (see the #783 section above; dashboard-added rows at that name + type are removed); without one, `update` is create-on-miss. SpatiumDDI does not model `proxied`, but no write drops it: a PUT carries the row's own flag, a proxied row's TTL (always auto) is never "corrected", and a row created at a name whose rows are proxied is created proxied.
-- **Route 53** — MX / SRV priority is baked into the record value (`"10 mail.example.com."`), kept raw so it isn't double-encoded on write. ALIAS rrsets (`AliasTarget`) have no TTL → surfaced with `ttl=None`. Writes are `UPSERT`/`DELETE` change batches; a `DELETE` of a non-existent rrset (`InvalidChangeBatch`) is treated as an idempotent no-op. Hosted-zone id resolved from the FQDN via `list_hosted_zones_by_name` with an exact-name match.
-- **Azure DNS** — records live in *record sets*, one per `(name, type)`, each with a typed list (`a_records`, `mx_records`, …); each set expands into one neutral `RecordData` per contained record. Create and update are both a `create_or_update` PUT of the full set. SOA is Azure-managed and dropped on read.
-- **Google Cloud DNS** — calls scope by the managed-zone *id* (a slug like `example-com`), not the DNS name, so the hooks re-resolve the managed zone by matching `dns_name`. A single rrset carries one or more `rrdatas` (one `RecordData` each on read, collapsed to a single-value rrset on write). Writes are transactional change sets (`changes.create()`); the op polls `changes.status` until `done` (bounded ~60 s) so it only returns once Cloud DNS has applied it.
-- **Hetzner** — talks to the **Hetzner Cloud API** (`https://api.hetzner.cloud/v1`, `Authorization: Bearer` with a Cloud *project* token, Read & Write to apply changes). Hetzner retired the standalone DNS Console API (`dns.hetzner.com/api/v1`), which now answers every call with a `301` to the Cloud Console; `_unwrap` names that case instead of reporting a bare "HTTP 301". The API is RRset-oriented like Route 53 / Azure: an op carrying a resolved `RRsetData` (#783) becomes one `set_records` (plus `change_ttl` when the TTL moved), an empty set deletes the RRset, and the per-value fallback uses `add_records` / `remove_records` against the live set. Every write returns an `action` that may still be `running`; the driver polls `/zones/actions/{id}` (backing off from 1 s to 5 s, bounded at ~60 s) before reporting success, so a change the API later rejects is not reported as applied. The backoff matters because the Cloud API allows 3600 requests per hour per project: a write answered `423 locked` (another action still running on the zone) is retried for up to 60 s, and a `429` is reported with the time the limit resets. Values are zone-file presentation format: TXT is quoted (split into 255-byte strings) on write and joined on read, and CNAME / NS / PTR / MX / SRV targets are absolutised so a value stored without the trailing dot is not read as zone-relative. Only `mode: primary` zones are listed — a secondary zone is AXFR'd by Hetzner from the operator's primaries and has no RRsets to manage.
+- **Cloudflare** — every reply is wrapped in a `{success, errors, result, result_info}` envelope; `_unwrap` raises `CloudDNSError` on non-2xx *or* a `success: false` (the API returns 200 with `success: false` for some validation failures). The opaque zone id is resolved by name per call. "Automatic" TTL is the sentinel `1`, surfaced as `ttl=None`. A create or update with its RRset is a set write (see the #783 section above; dashboard-added rows at that name + type are removed); without one, `update` is create-on-miss. A CAA record is sent as `data` (`flags` / `tag` / `value`), since `content` is read-only for that type. SpatiumDDI does not model `proxied`, but no write drops it: a PUT carries the row's own flag, a proxied row's TTL (always auto) is never "corrected", and a row created at a name whose rows are proxied is created proxied.
+- **Route 53** — MX / SRV priority is baked into the record value (`"10 mail.example.com."`), kept raw so it isn't double-encoded on write. ALIAS rrsets (`AliasTarget`) have no TTL → surfaced with `ttl=None`. Writes are `UPSERT`/`DELETE` change batches; a `DELETE` of a non-existent rrset (`InvalidChangeBatch`) is treated as an idempotent no-op. Hosted-zone id resolved from the FQDN via `list_hosted_zones_by_name` with an exact-name match. **Aliases and routing-policy records** (weighted, latency, failover, geolocation, multivalue: a set with a `SetIdentifier`) are read-only. A write at such a name and type fails with a message and leaves the set as it is (#7079); a delete or an edit of a row that is one of them is refused with a 422 before anything changes, and bulk delete lists it under `skipped` (#7082). If Route 53 cannot be asked at that moment (or the server is turned off or paused), the delete is queued and the refusal shows on the op instead. A value the set already answers with is a no-op, and an `AAAA` beside an `A` alias is an ordinary record. **Escaped names** (#7077): Route 53 returns a wildcard as `\052` and other characters outside `a-z 0-9 - _ .` the same way; the driver decodes them where names come back. A row an earlier release stored under the escaped name is renamed by the next Sync with Servers, or moved to the Trash if the same record is already listed under the real name.
+- **Azure DNS** — records live in *record sets*, one per `(name, type)`, each with a typed list (`a_records`, `mx_records`, …); each set expands into one neutral `RecordData` per contained record. Create and update are both a `create_or_update` PUT of the full set. SOA is Azure-managed and dropped on read. An alias record set (`targetResource`: a public IP, Traffic Manager, a CDN endpoint) has no values. A create or update at its name and type fails with a message instead of replacing it, and a delete leaves it in place (#7079). An address saved in IPAM is kept; the reason it was not published is on the record op (`agentless_push_failed` in the audit log).
+- **Google Cloud DNS** — calls scope by the managed-zone *id* (a slug like `example-com`), not the DNS name, so the hooks re-resolve the managed zone by matching `dns_name`. Google allows a public and private zones of one name: the public one is worked on (then the id SpatiumDDI gives, then the lowest id), a forwarding or peering zone never, and only one entry per name is listed for import ([#7081](https://github.com/spatiumnorth/spatiumddi/issues/7081)). SpatiumDDI only creates public zones; a private zone is deleted only when it holds records SpatiumDDI has. A single rrset carries one or more `rrdatas` (one `RecordData` each on read, collapsed to a single-value rrset on write). Writes are transactional change sets (`changes.create()`); the op polls `changes.status` until `done` (bounded ~60 s) so it only returns once Cloud DNS has applied it.
+- **Hetzner** — talks to the **Hetzner Cloud API** (`https://api.hetzner.cloud/v1`, `Authorization: Bearer` with a Cloud *project* token, Read & Write to apply changes). Hetzner retired the standalone DNS Console API (`dns.hetzner.com/api/v1`), which now answers every call with a `301` to the Cloud Console; `_unwrap` names that case instead of reporting a bare "HTTP 301". The API is RRset-oriented like Route 53 / Azure: an op carrying a resolved `RRsetData` (#783) becomes one `set_records` (plus `change_ttl` when the TTL moved), an empty set deletes the RRset, a delete keeps the values made there by hand, and the per-value fallback uses `add_records` / `remove_records` against the live set. Every write returns an `action` that may still be `running`; the driver polls `/zones/actions/{id}` (backing off from 1 s to 5 s, bounded at ~60 s) before reporting success, so a change the API later rejects is not reported as applied. The backoff matters because the Cloud API allows 3600 requests per hour per project: a write answered `423 locked` (another action still running on the zone) is retried for up to 60 s, and a `429` is reported with the time the limit resets. Values are zone-file presentation format: TXT is quoted (split into 255-byte strings) on write and read back with its strings (joined before [#7307](https://github.com/spatiumnorth/spatiumddi/issues/7307)), and CNAME / NS / PTR / MX / SRV targets are absolutised so a value stored without the trailing dot is not read as zone-relative. Only `mode: primary` zones are listed — a secondary zone is AXFR'd by Hetzner from the operator's primaries and has no RRsets to manage.
+
+**TXT ([#7076](https://github.com/spatiumnorth/spatiumddi/issues/7076)).** A stored value means what `drivers/dns/_txt.py` says: unquoted text is one string, quoted text keeps its strings, and no string is over 255 bytes (a UTF-8 character is not cut). Route 53 and Google Cloud DNS get quoted strings; bytes outside printable ASCII go as three-digit escapes, **octal** at Route 53 and decimal (RFC 1035) at Google. Azure gets the list of strings without quotation marks, and a quoted value holding bytes that are not UTF-8 is refused. Vultr gets the text without quotation marks and adds its own. Cloudflare, DigitalOcean and Linode get the value as typed. On read, Route 53, Google, Azure and Hetzner give the bare text back, or the quoted form where the strings differ from the 255-byte cut. Releases before #7076 could leave a TXT at Google cut at every blank, at Azure with literal quotation marks, and at Route 53 with octal codes read from a quoted value. A delete or a zone delete removes those, and an add, an edit or Sync with Servers replaces them; Sync does not import them as new records.
+
+**What an older release stored ([#7309](https://github.com/spatiumnorth/spatiumddi/issues/7309)).** Azure (before #7076) and Hetzner (before #7307) read a TXT of several strings as one, so SpatiumDDI may hold it joined. Such a record counts as the same as the held one of the same text: it is not drift and is not pushed, and a write of the whole set for another value sends the strings that are held. A different text never matches. Route 53 codes that are numbers under 256 either way (`\251`) were octal there: Sync with Servers rewrites the stored value to what the zone serves. Where two saved records may be one that was stored twice (the same text in other strings at Azure or Hetzner, or a value beside its cut form at Google), Sync with Servers names the pair in the result's `notes` (not in `push_errors`); neither is removed.
 
 ### 4A.5 Probe
 
@@ -924,6 +989,8 @@ Each driver's `capabilities()` returns the same dict shape Windows / PowerDNS us
 ## 4B. Technitium Driver (v1)
 
 Third authoritative driver, alongside BIND9 and PowerDNS. Same agent-colocated shape as PowerDNS (control-plane driver is a thin/no-op translator; the real work — reconcile, auth, lifecycle — lives in the agent-side driver talking to the daemon over `127.0.0.1`), but even thinner: Technitium has **no config file for zone/record state at all**. The daemon persists its own config under `/etc/dns` and is configured entirely through its HTTP API (`http://127.0.0.1:5380/api/...`, called by the agent; the daemon itself listens on loopback only, see §4B.3b below).
+
+**Clustering is unsupported on agent-managed nodes ([#1781](https://github.com/spatiumnorth/spatiumddi/issues/1781)).** Technitium cluster parameters (forwarders, blocking, TSIG, recursion) replicate between peer nodes, so two agents in different groups on clustered nodes would overwrite each other. Do not initialise Technitium clustering on a node the agent manages. The TSIG sync does keep any `cluster-catalog.*` key the daemon holds, so an apply is not refused on such a node, but that is tolerance, not support.
 
 ### 4B.1 Update Strategy: REST API, full-zone diff reconcile
 
@@ -964,7 +1031,8 @@ The token never reaches the control plane — same agent-local trust boundary as
     "incremental_updates": "rest_api",
     "zone_types": ["forward", "primary", "secondary", "stub"],
     "record_types": [...],            # A/AAAA/CNAME/MX/TXT/NS/PTR/SRV/CAA/
-                                       # TLSA/SSHFP/NAPTR/URI/SOA/SVCB/HTTPS/DNAME
+                                       # TLSA/SSHFP/NAPTR/SOA/SVCB/HTTPS/DNAME (no LOC, no URI:
+                                       # LOC is 422-gated off, URI is unmodelled, #1778)
     "alias_records": False,           # Technitium has ANAME/APP instead —
                                        # a different shape, not a drop-in
     "lua_records": False,
@@ -1077,7 +1145,8 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic and the b
 | `dnssec_validation` | **applied**: `settings/set dnssecValidation` (boolean, default `true`). `no` sends `false`; `yes` and `auto` send `true`. A bundle without the key leaves the daemon alone. |
 | `allow_query` | **applied per zone**: `zones/options/set queryAccess` + `queryAccessNetworkACL` on Primary, Secondary, Stub and Forwarder zones (BIND's options-level `allow-query` covers a conditional-forward zone too). `any` (or empty) is `Allow`, `none` is `Deny`, a list of addresses / CIDRs (optionally `!`-negated, in order) is `UseSpecifiedNetworkACL`, with `any` inside a list becoming `0.0.0.0/0,::/0`. `Allow` and an empty ACL are sent too (Technitium reads an empty `queryAccessNetworkACL` as "clear"), so widening a list back to `any` un-restricts the zones. `localhost`, `localnets`, `key X` and ACL names have no equivalent: the API refuses them for a Technitium group, and a row stored earlier is reported once per apply as a partial apply and left as the daemon has it. It does not restrict recursion for names outside every zone; that is Technitium's own recursion setting. A Primary, Secondary or Stub zone's own `allow_query` replaces the group's for that zone, as a zone-level `allow-query` does in BIND (#2263); unset or empty inherits the group's, and a Forwarder zone always uses the group's. A zone list Technitium cannot express is refused by the API too (zone create, update and a move into the group), and one stored earlier leaves an existing zone as the daemon has it; a primary the agent has just created, which it holds at `Deny` until its records land, is released to the group's list in that case rather than to `Allow`. |
 | `blackhole` | **refused** (#2263): Technitium has no setting to drop a client's queries by address, so the API answers 422 for a non-empty list on a group with a Technitium server. |
-| `minimal_responses`, `tcp_clients`, `clients_per_query`, `max_clients_per_query`, `recursive_clients`, `serve_stale_enabled`, `stale_answer_ttl`, `max_stale_ttl` | **not supported**: Technitium has no setting for them. The API answers 422 to a change to a non-default value for a group holding a Technitium server (`services/dns/technitium_options.py`); re-posting the stored value, or the default, stays allowed because the form sends every field. The Options tab disables these controls with the reason, except one holding a stored value, which stays enabled so it can be cleared. |
+| `trust_anchor_telemetry` | **not supported** (#5976): Technitium sends no RFC 8145 trust-anchor queries, so there is nothing to turn on. A change to `true` is refused. |
+| `minimal_responses`, `tcp_clients`, `clients_per_query`, `max_clients_per_query`, `recursive_clients`, `serve_stale_enabled`, `stale_answer_ttl`, `max_stale_ttl`, `ixfr_from_differences`, `max_journal_size`, `notify_defer`, `stale_refresh_time`, `max_recursion_queries`, `max_query_count`, `allow_update_forwarding` | **not supported**: Technitium has no setting for them. The API answers 422 to a change to a non-default value for a group holding a Technitium server (`services/dns/technitium_options.py`); re-posting the stored value, or the default, stays allowed because the form sends every field. The Options tab disables these controls with the reason, except one holding a stored value, which stays enabled so it can be cleared. |
 | `forward_policy` | **`only` is the one true value** (#1764). With forwarders set, Technitium resolves through them and never falls back to recursing from the root when they fail (BIND's `forward only`). `first` is the stored default for every group, so the API tolerates `first` over a stored `first`, accepts `only`, and answers 422 to a change *to* `first` once the group holds `only`. A group with forwarders and a stored `first` is listed in `technitium_warnings`. |
 | `forward_tls_verify` | **not supported** (#1764): Technitium always validates an encrypted upstream's certificate. The API refuses a change to `false` on a Technitium group; the default `true`, and a stored `false`, stay allowed. |
 
@@ -1093,7 +1162,7 @@ The gate covers the agent-managed `technitium` driver; the agentless `technitium
 
 Per-view blocklists **collapse into one flat set**: Technitium's native blocking is server-wide with no view concept, and the driver declines views outright. Collapsing is the honest reading of "block these names on this server" — the alternative would be silently applying one view's list to every client. `is_wildcard` is likewise dropped: Technitium blocks a domain *and* its subdomains by default, so exact-match and wildcard land identically.
 
-The apply **reads the live set with `blocked/export` / `allowed/export`** and leaves a set alone when it already matches the bundle, so a structural apply that did not touch a blocklist rewrites nothing and opens no window without blocking (#1425). `export` is a flat list, one name per line, which `blocked/list` is not: `list` is a one-level *tree browser* whose intermediate nodes appear without being blocked domains, and deleting one removes the whole subtree beneath it — reconciling against a flat read of its root wiped every entry in testing. A set that differs is **flushed, then written with `{kind}/import`** in chunks of 5,000 comma-separated names. Never per-domain `blocked/add` or `delete`: each of those rewrites Technitium's zone file, so a 16k-entry list took about 30 minutes and grew roughly quadratically, while `import` saves once per call. Names compare in their IDNA form, which is how Technitium stores and exports them; an error answer to `export` is treated as a difference and rewritten, never as a match.
+The apply **reads the live set with `blocked/export` / `allowed/export`** and leaves a set alone when it already matches the bundle, so a structural apply that did not touch a blocklist rewrites nothing and opens no window without blocking (#1425). `export` is a flat list, one name per line, which `blocked/list` is not: `list` is a one-level *tree browser* whose intermediate nodes appear without being blocked domains, and deleting one removes the whole subtree beneath it — reconciling against a flat read of its root wiped every entry in testing. A set that differs is **diffed against the live one**: the new names are written first with `{kind}/import` in chunks of 5,000 comma-separated names, then the stale ones removed with `{kind}/delete`, 4 at a time over one shared HTTP client (Technitium has no bulk delete; the shared client took 10,000 removals from 91 s to ~10 s and 200,000 take ~3 minutes; #5602). The set is never flushed, so a name that stays blocked is blocked throughout, and a failed import skips the removals (#5597). Never per-domain `blocked/add` or `delete`: each of those rewrites Technitium's zone file, so a 16k-entry list took about 30 minutes and grew roughly quadratically, while `import` saves once per call. Names compare in their IDNA form, which is how Technitium stores and exports them; an error answer to `export` is treated as a difference and rewritten, never as a match.
 
 **Live-pull importer** (`services/dns_import/technitium.py`) — one-shot migration off an existing Technitium install, feeding the same canonical IR and commit pipeline as the BIND9 / Windows / PowerDNS importers.
 
@@ -1249,11 +1318,13 @@ Supported:
 - **One server per group.** A second `technitium_api` server is refused on server create, on a driver change via update, and on a move into the group (`ensure_group_single_driver`). A second server never received zones the first was given (#1771).
 - **Zones SpatiumDDI creates, Primary only.** A non-Primary zone create is refused. If the zone already exists on the server, create adopts it only when it is an **empty Primary** (no records beyond the apex SOA and NS; a delegation NS below the apex counts as a record); a Secondary / Stub / Forwarder of the same name, or a Primary holding records, is a 409 naming what was found, because a later delete from SpatiumDDI would remove the operator's zone (#1775).
 - **Records** on those zones, over the REST API as in §4C.2.
+- **The zone's apex** (#1774, #1779): Primary NS (MNAME), Admin Email (RNAME), the SOA timers, the zone TTL and the apex NS set are written when the zone is created and on every change to them (`TechnitiumAPIDriver.apply_zone_apex`, from `services/dns/technitium_api_apex.py`; the translation is `services/technitium/apex.py`, the agent's `_zone_apex` kept in step by a parity test). A failure is a 502 and the request is not saved; a create whose apex fails removes the zone it just made. The SOA is written only when it differs, since each update bumps the serial.
+- **The serial** is Technitium's own: it starts at 1 and every write moves it on, so it cannot be made equal to SpatiumDDI's. A SOA update carrying a serial higher than the stored one is adopted as given (`ApexZone.GetNewSerial`, 15.4.0), so a zone behind SpatiumDDI's serial (a new server, or a zone re-created at 1, which would strand an external secondary) is raised to it, and one already at or past it is left alone: the serial is never lowered. What the sync pill shows is READ BACK from the server (`zones/records/get`), never the serial that was asked for, and is read again after every record write, which also raises a serial that has fallen behind ours (`reconcile_zone_serial`, from the agentless record dispatch; the agent does the same in `apply_record_op` and reports it through `reached_serial`). Zones the post-commit provisioner creates (imports, a subnet's reverse zone) get their apex there too; and a Technitium server reads as in sync at or past the zone's serial (`zone_state_in_sync`). The agent-managed driver does the same (`served_zone_serials` / `periodic_served_serials`): a zone the daemon does not hold, or refused at create, is not reported at all instead of at the bundle's serial. A server with Technitium's SOA date scheme on (`useSoaSerialDateScheme`) numbers by date and ignores the serial offered, so a zone behind SpatiumDDI's stays behind and reads as drift.
 
-Refused (422), because the driver never writes them (#1769, #1771, #1774, #1775 track the 1.1 fixes):
+Refused (422), because the driver never writes them (#1769, #1771, #1775 track the 1.1 fixes):
 
 - **DNS pools** on the group: pool create and pool member add (a pool collapses to one member).
-- **Zone settings** SOA `ttl` / `refresh` / `retry` / `expire` / `minimum` / `primary_ns` / `admin_email` and `allow_query` / `allow_transfer` / `also_notify` / `notify_enabled`, and changing `zone_type` away from Primary. On update only a *changed* value is refused, so a zone that already holds one can be re-saved, or put back to the default.
+- **Zone settings** `allow_query` / `allow_transfer` / `also_notify` / `notify_enabled`, which need the group's ACL and TSIG-key translation the agent does from its bundle, and changing `zone_type` away from Primary. On update only a *changed* value is refused, so a zone that already holds one can be re-saved, or put back to the default.
 - **Group options** (`PUT …/options`): changing a value from the stored one is refused; an unchanged re-save, or a change back to the column default, is not. **Catalog zones**: turning `catalog_zones_enabled` on is refused, turning it off is not.
 - **Blocklist assignment** to the group (new assignments only).
 - **Moving a zone into** such a group when it is non-Primary, has pools, or carries a setting above. The move preview reports it as `technitium_api_refusal` and the move dialog blocks on it, so preview and commit agree.
@@ -1368,6 +1439,8 @@ Rules every driver follows:
 **Per-op isolation lives in `apply_record_changes`, not in the driver methods.** The default batch loop on `DNSDriver` (§1) catches each per-op exception and records it as `RecordChangeResult(ok=False, error=str(exc))` so one bad record never poisons the rest of the batch. Whole-batch failures (connection refused, auth, a malformed generated script) still propagate by raising from the driver.
 
 The service layer turns those outcomes into persisted state. [`services/dns/record_ops.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/services/dns/record_ops.py) writes a `DNSRecordOp` row per op, marking it `state="applied"` (clearing `last_error`) on success or `state="failed"` with the truncated `last_error` on exception, so operators get a per-op audit trail either way. Agentless dispatch happens only after the surrounding transaction commits (#1539): the op row is the outbox, written `pending` in the transaction and dispatched from a listener on the session's *root* transaction end — not `after_commit`, which also fires on a savepoint release and runs while the committing connection is still checked out (a Celery `task_session` pool has exactly one). So a request whose commit fails never reaches the provider. The dispatch **claims** the rows first (`pending` → `in_flight` by a conditional UPDATE, committed), calls the driver holding no database connection, and records the outcome in a second short session, only on rows still carrying its claim. The beat sweep claims the same way under `FOR UPDATE SKIP LOCKED`, so the two can never send one op concurrently, however long a Windows batch takes. On an agentless `in_flight` row, `next_attempt_at` is the claim's lease (10 min + 1 s per op): past it the sweep counts a failed attempt and returns the row to the retry path. A process that dies between commit and claim leaves a committed `pending` row (left to it for 120 s by `next_attempt_at`) which the sweep replays; a provider refusal is rescheduled with backoff (#1538) and audited as its own `agentless_push_failed` row. A whole-batch exception fails every row in the batch with the same error. Retry, where applicable, is the caller's concern (e.g. Celery task retries on the agent push path) — the driver itself does not retry.
+
+**A retry is decided when it is sent (#7083).** An agentless op that had to wait, or that has a newer or older unfinished op of the same zone, name and type beside it, is not replayed as queued. [`services/dns/agentless_reconcile.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/services/dns/agentless_reconcile.py) reads what the zone holds for that name and type at that moment and sends that, plus the removal of the values SpatiumDDI itself held or was told to replace (an edit records the value it replaces in the op row). A delete leaves a value SpatiumDDI never held alone. An edit or an added value removes it at Cloudflare, DigitalOcean, Linode and Vultr, as every change there does (#7075), and Windows DNS writes the whole set of the name and type. The older waiting ops are marked `superseded` by the op that was sent, and a change that commits while a call is under way puts the sent op back to `pending`, so the name is sent once more.
 
 ---
 
@@ -1508,9 +1581,19 @@ maps the ACL coarsely (`windows_dynamic_update_mode`):
 
 | ACL state | Windows enum |
 |---|---|
-| disabled | `None` |
+| switched off (`windows_updates: "refuse_all"`) | `None` |
+| `dynamic_update_enabled` false, nothing else said | left as the server has it |
 | enabled, TSIG-only | `Secure` (AD GSS-TSIG) |
 | enabled, any IP entry | `NonsecureAndSecure` **+ loud warning** |
+
+A Windows zone has a setting of its own, `Secure` on a domain, which the
+domain's computers and controllers register through. So it is written only when
+a save changes what SpatiumDDI asks of it, and `None` only for
+`windows_updates: "refuse_all"` (#7389). The one exception to "left as it is":
+switching updates off after an IP entry had opened the zone to
+`NonsecureAndSecure` sets it back to `Secure`. A `NonsecureAndSecure` that
+SpatiumDDI did not set is never narrowed to `Secure`. `GET .../update-acl` reads each
+server's setting (`windows_servers`).
 
 `NonsecureAndSecure` accepts **any** nonsecure client, not just the
 operator's CIDR — Windows can't restrict by source, so the API returns a

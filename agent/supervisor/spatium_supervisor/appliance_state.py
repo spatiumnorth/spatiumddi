@@ -30,6 +30,7 @@ circuited by ``detect_deployment_kind()``'s appliance gate.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -222,8 +223,14 @@ def detect_appliance_variant() -> str | None:
     install time (``spatium-install`` writes ``ROLE=<variant>``);
     firstboot leaves the value untouched across slot swaps. Legacy
     pre-#272 strings are normalised to the two canonical variants.
+
+    ``spatium-pair`` rewrites the file 0600 root, because the pairing code
+    stands in it, and the supervisor does not run as root. Then the role
+    comes from ``APPLIANCE_ROLE``, which the image's entrypoint sets while
+    it still is root (#6790).
+
     Returns ``None`` when the file isn't mounted (docker / k8s) or the
-    parsed value isn't one we recognise — the heartbeat handler treats
+    value isn't one we recognise — the heartbeat handler treats
     ``None`` as "supervisor didn't ship the field" and leaves the
     persisted column alone.
     """
@@ -232,7 +239,7 @@ def detect_appliance_variant() -> str | None:
     try:
         text = _HOST_ROLE_CONFIG.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return None
+        text = f"ROLE={os.environ.get('APPLIANCE_ROLE', '')}"
     for line in text.splitlines():
         if line.startswith("ROLE="):
             value = line.split("=", 1)[1].strip().strip('"').strip("'")
@@ -597,6 +604,21 @@ _REBOOT_TRIGGER_FILE = Path(
 _REBOOT_FIRED_BOOT_MARKER = Path(
     "/var/lib/spatiumddi-host/release-state/reboot-fleet-fired-boot"
 )
+# #5368 — automatic k3s certificate renewal. The control plane's grant id is
+# written to the trigger; the host runner (spatiumddi-k3s-cert-rotate) removes
+# it, runs stop / ``k3s certificate rotate`` / start, and writes the status
+# sidecar (``state=ok|failed``, ``grant=<id>``, ``reason=...``). The fired
+# marker holds the last grant id fired, so one grant fires once however many
+# heartbeats carry it.
+_K3S_ROTATE_TRIGGER_FILE = Path(
+    "/var/lib/spatiumddi-host/release-state/k3s-cert-rotate-pending"
+)
+_K3S_ROTATE_STATUS_SIDECAR = Path(
+    "/var/lib/spatiumddi-host/release-state/k3s-cert-rotate-status"
+)
+_K3S_ROTATE_FIRED_MARKER = Path(
+    "/var/lib/spatiumddi-host/release-state/k3s-cert-rotate-fired-grant"
+)
 # #3008 — written by the console's F9 ("<boot_id>\n") when it cancels a
 # reboot. The heartbeat reports it so the control plane retires the request.
 _REBOOT_CANCEL_MARKER = Path(
@@ -811,6 +833,16 @@ _SYSLOG_STATUS_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/syslog-sta
 _SSH_TRIGGER_FILE = Path("/var/lib/spatiumddi-host/release-state/ssh-config-pending")
 _SSH_HASH_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-config-hash")
 _SSH_KEY_COUNT_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-key-count")
+# #5486 — authorized_keys lines the host runner found in an UNMANAGED file
+# (the installer's, written before any control plane setting existed) the
+# moment before it replaced the file with the settings-rendered one.
+_SSH_INSTALL_KEYS_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-install-keys")
+# The supervisor cannot unlink the (root-owned) sidecar from the sticky
+# release-state directory, so it acknowledges the import by writing the
+# sidecar's sha256 here; the root runner consumes both files.
+_SSH_INSTALL_KEYS_ACK = Path("/var/lib/spatiumddi-host/release-state/ssh-install-keys-ack")
+# Bound on what one heartbeat carries; a real install holds a handful.
+_SSH_INSTALL_KEYS_MAX = 32
 # Issue #158 — systemd-resolved equivalents. Same shape as SNMP / NTP /
 # LLDP / syslog / SSH. The trigger carries the rendered resolved.conf
 # drop-in body (a 2-line header) so the host runner can stage it (or
@@ -845,6 +877,12 @@ _FIREWALL_BASE_MARKER_SIDECAR = Path(
 # in-pod fallback writes to; maybe_fire_firewall_reload writes the server-
 # rendered body here when the control plane has firewall authority.
 _FIREWALL_TRIGGER_FILE = Path("/var/lib/spatiumddi-host/release-state/firewall-pending")
+# #5534 — the host's /etc/nftables.d, mounted read-only (appliance chart
+# supervisor.hostMounts.nftablesDropIns) so a hand-deleted role drop-in is
+# visible. The directory is absent on a pod from an older chart, which reads as
+# "cannot tell", never as "missing".
+_HOST_NFTABLES_DROPIN_DIR = Path("/etc/nftables-host.d")
+_ROLE_DROPIN_NAME = "spatium-role.nft"
 # #593 — last self-partition refusal, surfaced to the operator on the heartbeat
 # (appliance.firewall_state → Fleet chip). Detecting a row/reality divergence
 # and only logging it would leave the node silently diverged forever: the
@@ -855,7 +893,7 @@ _FIREWALL_REFUSAL_SIDECAR = Path(
 
 #: #4707 — written by spatiumddi-firstboot when it committed a trial slot
 #: although the control chart never applied (the slot's migrate Job had run, so
-#: a revert was unsafe). Shipped in ``cluster_health`` for the Fleet drilldown.
+#: a revert was unsafe), or could not store that commit (#5973). Shipped in ``cluster_health`` for the Fleet drilldown.
 _CONTROL_NOT_CONVERGED_FILE = Path(
     "/var/lib/spatiumddi-host/release-state/control-plane-not-converged"
 )
@@ -871,6 +909,29 @@ def read_control_plane_not_converged() -> dict[str, str] | None:
         return None
     out = {
         k: _scrub_text(str(data[k]))[:500] for k in ("version", "at", "detail") if k in data
+    }
+    return out or None
+
+
+# #6074 — spatium-upgrade-slot's record of the last switch of what boots that
+# failed (action, slot, at, reason). Removed by the next one that succeeds.
+_SLOT_ACTION_FAILURE_FILE = Path(
+    "/var/lib/spatiumddi-host/release-state/slot-action-failure.json"
+)
+
+
+def read_slot_action_failure() -> dict[str, str] | None:
+    """The failed slot switch record, or None when absent/unreadable."""
+    try:
+        data = json.loads(_SLOT_ACTION_FAILURE_FILE.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    out = {
+        k: _scrub_text(str(data[k]))[:500]
+        for k in ("action", "slot", "at", "reason")
+        if k in data
     }
     return out or None
 
@@ -987,6 +1048,16 @@ _CLUSTER_JOIN_TRANSITION = Path(
 # arriving with no desired-state set is already a no-op there. Only a stale
 # ``failed`` can clear the desired-state of the operator's NEXT promote.
 _CLUSTER_JOIN_CONSUMABLE_STATES = frozenset({"failed"})
+# #5632: how the host runner's reason starts when it REFUSES a leave
+# (spatium-cluster-join do_leave, the "not wiping" branch). Nothing was wiped
+# and k3s runs on with its join drop-in, so the node is still a server of the
+# shared cluster. It is the one ``failed`` that still means "member": a failed
+# join never made the node one, and "leave failed; k3s not Ready" is a node
+# that was wiped. Must stay the start of that runner's text, which
+# tests/test_refused_leave_stays_a_member_5632.py reads from the script. Every
+# build that refuses a leave (#1541) writes it, so a node refused before its
+# supervisor knew this is read right once it does.
+_CLUSTER_LEAVE_REFUSED_PREFIX = "leave refused: "
 _K3S_JOIN_TOKEN_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/k3s-join-token")
 
 # #272 Phase 9b — guided etcd restore. Same trigger-file + confirm-marker
@@ -1115,6 +1186,13 @@ def maybe_fire_fleet_upgrade(
             "supervisor.appliance_state.rejected_upgrade_url_scheme",
             url_prefix=fetch_url.split("://", 1)[0][:32],
         )
+        return False
+    # Same rule as the API (slot_image_target.slot_image_url_problem) and the
+    # runner (#5724): ``file:///absolute/path`` only, no host, no %-encoding.
+    if fetch_url.lower().startswith("file://") and (
+        not fetch_url[len("file://") :].startswith("/") or "%" in fetch_url
+    ):
+        log.warning("supervisor.appliance_state.rejected_upgrade_file_url")
         return False
     installed = read_installed_version()
     # Never fire a target the booted slot already is: the write goes to the
@@ -1532,6 +1610,81 @@ def _forget_superseded_fire(trigger_file: Path, applied_hash: str) -> None:
         pass
 
 
+# #6298 — a trigger whose watch missed it (#6253) and that a reboot then left
+# in place stays for good: ``PathChanged=`` does not fire for a file already
+# there when the watch starts, and the re-arm timer leaves it alone. Every
+# writer here used to skip while the file existed, so no later change arrived.
+# The boot each trigger was written in is recorded beside it (as #3283 does for
+# Boot once), which tells a waiting trigger from a leftover without the clock.
+
+
+def _trigger_boot_record(trigger_file: Path) -> Path:
+    return trigger_file.with_name(trigger_file.name + ".boot")
+
+
+def record_trigger_boot(trigger_file: Path) -> None:
+    """Record the boot ``trigger_file`` was just written in. After the rename,
+    never before: a record for a write that failed would pass a leftover off as
+    this boot's. A lost record only gets the same trigger written once more."""
+    boot_id = read_boot_id()
+    if not boot_id:
+        return
+    record = _trigger_boot_record(trigger_file)
+    try:
+        tmp = record.with_name(record.name + ".new")
+        tmp.write_text(boot_id + "\n", encoding="utf-8")
+        tmp.replace(record)
+    except OSError as exc:
+        log.warning(
+            "supervisor.trigger.boot_record_failed",
+            trigger=trigger_file.name,
+            error=str(exc),
+        )
+
+
+def _trigger_left_by_earlier_boot(trigger_file: Path) -> bool:
+    """Whether ``trigger_file`` is there and was not written in this boot. A
+    trigger with no record is one a supervisor without the record wrote, so
+    from before the upgrade's reboot. False when this boot cannot be told."""
+    if not trigger_file.exists():
+        return False
+    boot_id = read_boot_id()
+    if not boot_id:
+        return False
+    try:
+        recorded = _trigger_boot_record(trigger_file).read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return recorded.strip() != boot_id
+
+
+def _trigger_pending(trigger_file: Path) -> bool:
+    """Whether a trigger of this boot is still waiting for its runner. One an
+    earlier boot left is not: the writer renames the wanted one over it."""
+    return trigger_file.exists() and not _trigger_left_by_earlier_boot(trigger_file)
+
+
+def drop_leftover_trigger(trigger_file: Path) -> None:
+    """Remove a trigger an earlier boot left when nothing is to be written
+    over it, so that starting its runner by hand cannot apply an old value."""
+    if not _trigger_left_by_earlier_boot(trigger_file):
+        return
+    try:
+        trigger_file.unlink()
+    except OSError as exc:
+        log.warning(
+            "supervisor.trigger.leftover_not_removed",
+            trigger=trigger_file.name,
+            error=str(exc),
+        )
+        return
+    log.warning("supervisor.trigger.leftover_removed", trigger=trigger_file.name)
+
+
 def _fire_host_config(
     trigger_file: Path,
     applied_hash_sidecar: Path,
@@ -1544,12 +1697,17 @@ def _fire_host_config(
     write trigger" boilerplate AND adds the bounded-retry guard + the
     per-plane sidecar prune in one place. Returns True iff a trigger was
     written. The caller owns the appliance-only gate + payload assembly
-    (+ any plane-specific guard, e.g. the SSH lockout refusal)."""
+    (+ any plane-specific guard, e.g. the SSH lockout refusal).
+
+    #6298 — a trigger of this boot is the runner's and is not written over;
+    one an earlier boot left is, and is removed when the desired config is
+    the applied one."""
     applied_hash = _read_release_state_line(applied_hash_sidecar) or ""
     if config_hash == applied_hash:
         _forget_superseded_fire(trigger_file, applied_hash)
+        drop_leftover_trigger(trigger_file)
         return False  # already applied — idempotent no-op
-    if trigger_file.exists():
+    if _trigger_pending(trigger_file):
         return False  # path unit hasn't consumed the last trigger — don't stack
     fire_state = _fire_state_path(trigger_file)
     now = datetime.now(UTC)
@@ -1568,6 +1726,7 @@ def _fire_host_config(
         tmp.replace(trigger_file)
     except OSError:
         return False
+    record_trigger_boot(trigger_file)
     _write_fire_state(fire_state, config_hash, attempt, now)
     _prune_host_config_sidecars(trigger_file)
     return True
@@ -1980,6 +2139,65 @@ def maybe_fire_reboot(reboot_requested: bool) -> bool:
         return False
 
 
+def maybe_fire_k3s_cert_rotate(grant: int | None) -> bool:
+    """#5368 — ask the host runner to renew k3s's certificates, once per grant.
+
+    ``grant`` is the control plane's grant id (``rotate_k3s_certs`` with
+    ``k3s_cert_rotate_grant`` on the heartbeat response). The control plane
+    hands it to ONE node at a time, so this never needs a host-side lock; what
+    it must guarantee is that a grant fires once: a heartbeat that carries the
+    same grant again while the runner works (or after it failed) is a no-op.
+    A failed run is reported on the heartbeat and the control plane backs the
+    node off with a NEW grant later, never a retry here.
+
+    Appliance-only, like every trigger. Returns True when a trigger was written.
+    """
+    if detect_deployment_kind() != "appliance":
+        return False
+    if grant is None or isinstance(grant, bool) or grant <= 0:
+        return False
+    try:
+        fired = _K3S_ROTATE_FIRED_MARKER.read_text(encoding="utf-8").strip()
+    except OSError:
+        fired = ""
+    if fired == str(grant):
+        return False
+    try:
+        _K3S_ROTATE_TRIGGER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _K3S_ROTATE_TRIGGER_FILE.with_suffix(".new")
+        tmp.write_text(f"{grant}\n", encoding="utf-8")
+        tmp.replace(_K3S_ROTATE_TRIGGER_FILE)
+        _K3S_ROTATE_FIRED_MARKER.write_text(f"{grant}\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def read_k3s_cert_rotate_result() -> dict[str, object]:
+    """The host runner's last verdict, for the heartbeat (#5368).
+
+    ``{"k3s_cert_rotate_result": "ok"|"failed", "k3s_cert_rotate_result_grant":
+    <id>, "k3s_cert_rotate_error": <reason>}``; ``{}`` when the runner never
+    ran. The control plane ignores a result whose grant is not its open one.
+    """
+    try:
+        text = _K3S_ROTATE_STATUS_SIDECAR.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    kv = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    state = kv.get("state")
+    if state not in ("ok", "failed"):
+        return {}
+    out: dict[str, object] = {"k3s_cert_rotate_result": state}
+    try:
+        out["k3s_cert_rotate_result_grant"] = int(kv.get("grant", ""))
+    except ValueError:
+        return {}
+    if state == "failed":
+        out["k3s_cert_rotate_error"] = (kv.get("reason") or "rotation failed")[:200]
+    return out
+
+
 def maybe_fire_timezone(desired_timezone: str | None) -> bool:
     """Issue #165 — write the tz-reload trigger when the operator's
     desired timezone (from ``platform_settings.timezone``) doesn't
@@ -2002,6 +2220,7 @@ def maybe_fire_timezone(desired_timezone: str | None) -> bool:
         _forget_superseded_fire(
             _TZ_TRIGGER_FILE, _read_release_state_line(_TZ_APPLIED_HASH_FILE) or ""
         )
+        drop_leftover_trigger(_TZ_TRIGGER_FILE)
         return False
     desired = desired_timezone.strip()
     # #387 — fire through the shared bounded-retry guard. The "applied
@@ -2071,6 +2290,7 @@ def maybe_fire_console_mode(desired_console_mode: str | None) -> bool:
         applied = "0"
     if applied == desired:
         _forget_superseded_fire(_VERBOSE_TRIGGER_FILE, applied)
+        drop_leftover_trigger(_VERBOSE_TRIGGER_FILE)
         return False
     return _fire_host_config(
         _VERBOSE_TRIGGER_FILE, _VERBOSE_APPLIED_FILE, desired, desired + "\n"
@@ -2084,9 +2304,9 @@ def read_slot_versions() -> tuple[str | None, str | None]:
 
     Returns ``(slot_a_version, slot_b_version)`` — either or both may
     be ``None`` when the sidecar is missing entirely. ``"unstamped"`` /
-    ``"unreadable"`` / ``"unknown"`` sentinel values are passed through
-    verbatim; the Fleet UI's ``slotVersion()`` helper normalises them
-    to ``"—"``.
+    ``"unreadable"`` / ``"unknown"`` / ``"incomplete"`` (the slot's image
+    write did not finish, #6071) sentinel values are passed through verbatim;
+    the Fleet UI normalises the first three to ``"—"``.
 
     Strict appliance-only — non-appliance deploys don't have the host
     bind mount + the sidecar wouldn't exist anyway. Returns the same
@@ -2714,6 +2934,8 @@ def maybe_fire_cluster_join(
     join_token: str | None,
     transition_id: str | None = None,
     transition_age_s: float | None = None,
+    *,
+    hold: Callable[[], bool] | None = None,
 ) -> bool:
     """Write the cluster-join trigger when the control plane asks this
     node to join the k3s control-plane cluster as a server.
@@ -2728,7 +2950,8 @@ def maybe_fire_cluster_join(
     Strict appliance-only gate (mirrors ``maybe_fire_reboot``).
     Idempotent via trigger-file presence — once written, we don't
     stack writes until the host runner consumes it (renaming to
-    ``.done`` / ``.failed``). The trigger payload is three lines: the
+    ``.done`` / ``.failed``). One an earlier boot left does not count: the
+    new one is renamed over it (#6298). The trigger payload is three lines: the
     ``_CLUSTER_JOIN_CONFIRM`` guardrail marker, then ``server_url``,
     then ``join_token``. The runner refuses any trigger whose first
     line isn't the marker, so a stray file can't fire a wipe.
@@ -2747,6 +2970,10 @@ def maybe_fire_cluster_join(
     target it acted on in its reason field (``ready\\t<server_url>``), which
     is what lets us tell "already joined THIS seed" apart from "promoted to
     a different seed and must re-join".
+
+    ``hold`` is asked last, once every check above would let the join fire;
+    True keeps the trigger unwritten and counts no attempt (#6252: the host
+    firewall is not ready for the join yet).
     """
     if detect_deployment_kind() != "appliance":
         return False
@@ -2761,7 +2988,7 @@ def maybe_fire_cluster_join(
     if any(c in server_url or c in join_token for c in ("\n", "\r")):
         log.warning("supervisor.cluster_join.rejected_control_char_in_payload")
         return False
-    if _CLUSTER_JOIN_TRIGGER_FILE.exists():
+    if _trigger_pending(_CLUSTER_JOIN_TRIGGER_FILE):
         return False
     # #590 — don't re-run a join the runner has already finished (or is still
     # running). The trigger file is gone in both cases, so it cannot tell us.
@@ -2795,6 +3022,8 @@ def maybe_fire_cluster_join(
         retry_delay_s=_cluster_join_retry_delay_s,
     ):
         return False
+    if hold is not None and hold():
+        return False
     try:
         _CLUSTER_JOIN_TRIGGER_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = _CLUSTER_JOIN_TRIGGER_FILE.with_name(
@@ -2807,6 +3036,7 @@ def maybe_fire_cluster_join(
         tmp.replace(_CLUSTER_JOIN_TRIGGER_FILE)
     except OSError:
         return False
+    record_trigger_boot(_CLUSTER_JOIN_TRIGGER_FILE)
     # Count the fire only once it's actually armed. Ledger loss (unwritable
     # dir) must not block the join — the backend's clear-on-failed is the
     # primary brake; this is the backstop.
@@ -2819,6 +3049,34 @@ def maybe_fire_cluster_join(
         except OSError:
             log.warning("supervisor.cluster_join.transition_record_failed")
     return True
+
+
+def drop_leftover_cluster_triggers() -> None:
+    """#6298 — remove a join or leave trigger an earlier boot left and nothing
+    wrote over in this pass, whatever the control plane wants: its runner
+    wipes this node's cluster identity, and its token and target are old.
+
+    Call it AFTER ``maybe_fire_cluster_join`` / ``_leave``, never before. A
+    wanted change is renamed over the leftover, which the path unit sees as
+    one event. Removing first starts the runner (skipped, no file), and a
+    trigger written while that run is still ending is never seen."""
+    if detect_deployment_kind() != "appliance":
+        return
+    drop_leftover_trigger(_CLUSTER_JOIN_TRIGGER_FILE)
+    drop_leftover_trigger(_CLUSTER_LEAVE_TRIGGER_FILE)
+
+
+def cluster_leave_pending() -> bool:
+    """True while this node has been asked to leave but its leave has not
+    started: appliance, no trigger file waiting, host runner not ``leaving`` /
+    ``left``. The window in which the node's k3s (and so its apiserver) is
+    still up, and the one ``maybe_fire_cluster_leave`` may act in (#1261)."""
+    if detect_deployment_kind() != "appliance" or _trigger_pending(
+        _CLUSTER_LEAVE_TRIGGER_FILE
+    ):
+        return False
+    state, _target = read_cluster_join_state()
+    return state not in ("leaving", "left")
 
 
 def maybe_fire_cluster_leave(desired_cluster_role: str | None) -> bool:
@@ -2844,7 +3102,7 @@ def maybe_fire_cluster_leave(desired_cluster_role: str | None) -> bool:
         return False
     if desired_cluster_role != "none":
         return False
-    if _CLUSTER_LEAVE_TRIGGER_FILE.exists():
+    if _trigger_pending(_CLUSTER_LEAVE_TRIGGER_FILE):
         return False
     # #590 — same window as the join: do_leave renames its trigger away, but
     # ``desired_cluster_role`` stays "none" until the backend sees a ``left``
@@ -2870,6 +3128,7 @@ def maybe_fire_cluster_leave(desired_cluster_role: str | None) -> bool:
         tmp.replace(_CLUSTER_LEAVE_TRIGGER_FILE)
     except OSError:
         return False
+    record_trigger_boot(_CLUSTER_LEAVE_TRIGGER_FILE)
     _record_cluster_transition_fire(_CLUSTER_LEAVE_TRIGGER_FILE, fingerprint)
     return True
 
@@ -2964,8 +3223,11 @@ def read_cluster_join_state() -> tuple[str | None, str | None]:
     a fresh mtime and reports normally.
 
     NOTE: this is not a reporting-only accessor. ``ready`` is also the local
-    source of truth for control-plane membership (reconcile_node_labels +
-    _is_control_plane_member), which is why it is never retired.
+    source of truth for control-plane membership
+    (:func:`is_control_plane_member`), which is why it is never retired. The
+    other state that means "member", a refused leave's ``failed``, is retired
+    here like any ``failed``: :func:`cluster_leave_refused` reads it past this
+    filter.
     """
     if detect_deployment_kind() != "appliance":
         return None, None
@@ -2981,6 +3243,25 @@ def read_cluster_join_state() -> tuple[str | None, str | None]:
         if consumed == _consumed_identity(state, mtime_ns):
             return None, None
     return state, reason
+
+
+def cluster_leave_refused() -> bool:
+    """True while the host runner's last word is that it refused this node's
+    leave (#5632): nothing was wiped, k3s runs on as a server of the shared
+    cluster, and the node is still a control-plane member.
+
+    Reads the sidecar itself, not :func:`read_cluster_join_state`, which hides
+    a ``failed`` once the control plane has consumed it. That is the heartbeat
+    after the refusal, and the node stays a member long after it: until the
+    runner writes again, which it does at the top of the next leave or join.
+    """
+    if detect_deployment_kind() != "appliance":
+        return False
+    sidecar = _read_cluster_join_sidecar()
+    if sidecar is None:
+        return False
+    state, reason, _mtime_ns = sidecar
+    return state == "failed" and (reason or "").startswith(_CLUSTER_LEAVE_REFUSED_PREFIX)
 
 
 def maybe_fire_cluster_restore(desired_restore_snapshot: str | None) -> bool:
@@ -3331,6 +3612,132 @@ def read_ssh_key_count() -> int | None:
         return None
 
 
+_SSH_KEY_TYPES = frozenset(
+    {
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ssh-dss",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+    }
+)
+
+
+def _is_plain_public_key(line: str) -> bool:
+    """True for ``<known type> <base64 blob> [printable comment]`` whose blob
+    names the same type. Anything else, including an options prefix such as
+    ``command="…"``, is not a key this reports (#5486)."""
+    if len(line) > 8192 or not re.fullmatch(r"[\x20-\x7e]+", line):
+        return False
+    parts = line.split()
+    if len(parts) < 2 or parts[0] not in _SSH_KEY_TYPES:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", parts[1]):
+        return False
+    try:
+        raw = base64.b64decode(parts[1], validate=True)
+    except ValueError:
+        return False
+    n = int.from_bytes(raw[:4], "big")
+    return 0 < n <= len(raw) - 4 and raw[4 : 4 + n].decode("ascii", "replace") == parts[0]
+
+
+def _install_keys_digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_ssh_install_keys() -> list[str] | None:
+    """The install-time keys to report, or ``None`` (see _install_keys_snapshot)."""
+    return _install_keys_snapshot()[0]
+
+
+def _install_keys_snapshot() -> tuple[list[str] | None, str | None]:
+    """Install-time authorized_keys lines the host runner captured (#5486).
+
+    The installer writes the admin's key to ``~admin/.ssh/authorized_keys``
+    but never to the control plane's SSH settings, so the first settings-
+    rendered apply used to drop it. The runner leaves those lines in a
+    sidecar the moment before it replaces the file; this reports them so the
+    control plane can merge them into its settings. ``None`` = nothing to
+    report: no sidecar, an unreadable one (logged), a sidecar whose content
+    was already acknowledged (the root runner has yet to consume it), or not
+    an appliance.
+
+    Returns ``(keys, digest)``, the digest being that of the very bytes the keys
+    were parsed from: an acknowledgement has to cover what was checked, not
+    whatever the file holds a moment later."""
+    try:
+        raw = _SSH_INSTALL_KEYS_SIDECAR.read_bytes()
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        # The sidecar is written by the root runner; a mode the supervisor's
+        # group cannot read used to make this silent, and the key was then
+        # never imported (and could never be removed from the settings).
+        log.warning(
+            "supervisor.ssh.install_keys_unreadable",
+            path=str(_SSH_INSTALL_KEYS_SIDECAR),
+            error=str(exc),
+        )
+        return None, None
+    try:
+        acked = _SSH_INSTALL_KEYS_ACK.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        acked = ""
+    digest = _install_keys_digest(raw)
+    if acked and acked == digest:
+        return None, digest
+    text = raw.decode("utf-8", errors="replace")
+    keys: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        # Same shape the control plane accepts: an option-free
+        # ``<type> <blob> [comment]`` line. A line it would refuse is never
+        # reported, or it would never be taken and the sidecar never removed.
+        if _is_plain_public_key(line) and line not in keys:
+            keys.append(line)
+    return (keys[:_SSH_INSTALL_KEYS_MAX] or None), digest
+
+
+def ack_ssh_install_keys(bundle_block: object) -> bool:
+    """Acknowledge the install-keys sidecar once the control plane has taken
+    the keys (#5486): True when the acknowledgement was written.
+
+    "Taken" means the rendered bundle that came back on this heartbeat
+    carries every reported key. Judged from the bundle rather than from a
+    separate acknowledgement, so a control plane that predates the import
+    never matches and the sidecar stays for a later heartbeat.
+
+    The supervisor cannot remove the sidecar: it is root-owned in a sticky
+    directory. It writes ``ssh-install-keys-ack`` (the sha256 of the sidecar
+    it saw) instead, which the root runner consumes along with the sidecar.
+    From then on ``read_ssh_install_keys`` reports nothing for that content,
+    so the import is one-shot: a key the operator later deletes from the
+    settings is not reported, and so not merged, again."""
+    keys, digest = _install_keys_snapshot()
+    if keys is None or digest is None or not isinstance(bundle_block, dict):
+        return False
+    rendered = str(bundle_block.get("authorized_keys") or "")
+    blobs = {line.split()[1] for line in rendered.splitlines() if len(line.split()) >= 2}
+    if not all(k.split()[1] in blobs for k in keys):
+        return False
+    tmp = _SSH_INSTALL_KEYS_ACK.with_name(_SSH_INSTALL_KEYS_ACK.name + ".new")
+    try:
+        tmp.write_text(digest + "\n", encoding="ascii")
+        os.replace(tmp, _SSH_INSTALL_KEYS_ACK)
+    except OSError as exc:
+        log.warning(
+            "supervisor.ssh.install_keys_ack_failed",
+            path=str(_SSH_INSTALL_KEYS_ACK),
+            error=str(exc),
+        )
+        return False
+    return True
+
+
 def maybe_fire_resolver_reload(bundle_block: object) -> bool:
     """Issue #158 — write the resolver-config trigger when the control
     plane's rendered systemd-resolved drop-in hash differs from the last
@@ -3474,6 +3881,83 @@ def read_firewall_base_marker() -> str | None:
     return _read_release_state_line(_FIREWALL_BASE_MARKER_SIDECAR)
 
 
+def _role_dropin_missing() -> bool:
+    """#5534 — True only when the host's /etc/nftables.d is visible and holds
+    no spatium-role.nft. An unmounted directory, or one this uid cannot search
+    (``Path.exists`` raises PermissionError there rather than answering), is
+    "cannot tell", never "missing"."""
+    try:
+        if not _HOST_NFTABLES_DROPIN_DIR.is_dir():
+            return False
+        os.stat(_HOST_NFTABLES_DROPIN_DIR / _ROLE_DROPIN_NAME)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def refire_firewall_if_status_stale(
+    trigger_file: Path,
+    body_hash: str,
+    body: str,
+) -> bool:
+    """#5533 — re-fire a body whose hash the runner already applied, when the
+    runner's last verdict is not ``ok``.
+
+    The runner writes the applied hash only after a good load, so a body whose
+    hash equals it WAS live once. A later refused body (``error:dry-run-post``
+    and friends) restores the old drop-in and leaves the hash alone but the
+    status failed; when the operator then removes the bad line the desired body
+    is byte-identical to the applied one, the hash short-circuit returns, and
+    the failed status stays forever. One more apply clears it.
+
+    Bounded: a marker beside the trigger records the ``<hash> <status>`` pair
+    we re-fired for, so a re-fire that ends in the same status does not loop
+    (a body that genuinely fails has a hash the runner never applied, so it
+    never reaches this path at all; it goes through the normal backoff-guarded
+    fire). A different status, or a return to ``ok`` and a later failure,
+    earns another single re-fire. Returns True iff a trigger was written.
+
+    #5534 — a hand-deleted ``spatium-role.nft`` is repaired the same way: the
+    hash and status are untouched by the deletion, so it counts as a stale
+    state of its own (``role-dropin-missing``) and shares the marker. Only
+    judged when the pod can see the host's /etc/nftables.d.
+    """
+    marker = trigger_file.with_name(trigger_file.name + ".repair-fired")
+    status = read_firewall_applied_status()
+    if not status or status == "ok":
+        if _role_dropin_missing():
+            status = "role-dropin-missing"
+        else:
+            try:
+                marker.unlink()
+            except OSError:
+                # No marker, or unremovable: nothing to repair now.
+                pass
+            return False
+    if _trigger_pending(trigger_file):
+        return False  # runner hasn't consumed the last trigger yet
+    stamp = f"{body_hash} {status}"
+    if _read_release_state_line(marker) == stamp:
+        return False  # already re-fired for this exact failure
+    try:
+        trigger_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = trigger_file.with_suffix(".new")
+        tmp.write_text(f"{body_hash}\n{body}", encoding="utf-8")
+        tmp.replace(trigger_file)
+    except OSError:
+        return False
+    record_trigger_boot(trigger_file)
+    try:
+        marker.write_text(stamp + "\n", encoding="utf-8")
+    except OSError:
+        # The trigger is already out; an unwritable marker only costs one more
+        # re-fire after the runner consumes it, never a missed apply.
+        pass
+    return True
+
+
 def maybe_fire_firewall_reload(bundle_block: object) -> bool:
     """Issue #285 Phase 2a — pipe the control plane's SERVER-rendered firewall
     drop-in to the host runner.
@@ -3524,6 +4008,16 @@ def maybe_fire_firewall_reload(bundle_block: object) -> bool:
     # already applied → byte-identical server render → same hash) now
     # lives inside _fire_host_config, along with backoff on a stuck apply
     # (see maybe_fire_snmp_reload).
+    if _read_release_state_line(_FIREWALL_APPLIED_HASH_SIDECAR) == config_hash:
+        # #5533 — hashes match but the last verdict may be a stale error.
+        return refire_firewall_if_status_stale(
+            _FIREWALL_TRIGGER_FILE, config_hash, firewall_conf
+        ) or _fire_host_config(
+            _FIREWALL_TRIGGER_FILE,
+            _FIREWALL_APPLIED_HASH_SIDECAR,
+            config_hash,
+            f"{config_hash}\n{firewall_conf}",
+        )
     return _fire_host_config(
         _FIREWALL_TRIGGER_FILE,
         _FIREWALL_APPLIED_HASH_SIDECAR,
@@ -3825,64 +4319,50 @@ def read_kubeconfig() -> str | None:
     return None
 
 
-# Issue #183 Phase 6 — k3s server cert expiry probe. The k3s
-# default serving cert lives at one of two paths depending on
-# whether the supervisor's host bind mount picked up /var/lib/
-# rancher (the standard layout) or /var/lib/spatiumddi-host/
-# rancher (the bind-mount-everything fallback). Probe both.
-_K3S_SERVING_CERT_CANDIDATES = (
-    Path("/var/lib/spatiumddi-host/rancher/k3s/server/tls/serving-kube-apiserver.crt"),
-    Path("/var/lib/rancher/k3s/server/tls/serving-kube-apiserver.crt"),
-)
+# Issue #183 Phase 6 / #5368 — this node's k3s certificate expiry.
+#
+# NOT what port 6443 serves: that is ONE certificate for the whole cluster
+# (kube-system/k3s-serving), which k3s renews by itself while running, so it
+# reports the same date on every member, moves when ANOTHER member restarts, and
+# jumps a year ahead ~120 days before expiry. What expires on a member, a year
+# after it was installed or joined, are its own leaf certificates, which only a
+# k3s start renews. The supervisor (uid 10001, no capabilities) cannot read
+# ``server/tls`` (0700 root), so the host helper ``spatiumddi-k3s-cert-expiry``
+# computes the earliest ``notAfter`` among those and writes it here, on the
+# release-state plane the pod already mounts:
+#   {"expires_at": "<ISO-8601 UTC>", "cert": "<earliest cert>", "count": N,
+#    "computed_at": "<ISO-8601 UTC>"}
+_K3S_CERT_EXPIRY_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/k3s-cert-expiry.json")
 
 
 def read_k3s_api_cert_expiry() -> str | None:
-    """Issue #183 Phase 6 — k3s server-cert ``Not After`` timestamp.
+    """The earliest ``notAfter`` among this node's own k3s certificates that
+    only a k3s start renews, as an ISO-8601 UTC string (#5368).
 
-    k3s rotates this cert automatically (1-year default). Surfacing
-    the expiry on the heartbeat lets the Fleet UI render an
-    "expires in N days" chip + drives the
-    ``k3s_api_cert_expiring`` alert rule at 30 / 7 day thresholds.
+    The name is historical (Issue #183 Phase 6 reported the serving cert on
+    disk); it feeds ``Appliance.k3s_api_cert_expires_at``, which drives the
+    renewal grant, the Fleet chip and the ``k3s_api_cert_expiring`` rule.
 
-    Returns the ISO-8601 UTC timestamp string the backend stores in
-    ``Appliance.k3s_api_cert_expires_at``. ``None`` when the cert
-    isn't readable (not k3s, no bind mount, file missing, parse
-    error). The backend's "only update when not None" semantics
-    leave the column untouched in those cases.
+    ``None`` when this is not a k3s appliance or the helper's file is missing,
+    unreadable or not a valid date: the backend then leaves the column alone and
+    grants nothing. Deliberately no fallback to what port 6443 serves: it is the
+    wrong certificate, and a grant keyed on it never comes (see above).
     """
     if detect_runtime() != "k3s":
         return None
-    for path in _K3S_SERVING_CERT_CANDIDATES:
-        if not path.exists():
-            continue
-        try:
-            pem = path.read_bytes()
-        except OSError:
-            continue
-        try:
-            # cryptography is already a supervisor dep (cert_auth
-            # signs heartbeat bodies with the supervisor's Ed25519
-            # key). Lazy-import so non-cert-bearing imports stay
-            # fast.
-            from cryptography import x509  # noqa: PLC0415
-
-            cert = x509.load_pem_x509_certificate(pem)
-        except (ValueError, ImportError):
+    try:
+        data = json.loads(_K3S_CERT_EXPIRY_SIDECAR.read_text(encoding="utf-8"))
+        raw = data["expires_at"]
+        if not isinstance(raw, str):
             return None
-        # cert.not_valid_after_utc lands in cryptography 42+; the
-        # older naïve-datetime accessor is deprecated but still
-        # works as a fallback for forks that pin an older version.
-        not_after = getattr(cert, "not_valid_after_utc", None) or getattr(
-            cert, "not_valid_after", None
-        )
-        if not_after is None:
-            return None
-        if not_after.tzinfo is None:
-            from datetime import timezone  # noqa: PLC0415
+        from datetime import datetime, timezone  # noqa: PLC0415
 
-            not_after = not_after.replace(tzinfo=timezone.utc)
-        return not_after.isoformat()
-    return None
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return str(parsed.astimezone(timezone.utc).isoformat())
 
 
 def read_cluster_health() -> dict[str, object] | None:
@@ -5044,16 +5524,19 @@ def read_node_ip() -> str | None:
 def is_control_plane_member() -> bool:
     """True when this node is part of the control-plane k3s cluster: installed
     as a control-plane seed, or an appliance promoted into it whose join the
-    host runner has reported ready.
+    host runner has reported ready and which has not left since. A leave the
+    runner refused did not happen (#5632), so it ends nothing.
 
     The one definition, shared by the heartbeat (which switches to the
-    in-cluster api Service on a member) and the role chart values (whose agents
-    must switch with it, #1281), so the two cannot disagree about a node.
+    in-cluster api Service on a member), the role chart values (whose agents
+    must switch with it, #1281) and the node's ``control-plane`` role label
+    (``service_lifecycle.desired_role_set``), so they cannot disagree about a
+    node.
     """
     if detect_appliance_variant() == "control-plane":
         return True
     join_state, _ = read_cluster_join_state()
-    return join_state == "ready"
+    return join_state == "ready" or cluster_leave_refused()
 
 
 # ── Issue #285 Phase 1 — fleet-firewall prerequisites ────────────────
@@ -5175,6 +5658,17 @@ def read_cluster_cidrs() -> tuple[str | None, str | None, str | None]:
     return pod_cidr, service_cidr, backend
 
 
+def _strip_nft_comment(line: str) -> str:
+    """Drop everything from the first unquoted ``#`` to end of line."""
+    quoted = False
+    for i, ch in enumerate(line):
+        if ch == '"':
+            quoted = not quoted
+        elif ch == "#" and not quoted:
+            return line[:i]
+    return line
+
+
 def read_base_conf_marker() -> tuple[str | None, bool | None]:
     """Hash the live base ``/etc/nftables.conf`` + detect the legacy
     LAN-wide k3s accept (#285 Phase 1).
@@ -5207,8 +5701,20 @@ def read_base_conf_marker() -> tuple[str | None, bool | None]:
     # The legacy LAN-wide accept carries the literal ``comment "k3s-ha"``
     # tag (see appliance/mkosi.extra/etc/nftables.conf). Its presence ⇒
     # etcd/kubelet are still LAN-wide; its absence ⇒ a hardened base.
-    lanwide = 'comment "k3s-ha"' in raw.decode("utf-8", errors="replace")
+    # Only a LIVE rule counts: the hardened base keeps the removed rule's
+    # text in a ``#`` comment (#5645), so strip comments before matching.
+    # A ``#`` inside a quoted string is not a comment.
+    live = "\n".join(
+        _strip_nft_comment(line)
+        for line in raw.decode("utf-8", errors="replace").splitlines()
+    )
+    lanwide = 'comment "k3s-ha"' in live
     return marker, lanwide
+
+
+#: #6609: the copies of the database that the main loop keeps aside, as its last look
+#: found them (``postgres_lost_copy``). For the console's database row and its alert.
+postgres_instances: list[dict[str, object]] = []
 
 
 def collect() -> dict[str, object]:
@@ -5320,6 +5826,13 @@ def collect() -> dict[str, object]:
         _not_converged = read_control_plane_not_converged()
         if _not_converged is not None:
             _extra["control_plane_not_converged"] = _not_converged
+        # #6074 — a slot switch the host could not carry out. The request
+        # itself answered 200, so this is the only report of why.
+        _switch_failure = read_slot_action_failure()
+        if _switch_failure is not None:
+            _extra["slot_action_failure"] = _switch_failure
+        if postgres_instances:
+            _extra["postgres_instances"] = postgres_instances
         cluster_health = {**(cluster_health or {}), **_extra}
     k3s_version = read_k3s_version() if is_appliance else None
     kubeconfig = read_kubeconfig() if is_appliance else None
@@ -5416,6 +5929,9 @@ def collect() -> dict[str, object]:
         # host-side runner's count sidecar. None on non-appliance deploys
         # so the backend leaves the column alone.
         "ssh_key_count": read_ssh_key_count() if is_appliance else None,
+        # #5486 — install-time authorized_keys the control plane has not yet
+        # imported. None when there are none (or off-appliance).
+        "ssh_install_keys": read_ssh_install_keys() if is_appliance else None,
         # Issue #158 — systemd-resolved state from the host-side runner's
         # status sidecar (override / automatic / failed). None on
         # non-appliance deploys so the backend leaves the column alone.
@@ -5442,6 +5958,8 @@ def collect() -> dict[str, object]:
         # alerts. None when not k3s; the backend leaves the column
         # untouched on null.
         "k3s_api_cert_expires_at": k3s_api_cert_expires_at,
+        # #5368 — the host runner's last k3s certificate rotation verdict.
+        **(read_k3s_cert_rotate_result() if is_appliance else {}),
         # #272 Phase 7b — control-plane cluster join/leave telemetry.
         # ``k3s_join_token`` only present on the seed; join state from
         # the host runner's .state sidecar. All None on non-appliance.

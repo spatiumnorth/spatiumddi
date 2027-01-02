@@ -788,4 +788,5 @@ async def test_restoring_a_block_a_live_block_now_contains_says_what_to_do(
     reason = resp.json()["detail"]["conflicts"][0]["reason"]
     assert "parent_block_id" not in reason
     assert "10.98.128.0/20" in reason
-    assert "Move, resize or delete" in reason
+    # #7397: resize only grows, so it cannot clear the way and is not offered.
+    assert "to another IP space, or delete it" in reason and "resize" not in reason

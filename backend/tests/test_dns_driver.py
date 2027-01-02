@@ -316,6 +316,7 @@ def test_render_server_config_resolver_limits_and_serve_stale(zone: ZoneData) ->
         SimpleNamespace(id="x", name="ns1"), opts, bundle=_bundle_with_opts(zone, opts)
     )
     assert "recursive-clients 5000;" in out
+    assert "stale-cache-enable yes;" in out
     assert "stale-answer-enable yes;" in out
     assert "stale-answer-ttl 30;" in out
     assert "max-stale-ttl 86400;" in out
@@ -328,6 +329,7 @@ def test_render_server_config_serve_stale_gates_its_ttls(zone: ZoneData) -> None
             SimpleNamespace(id="x", name="ns1"), opts, bundle=_bundle_with_opts(zone, opts)
         )
         assert "recursive-clients" not in out
+        assert "stale-cache" not in out
         assert "stale-answer" not in out
         assert "max-stale-ttl" not in out
 
@@ -838,3 +840,25 @@ def test_query_log_channel_and_file_stay_on_the_shipper_file(zone: ZoneData) -> 
     assert "syslog" not in out
     assert "severity info;" in out
     assert "print-time yes;" in out
+
+
+def test_render_server_config_ixfr_journal_notify_defer(zone: ZoneData) -> None:
+    """#3576 — the three transfer/NOTIFY options render into options{}."""
+    opts = ServerOptions(ixfr_from_differences="yes", max_journal_size=10485760, notify_defer=30)
+    out = BIND9Driver().render_server_config(
+        SimpleNamespace(id="x", name="ns1"), opts, bundle=_bundle_with_opts(zone, opts)
+    )
+    assert "ixfr-from-differences yes;" in out
+    assert "max-journal-size 10485760;" in out
+    assert "notify-defer 30;" in out
+
+
+def test_render_server_config_unset_ixfr_journal_notify_defer_renders_nothing(
+    zone: ZoneData,
+) -> None:
+    opts = ServerOptions()
+    out = BIND9Driver().render_server_config(
+        SimpleNamespace(id="x", name="ns1"), opts, bundle=_bundle_with_opts(zone, opts)
+    )
+    for word in ("ixfr-from-differences", "max-journal-size", "notify-defer"):
+        assert word not in out

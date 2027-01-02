@@ -18,6 +18,7 @@ record CRUD endpoints reject operator edits.
 
 from __future__ import annotations
 
+import ipaddress
 from datetime import UTC, datetime, timedelta
 
 import structlog
@@ -38,6 +39,32 @@ logger = structlog.get_logger(__name__)
 # check runs every tick and must not fill the log with the same refusal.
 _SKIP_AUDIT_ACTION = "dns.pool.render_skipped"
 _SKIP_AUDIT_WINDOW = timedelta(hours=24)
+
+
+_FAMILY_BY_TYPE = {"A": 4, "AAAA": 6}
+
+
+def member_family_refusal(record_type: str, address: str) -> str | None:
+    """Why ``address`` cannot be a member of a ``record_type`` pool, or None (#5333).
+
+    An A pool renders IPv4 addresses and an AAAA pool IPv6; a member of the
+    other family produces a record the agent never serves, with nothing to
+    tell the operator it is not in rotation. The API refuses such a member,
+    and ``apply_pool_state`` / the health check keep a row saved before that
+    check out of rotation, with this text as its check error.
+    """
+    want = _FAMILY_BY_TYPE.get(record_type)
+    try:
+        got = ipaddress.ip_address(address).version
+    except ValueError:
+        return None  # not an address: the field validator owns that message
+    if want is None or got == want:
+        return None
+    names = {4: "IPv4", 6: "IPv6"}
+    return (
+        f"Member address {address} is {names[got]}, but this pool's record type is "
+        f"{record_type}, which takes {names[want]} addresses"
+    )
 
 
 async def pool_name_refusal(
@@ -179,6 +206,10 @@ async def apply_pool_state(
             and blocked is None
             and bool(member.enabled)
             and ((member.last_check_state or "unknown") == "healthy")
+            # #5333 — an IPv6 address in an A pool (or IPv4 in AAAA) is a
+            # record no server can load; a row saved before the API refused
+            # it is withdrawn and never rendered.
+            and member_family_refusal(pool.record_type, member.address) is None
         )
         rec = existing_by_member.get(str(member.id))
 
@@ -188,20 +219,28 @@ async def apply_pool_state(
         elif not should_render and rec is not None:
             await _delete_pool_record(db, zone, rec)
             deleted += 1
-        elif should_render and rec is not None and rec.value != member.address:
-            # Member address edited — the rendered record still
-            # carries the old IP. Delete-then-recreate on the same
-            # serial so the live daemon moves to the new value
-            # atomically (same shape as the rename branch below).
-            old_snapshot = {
-                "name": rec.name,
-                "type": rec.record_type,
-                "value": rec.value,
-                "ttl": rec.ttl,
-                "rrset_action": "delete_value",
-            }
+        elif (
+            should_render
+            and rec is not None
+            and (
+                rec.value != member.address
+                or rec.name != pool.record_name
+                or rec.record_type != pool.record_type
+            )
+        ):
+            # Member address edited, or the pool renamed (#5332) / retyped: the
+            # rendered record still carries the old value or the old owner,
+            # and the daemon is serving it there. Delete-then-recreate on the
+            # same serial so the live daemon moves atomically. One branch for
+            # all three, so a pass that sees an address edit AND a rename
+            # moves the row's name with its value rather than leaving the
+            # database row at the old owner while the agent got the new one.
+            old_snapshot = _delete_snapshot(rec)
             target_serial = bump_zone_serial(zone)
             await enqueue_record_op(db, zone, "delete", old_snapshot, target_serial=target_serial)
+            rec.name = pool.record_name
+            rec.record_type = pool.record_type
+            rec.fqdn = zone.name if pool.record_name == "@" else f"{pool.record_name}.{zone.name}"
             rec.value = member.address
             rec.ttl = pool.ttl
             await enqueue_record_op(
@@ -212,39 +251,6 @@ async def apply_pool_state(
                 target_serial=target_serial,
             )
             created += 1
-        elif (
-            should_render
-            and rec is not None
-            and (rec.name != pool.record_name or rec.record_type != pool.record_type)
-        ):
-            # Pool rename / type-change — the existing record carries
-            # the old (name, type) and BIND9 is still serving it under
-            # those labels. Delete-then-recreate so the live daemon
-            # actually moves to the new identity. Done as two ops on
-            # the same serial so the replay is atomic from the
-            # operator's perspective.
-            old_snapshot = {
-                "name": rec.name,
-                "type": rec.record_type,
-                "value": rec.value,
-                "ttl": rec.ttl,
-                "rrset_action": "delete_value",
-            }
-            target_serial = bump_zone_serial(zone)
-            await enqueue_record_op(db, zone, "delete", old_snapshot, target_serial=target_serial)
-            fqdn = zone.name if pool.record_name == "@" else f"{pool.record_name}.{zone.name}"
-            rec.name = pool.record_name
-            rec.record_type = pool.record_type
-            rec.fqdn = fqdn
-            rec.ttl = pool.ttl
-            await enqueue_record_op(
-                db,
-                zone,
-                "create",
-                _record_payload(pool, member, pool.ttl),
-                target_serial=target_serial,
-            )
-            created += 1  # counts as a re-creation under the new name
         elif should_render and rec is not None and rec.ttl != pool.ttl:
             # Pool TTL changed. Collected and shipped as ONE whole-RRset op
             # after the loop, not one per member (#1974): see below.

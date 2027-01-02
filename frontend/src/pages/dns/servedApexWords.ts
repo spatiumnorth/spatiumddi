@@ -1,4 +1,4 @@
-import type { ServedApex } from "@/lib/api";
+import type { ServedApex, ZoneServerStateEntry } from "@/lib/api";
 
 type ApexWords = Pick<
   ServedApex,
@@ -12,6 +12,39 @@ type ApexWords = Pick<
 
 const PLACEHOLDER_LABEL = "ns1";
 
+/** What the servers report about this zone (#6242), from the server-state. */
+export type ZoneServing = Pick<
+  ZoneServerStateEntry,
+  "server_name" | "held" | "refused_changes"
+>[];
+
+/** What is served now of a zone BIND does not accept. A zone held back (its
+ * last good copy, or nothing) and a change refused on a running server are
+ * different things, so each is said of the servers that report it. */
+function servingSentences(serving: ZoneServing): string {
+  const where = (test: (s: ZoneServing[number]) => boolean) => {
+    const hit = serving.filter(test);
+    if (hit.length === 0) return null;
+    return hit.length === serving.length
+      ? ""
+      : ` (on ${hit.map((s) => s.server_name).join(", ")})`;
+  };
+  const notServed = where((s) => s.held === "not_served");
+  const lastGood = where((s) => s.held === "last_good");
+  const refused = where((s) => !s.held && !!s.refused_changes?.length);
+  const said = [
+    notServed !== null &&
+      `The zone is not served${notServed}: it was never loaded, so there is no earlier copy of it.`,
+    lastGood !== null &&
+      `The zone is served from its last good copy${lastGood}, without the changes made since.`,
+    refused !== null &&
+      `The server refused the change and still serves the zone as it was before it${refused}.`,
+  ].filter(Boolean);
+  return said.length > 0
+    ? said.join(" ")
+    : "A running server refuses the change and serves the zone as before; after a restart or full configuration apply it serves the last good copy, or nothing for a zone it never loaded.";
+}
+
 /** The sentences the served-apex rows say about the NS a zone serves (#3518,
  * #3670, #3840), chosen from the API's own fields. `warning` is the one beside
  * the NS rows (or, for a declared apex, the first line of the declared box);
@@ -20,6 +53,7 @@ const PLACEHOLDER_LABEL = "ns1";
 export function servedApexWords(
   apex: ApexWords,
   zoneName: string,
+  serving: ZoneServing = [],
 ): { warning: string | null; unaddressed: string | null } {
   const primary = apex.unaddressed_primary_ns;
   const unaddressedNs = apex.unaddressed_ns ?? [];
@@ -34,14 +68,14 @@ export function servedApexWords(
     : [];
 
   if (declared && unaddressedNs.length > 0) {
-    // BIND9 does not load the zone, so nothing of it is served, glue included.
+    // BIND9 does not accept the zone, glue included.
     const bad = new Set(
       [...unaddressedNs, ...glued].map((n) => n.toLowerCase()),
     );
     const names = apex.ns.filter((n) => bad.has(n.toLowerCase()));
     return {
       warning: null,
-      unaddressed: `The apex NS ${names.join(", ")} ${names.length > 1 ? "lie" : "lies"} inside the zone with no A or AAAA record, and BIND will not load a zone whose NS has no address, so the zone is held back and nothing of it is served until ${names.length > 1 ? "each has" : "it has"} one. Add the address record${names.length > 1 ? "s" : ""}.`,
+      unaddressed: `The apex NS ${names.join(", ")} ${names.length > 1 ? "lie" : "lies"} inside the zone with no A or AAAA record, and BIND will not load a zone whose NS has no address. ${servingSentences(serving)} Add the address record${names.length > 1 ? "s" : ""}; the NS record is then published without another edit.`,
     };
   }
 

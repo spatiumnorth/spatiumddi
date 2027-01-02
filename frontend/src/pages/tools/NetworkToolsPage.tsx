@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 import {
   Activity,
   Award,
@@ -208,7 +209,20 @@ function buildTarget(selection: string): NetToolTarget | undefined {
 // ── page ──────────────────────────────────────────────────────────────
 
 export function NetworkToolsPage() {
-  const [active, setActive] = useState<ToolId>("ping");
+  // Deep link from the DNS query details (#4250): ``?tool=dig&name=…&type=…
+  // &server=…`` or ``?tool=whois&query=…`` opens that tool with its form
+  // filled in. Read once, and never run: the operator presses Run.
+  const [params] = useSearchParams();
+  const [prefill, setPrefill] = useState<Prefill>(() => ({
+    name: params.get("name") ?? "",
+    type: params.get("type") ?? "",
+    server: params.get("server") ?? "",
+    query: params.get("query") ?? "",
+  }));
+  const [active, setActive] = useState<ToolId>(() => {
+    const wanted = params.get("tool");
+    return TOOLS.some((t) => t.id === wanted) ? (wanted as ToolId) : "ping";
+  });
   // ``"server"`` or an appliance id. Default = server (back-compat).
   const [runFrom, setRunFrom] = useState("server");
   const tool = TOOLS.find((t) => t.id === active)!;
@@ -281,7 +295,12 @@ export function NetworkToolsPage() {
               return (
                 <button
                   key={t.id}
-                  onClick={() => setActive(t.id)}
+                  aria-current={active === t.id ? "page" : undefined}
+                  onClick={() => {
+                    // The link's values belong to the tool it named.
+                    setPrefill({ name: "", type: "", server: "", query: "" });
+                    setActive(t.id);
+                  }}
                   className={cn(
                     "flex w-full items-start gap-2 rounded-md px-2 py-2 text-left text-sm",
                     active === t.id
@@ -323,7 +342,12 @@ export function NetworkToolsPage() {
               if (denied && e.key === "Enter") e.stopPropagation();
             }}
           >
-            <ToolPanel key={active} tool={tool} target={target} />
+            <ToolPanel
+              key={active}
+              tool={tool}
+              target={target}
+              prefill={prefill}
+            />
           </div>
         </div>
       </div>
@@ -381,12 +405,16 @@ function RunFromSelector({
   );
 }
 
+type Prefill = { name: string; type: string; server: string; query: string };
+
 function ToolPanel({
   tool,
   target,
+  prefill,
 }: {
   tool: ToolDef;
   target?: NetToolTarget;
+  prefill: Prefill;
 }) {
   const Icon = tool.icon;
   return (
@@ -400,8 +428,8 @@ function ToolPanel({
         <CommandTool kind="traceroute" target={target} />
       )}
       {tool.id === "mtr" && <CommandTool kind="mtr" />}
-      {tool.id === "dig" && <DigTool target={target} />}
-      {tool.id === "whois" && <WhoisTool />}
+      {tool.id === "dig" && <DigTool target={target} prefill={prefill} />}
+      {tool.id === "whois" && <WhoisTool prefill={prefill.query} />}
       {tool.id === "port-test" && <PortTestTool target={target} />}
       {tool.id === "tls-cert" && <TlsCertTool target={target} />}
       {tool.id === "dns-propagation" && <PropagationTool />}
@@ -437,7 +465,11 @@ function RanFrom({ value }: { value?: string }) {
 function CommandOutput({ res }: { res: NetToolCommandResult }) {
   const body = res.stdout || res.stderr || res.error || "(no output)";
   return (
-    <div className="space-y-2">
+    // A tool that could not run is said by its ErrorBanner alone.
+    <div
+      role={!res.available && res.error ? undefined : "status"}
+      className="space-y-2"
+    >
       {!res.available && res.error && <ErrorBanner msg={res.error} />}
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
         <code className="rounded bg-muted px-1.5 py-0.5 font-mono">
@@ -543,10 +575,20 @@ export function CommandTool({
 
 // ── dig ───────────────────────────────────────────────────────────────
 
-function DigTool({ target }: { target?: NetToolTarget }) {
-  const [name, setName] = useState("");
-  const [recordType, setRecordType] = useState("A");
-  const [server, setServer] = useState("");
+function DigTool({
+  target,
+  prefill,
+}: {
+  target?: NetToolTarget;
+  prefill?: { name: string; type: string; server: string };
+}) {
+  const [name, setName] = useState(prefill?.name ?? "");
+  const [recordType, setRecordType] = useState(
+    prefill?.type && RECORD_TYPES.includes(prefill.type.toUpperCase())
+      ? prefill.type.toUpperCase()
+      : "A",
+  );
+  const [server, setServer] = useState(prefill?.server ?? "");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [res, setRes] = useState<NetToolCommandResult | null>(null);
@@ -640,8 +682,8 @@ function DigTool({ target }: { target?: NetToolTarget }) {
 
 // ── whois ─────────────────────────────────────────────────────────────
 
-function WhoisTool() {
-  const [query, setQuery] = useState("");
+function WhoisTool({ prefill }: { prefill?: string }) {
+  const [query, setQuery] = useState(prefill ?? "");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [res, setRes] = useState<NetToolCommandResult | null>(null);
@@ -652,6 +694,7 @@ function WhoisTool() {
       return;
     }
     setErr(null);
+    setRes(null);
     setBusy(true);
     try {
       setRes(await networkToolsApi.whois(query.trim()));
@@ -802,7 +845,10 @@ function PortTestTool({ target }: { target?: NetToolTarget }) {
       {err && <ErrorBanner msg={err} />}
       <RunButton busy={busy} onClick={run} label="port" />
       {res && (
-        <div className="space-y-2 rounded-md border bg-card p-3 text-sm">
+        <div
+          role="status"
+          className="space-y-2 rounded-md border bg-card p-3 text-sm"
+        >
           {res.ran_from && (
             <div>
               <RanFrom value={res.ran_from} />
@@ -952,7 +998,10 @@ function TlsCertCard({ res }: { res: NetToolTlsCertResult }) {
   );
   const days = res.days_remaining;
   return (
-    <div className="space-y-2 rounded-md border bg-card p-3 text-sm">
+    <div
+      role="status"
+      className="space-y-2 rounded-md border bg-card p-3 text-sm"
+    >
       <div className="flex flex-wrap items-center gap-2">
         {chip(res.expired ? "expired" : "valid", !res.expired)}
         {res.hostname_matches !== null &&
@@ -1029,6 +1078,7 @@ function PropagationTool() {
       return;
     }
     setErr(null);
+    setRes(null);
     setBusy(true);
     try {
       setRes(
@@ -1047,7 +1097,7 @@ function PropagationTool() {
   const statusColor = (s: string) =>
     s === "ok"
       ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-      : s === "nxdomain"
+      : s === "nxdomain" || s === "nodata"
         ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
         : "bg-destructive/15 text-destructive";
 
@@ -1089,7 +1139,7 @@ function PropagationTool() {
       {err && <ErrorBanner msg={err} />}
       <RunButton busy={busy} onClick={run} label="propagation" />
       {res && (
-        <div className="space-y-2">
+        <div role="status" className="space-y-2">
           {res.results.map((r) => (
             <div
               key={r.resolver}
@@ -1151,6 +1201,7 @@ function MacVendorTool() {
       return;
     }
     setErr(null);
+    setRes(null);
     setBusy(true);
     try {
       setRes(await networkToolsApi.macVendor(macs));
@@ -1178,7 +1229,7 @@ function MacVendorTool() {
       {err && <ErrorBanner msg={err} />}
       <RunButton busy={busy} onClick={run} label="lookup" />
       {res && (
-        <div className="space-y-2">
+        <div role="status" className="space-y-2">
           {!res.oui_enabled && (
             <p className="rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs text-amber-700 dark:text-amber-400">
               OUI lookup is disabled.{" "}
@@ -1309,7 +1360,10 @@ function WolTool({ target }: { target?: NetToolTarget }) {
       {err && <ErrorBanner msg={err} />}
       <RunButton busy={busy} onClick={run} label="wake" />
       {res && (
-        <div className="flex flex-wrap items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 p-2 text-xs text-emerald-700 dark:text-emerald-400">
+        <div
+          role="status"
+          className="flex flex-wrap items-center gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 p-2 text-xs text-emerald-700 dark:text-emerald-400"
+        >
           <Power className="h-3.5 w-3.5" />
           Magic packet sent to <span className="font-mono">
             {res.mac}

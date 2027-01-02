@@ -1,4 +1,9 @@
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import {
+  assertBoxesComplete,
+  incompleteBoxMessage,
+} from "@/lib/incompleteBoxes";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { copyOrAlert } from "@/lib/clipboard";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { useMemo, useState, type ReactNode } from "react";
@@ -21,6 +26,7 @@ import {
   Trash2,
 } from "lucide-react";
 
+import { FormError } from "@/components/ui/form-error";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
@@ -53,6 +59,7 @@ import { cn } from "@/lib/utils";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { isValidTimeZone, timeZoneSuggestions } from "@/lib/timezones";
+import { pollUnlessRefused } from "@/lib/refusal";
 
 // ─────────────────────────────────────────────────────────────────────
 // Scheduled Wake-on-LAN (#586 Phase 1) — Tools page.
@@ -352,7 +359,10 @@ export function WakeSchedulesPage() {
       </div>
 
       <div className="flex-1 overflow-auto p-6">
-        <div className="mb-4 flex items-center gap-1 border-b">
+        <div
+          className="mb-4 flex items-center gap-1 border-b"
+          {...tabListProps("Wake sections")}
+        >
           <TabButton
             active={tab === "schedules"}
             onClick={() => setTab("schedules")}
@@ -393,6 +403,7 @@ function TabButton({
   return (
     <button
       type="button"
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={cn(
         "-mb-px border-b-2 px-4 py-2 text-sm transition-colors",
@@ -405,6 +416,67 @@ function TabButton({
     </button>
   );
 }
+
+// Waking a host takes write on subnets on top of the right to use the
+// scheduler (#3461, #6868): type-wide, as the address's own Wake button asks.
+const RUN_NOW_NEEDS_SUBNET_WRITE =
+  "Run now wakes with your rights: requires write on subnets";
+
+function runNowGate(perms: ReturnType<typeof usePermissions>) {
+  const mayEdit =
+    perms.can("write", "wol_schedule") ||
+    perms.can("write", "use_network_tools");
+  return permissionGate(
+    mayEdit && perms.can("write", "subnet"),
+    mayEdit
+      ? RUN_NOW_NEEDS_SUBNET_WRITE
+      : "Requires write permission on wol_schedule (or use_network_tools)",
+  );
+}
+
+/** A run-level or per-host skip reason as words. */
+function skipReasonText(reason: string): string {
+  return reason === "no_permission"
+    ? "no write on subnets"
+    : reason.replace(/_/g, " ");
+}
+
+/** The next slot is one the schedule's holiday gate will skip (#7344). */
+function SkippedNote({
+  schedule,
+  verdict,
+}: {
+  schedule: WolSchedule;
+  verdict: string | null | undefined;
+}) {
+  if (!schedule.enabled || !schedule.next_run_at || !verdict) return null;
+  return (
+    <span className="block text-[11px] text-amber-600 dark:text-amber-400">
+      will be skipped: {skipReasonText(verdict)}
+    </span>
+  );
+}
+
+/** A saved schedule's matches when its owner may not wake them (#6868). */
+function OwnerLacksWake({
+  count,
+  timed,
+}: {
+  count: number;
+  /** It has a cron, so it runs with the owner's rights. A manual-only one
+   *  wakes with those of whoever presses Run now. */
+  timed: boolean;
+}) {
+  return (
+    <span className="text-amber-600 dark:text-amber-400">
+      {count} {pluralize(count, "host")} ·{" "}
+      {timed && "none will wake on schedule: "}the owner lacks write on subnets
+    </span>
+  );
+}
+
+/** What a press on a tab answered, drawn in the bar above its list. */
+type Banner = { text: string; refused: boolean };
 
 // ─────────────────────────────────────────────────────────────────────
 // Schedules tab
@@ -433,20 +505,39 @@ function SchedulesTab() {
     tone: "default" | "destructive";
     run: () => void;
   } | null>(null);
-  const [banner, setBanner] = useState<string | null>(null);
+  const [banner, setBanner] = useState<Banner | null>(null);
 
   const toggle = useMutation({
     mutationFn: (s: WolSchedule) =>
       wakeSchedulesApi.update(s.id, { enabled: !s.enabled }),
+    // Cleared on each press, so the same answer twice is drawn, and said, twice.
+    onMutate: () => {
+      setBanner(null);
+      setDetailRefusal(null);
+    },
     onSuccess: () => qc.invalidateQueries({ queryKey: ["wol-schedules"] }),
-    onError: (e) => setBanner(formatApiError(e, "Failed to toggle schedule")),
+    onError: (e, s) => {
+      const text = formatApiError(e, "Failed to toggle schedule");
+      // The bar is behind the schedule's own dialog while that is open.
+      if (detailSchedule?.id === s.id) setDetailRefusal(text);
+      else setBanner({ text, refused: true });
+    },
   });
 
   const runNow = useMutation({
     mutationFn: (id: string) => wakeSchedulesApi.runNow(id),
+    onMutate: () => setBanner(null),
     onSuccess: (run) => {
       setBanner(
-        `Wake dispatched — ${run.sent_count} sent, ${run.skipped_count} skipped, ${run.failed_count} failed.`,
+        run.skip_reason === "no_permission"
+          ? {
+              text: "Nothing was sent: waking a host takes write on subnets, which you do not have.",
+              refused: true,
+            }
+          : {
+              text: `Wake dispatched — ${run.sent_count} sent, ${run.skipped_count} skipped, ${run.failed_count} failed.`,
+              refused: false,
+            },
       );
       qc.invalidateQueries({ queryKey: ["wol-schedules"] });
       qc.invalidateQueries({ queryKey: ["wol-runs"] });
@@ -464,6 +555,7 @@ function SchedulesTab() {
   });
 
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [detailRefusal, setDetailRefusal] = useState<string | null>(null);
 
   const askRunNow = (s: WolSchedule) =>
     setConfirm({
@@ -527,8 +619,13 @@ function SchedulesTab() {
       </div>
 
       {banner && (
-        <div className="flex items-start justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2 text-sm">
-          <span className="min-w-0 flex-1 break-words">{banner}</span>
+        <div
+          // Keyed so a change of kind draws a new region, not a new role.
+          key={String(banner.refused)}
+          role={banner.refused ? "alert" : "status"}
+          className="flex items-start justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2 text-sm"
+        >
+          <span className="min-w-0 flex-1 break-words">{banner.text}</span>
           <button
             type="button"
             className="shrink-0 text-muted-foreground hover:text-foreground"
@@ -587,7 +684,10 @@ function SchedulesTab() {
                 key={s.id}
                 schedule={s}
                 busyToggle={toggle.isPending && toggle.variables?.id === s.id}
-                onOpen={() => setDetailId(s.id)}
+                onOpen={() => {
+                  setDetailRefusal(null);
+                  setDetailId(s.id);
+                }}
                 onToggle={() => toggle.mutate(s)}
                 onEdit={() => setEditing({ mode: "edit", schedule: s })}
                 onRunNow={() => askRunNow(s)}
@@ -635,6 +735,7 @@ function SchedulesTab() {
           busyToggle={
             toggle.isPending && toggle.variables?.id === detailSchedule.id
           }
+          refusal={detailRefusal}
           onClose={() => setDetailId(null)}
           onToggle={() => toggle.mutate(detailSchedule)}
           onEdit={() => {
@@ -707,9 +808,11 @@ function ScheduleRow({
       perms.can("delete", "use_network_tools"),
     "Requires delete permission on wol_schedule (or use_network_tools)",
   );
+  const runGate = runNowGate(perms);
   // Live per-schedule target preview → "N hosts · M no-MAC".
   const previewQ = useQuery({
-    queryKey: ["wol-schedule-preview", schedule.id],
+    // The verdict is about one slot, so a new next run is asked again.
+    queryKey: ["wol-schedule-preview", schedule.id, schedule.next_run_at],
     queryFn: () => wakeSchedulesApi.previewScheduleTargets(schedule.id),
     staleTime: 60_000,
   });
@@ -735,6 +838,13 @@ function ScheduleRow({
       <td className="px-3 py-2">
         {previewQ.isLoading ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+        ) : p?.missing_permission && schedule.created_by_user_id ? (
+          <span className="text-sm">
+            <OwnerLacksWake
+              count={p.no_permission_count ?? 0}
+              timed={!!schedule.schedule_cron}
+            />
+          </span>
         ) : p ? (
           <span className="text-sm">
             <span className="font-medium">{p.wake_count}</span>{" "}
@@ -751,7 +861,8 @@ function ScheduleRow({
         )}
       </td>
       <td className="px-3 py-2 text-sm">
-        {localDateTime(schedule.next_run_at)}
+        {schedule.enabled ? localDateTime(schedule.next_run_at) : "—"}
+        <SkippedNote schedule={schedule} verdict={p?.gate_verdict} />
       </td>
       <td className="px-3 py-2">
         <div className="flex flex-col gap-0.5">
@@ -761,7 +872,7 @@ function ScheduleRow({
           </span>
           {schedule.last_run_skip_reason && (
             <span className="text-[11px] text-muted-foreground">
-              skip: {schedule.last_run_skip_reason.replace(/_/g, " ")}
+              skip: {skipReasonText(schedule.last_run_skip_reason)}
             </span>
           )}
         </div>
@@ -791,7 +902,12 @@ function ScheduleRow({
       </td>
       <td className="px-3 py-2">
         <div className="flex shrink-0 items-center justify-end gap-1">
-          <IconBtn label="Run now" onClick={onRunNow} {...writeGate}>
+          <IconBtn
+            label="Run now"
+            title="Sends magic packets to every matching host now, ignoring the holiday gate. Asks you to confirm."
+            onClick={onRunNow}
+            {...runGate}
+          >
             <Play className="h-4 w-4" />
           </IconBtn>
           <IconBtn label="Edit" onClick={onEdit} {...writeGate}>
@@ -880,6 +996,7 @@ function DSection({ title, children }: { title: string; children: ReactNode }) {
 function ScheduleDetailModal({
   schedule,
   busyToggle,
+  refusal,
   onClose,
   onEdit,
   onRunNow,
@@ -888,6 +1005,8 @@ function ScheduleDetailModal({
 }: {
   schedule: WolSchedule;
   busyToggle: boolean;
+  /** Why the switch pressed in this dialog was refused. */
+  refusal: string | null;
   onClose: () => void;
   onEdit: () => void;
   onRunNow: () => void;
@@ -907,9 +1026,11 @@ function ScheduleDetailModal({
       perms.can("delete", "use_network_tools"),
     "Requires delete permission on wol_schedule (or use_network_tools)",
   );
+  const runGate = runNowGate(perms);
   // Same query key the row uses, so it's already warm — no extra fetch.
   const previewQ = useQuery({
-    queryKey: ["wol-schedule-preview", schedule.id],
+    // The verdict is about one slot, so a new next run is asked again.
+    queryKey: ["wol-schedule-preview", schedule.id, schedule.next_run_at],
     queryFn: () => wakeSchedulesApi.previewScheduleTargets(schedule.id),
     staleTime: 60_000,
   });
@@ -957,7 +1078,7 @@ function ScheduleDetailModal({
             type="button"
             className={actionBtn}
             onClick={onRunNow}
-            {...writeGate}
+            {...runGate}
           >
             <Play className="h-3.5 w-3.5" /> Run now
           </button>
@@ -991,6 +1112,7 @@ function ScheduleDetailModal({
             <Trash2 className="h-3.5 w-3.5" /> Delete
           </button>
         </div>
+        <FormError>{refusal}</FormError>
 
         <div className="grid gap-3 sm:grid-cols-2">
           <DSection title="Status & timing">
@@ -1007,7 +1129,8 @@ function ScheduleDetailModal({
               </span>
             </DField>
             <DField label="Next run">
-              {localDateTime(schedule.next_run_at)}
+              {schedule.enabled ? localDateTime(schedule.next_run_at) : "—"}
+              <SkippedNote schedule={schedule} verdict={p?.gate_verdict} />
             </DField>
             <DField label="Last run">
               <span className="inline-flex flex-col items-end gap-0.5">
@@ -1017,7 +1140,7 @@ function ScheduleDetailModal({
                 </span>
                 {schedule.last_run_skip_reason && (
                   <span className="text-[11px] text-muted-foreground">
-                    skip: {schedule.last_run_skip_reason.replace(/_/g, " ")}
+                    skip: {skipReasonText(schedule.last_run_skip_reason)}
                   </span>
                 )}
               </span>
@@ -1039,6 +1162,11 @@ function ScheduleDetailModal({
             <DField label="Live match">
               {previewQ.isLoading ? (
                 <Loader2 className="inline h-3.5 w-3.5 animate-spin" />
+              ) : p?.missing_permission && schedule.created_by_user_id ? (
+                <OwnerLacksWake
+                  count={p.no_permission_count ?? 0}
+                  timed={!!schedule.schedule_cron}
+                />
               ) : p ? (
                 <>
                   <span className="font-medium">{p.wake_count}</span>{" "}
@@ -1228,7 +1356,7 @@ function RunRow({
           <StatusChip status={run.status} />
           {run.skip_reason && (
             <span className="ml-1 text-[11px] text-muted-foreground">
-              ({run.skip_reason.replace(/_/g, " ")})
+              ({skipReasonText(run.skip_reason)})
             </span>
           )}
         </td>
@@ -1295,7 +1423,9 @@ function RunRow({
                             </span>
                           ) : (
                             <span className="text-rose-600 dark:text-rose-400">
-                              {t.skip_reason ?? t.error ?? "not sent"}
+                              {t.skip_reason === "no_permission"
+                                ? skipReasonText(t.skip_reason)
+                                : (t.skip_reason ?? t.error ?? "not sent")}
                             </span>
                           )}
                         </td>
@@ -1372,24 +1502,33 @@ function CalendarsTab() {
   const [confirm, setConfirm] = useState<{
     calendar: WolCalendar;
   } | null>(null);
-  const [banner, setBanner] = useState<string | null>(null);
+  const [banner, setBanner] = useState<Banner | null>(null);
 
   const invalidate = () => {
     qc.invalidateQueries({ queryKey: ["wol-calendars"] });
     qc.invalidateQueries({ queryKey: ["wol-calendar-events"] });
+    qc.invalidateQueries({ queryKey: ["wol-schedule-preview"] });
   };
 
   const syncNow = useMutation({
     mutationFn: (id: string) => wakeSchedulesApi.syncCalendarNow(id),
+    onMutate: () => setBanner(null),
     onSuccess: (res) => {
       setBanner(
         res.status === "success"
-          ? `Sync complete — ${countNoun(res.total, "event")} (${res.added} added, ${res.removed} removed).`
-          : `Sync finished with status "${res.status}"${res.error ? `: ${res.error}` : ""}.`,
+          ? {
+              text: `Sync complete — ${countNoun(res.total, "event")} (${res.added} added, ${res.removed} removed).`,
+              refused: false,
+            }
+          : {
+              text: `Sync finished with status "${res.status}"${res.error ? `: ${res.error}` : ""}.`,
+              refused: true,
+            },
       );
       invalidate();
     },
-    onError: (e) => setBanner(formatApiError(e, "Sync failed")),
+    onError: (e) =>
+      setBanner({ text: formatApiError(e, "Sync failed"), refused: true }),
   });
 
   const del = useMutation({
@@ -1434,8 +1573,13 @@ function CalendarsTab() {
       </div>
 
       {banner && (
-        <div className="flex items-start justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2 text-sm">
-          <span className="min-w-0 flex-1 break-words">{banner}</span>
+        <div
+          // Keyed so a change of kind draws a new region, not a new role.
+          key={String(banner.refused)}
+          role={banner.refused ? "alert" : "status"}
+          className="flex items-start justify-between gap-3 rounded-md border bg-muted/40 px-3 py-2 text-sm"
+        >
+          <span className="min-w-0 flex-1 break-words">{banner.text}</span>
           <button
             type="button"
             className="shrink-0 text-muted-foreground hover:text-foreground"
@@ -1702,6 +1846,7 @@ function CalendarModal({
 
   const save = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       if (existing) {
         // PATCH — password: "" clears; a typed value re-encrypts; omitting the
         // key leaves the stored secret unchanged.
@@ -2133,8 +2278,18 @@ export function WolScheduleModal({
     staleTime: 15_000,
   });
 
+  // For an edit: whether the schedule's owner, whose rights its scheduled
+  // runs use, may wake at all (#6868). The live preview above is the editor's.
+  const savedPreviewQ = useQuery({
+    queryKey: ["wol-schedule-preview", existing?.id],
+    queryFn: () => wakeSchedulesApi.previewScheduleTargets(existing!.id),
+    enabled: !!existing,
+    staleTime: 60_000,
+  });
+
   const save = useMutation({
     mutationFn: () => {
+      assertBoxesComplete();
       const body = scheduleBody({
         name,
         description,
@@ -2292,7 +2447,12 @@ export function WolScheduleModal({
             { key: "verify", label: "Verify" },
           ]}
           active={tab}
-          onChange={setTab}
+          // A half-typed date would be gone with its tab (#6918).
+          onChange={(next) => {
+            const unfinished = incompleteBoxMessage();
+            if (unfinished) setError(unfinished);
+            else setTab(next);
+          }}
         />
 
         {tab === "target" && (
@@ -2306,6 +2466,8 @@ export function WolScheduleModal({
             preview={previewQ.data}
             previewing={previewQ.isFetching}
             hasSelection={hasSelection}
+            editing={!!existing}
+            savedPreview={savedPreviewQ.data}
           />
         )}
 
@@ -2434,6 +2596,8 @@ function TargetStep({
   preview,
   previewing,
   hasSelection,
+  editing,
+  savedPreview,
 }: {
   mode: WolSelectorMode;
   setMode: (m: WolSelectorMode) => void;
@@ -2444,6 +2608,8 @@ function TargetStep({
   preview: WolTargetPreview | undefined;
   previewing: boolean;
   hasSelection: boolean;
+  editing: boolean;
+  savedPreview: WolTargetPreview | undefined;
 }) {
   const subnetsQ = useQuery({
     queryKey: ["ipam-subnets-all"],
@@ -2548,6 +2714,22 @@ function TargetStep({
         ) : previewing ? (
           <span className="inline-flex items-center gap-2 text-muted-foreground">
             <Loader2 className="h-3.5 w-3.5 animate-spin" /> Resolving fleet…
+          </span>
+        ) : preview?.missing_permission ? (
+          <span className="text-amber-600 dark:text-amber-400">
+            {(preview.no_permission_count ?? 0) > 0
+              ? `${countNoun(preview.no_permission_count ?? 0, "host")} ${
+                  preview.no_permission_count === 1 ? "matches" : "match"
+                }, but you need write on subnets to wake ${
+                  preview.no_permission_count === 1 ? "it" : "them"
+                }.`
+              : "0 hosts will wake: you need write on subnets to wake any."}{" "}
+            {!editing
+              ? "You can still create the schedule; its scheduled runs wake nothing until you have that permission."
+              : savedPreview &&
+                (savedPreview.missing_permission
+                  ? "Its scheduled runs use the owner's rights; the owner lacks it, so they wake nothing."
+                  : "Its scheduled runs use the owner's rights, and are not affected.")}
           </span>
         ) : preview ? (
           <span>
@@ -2752,6 +2934,11 @@ function HolidayStep({
             type="date"
             className={inputCls}
             value={draft}
+            data-unadded={
+              draft
+                ? `The blackout date ${draft} is not added yet. Press Add beside it, or clear the box.`
+                : undefined
+            }
             onChange={(e) => setDraft(e.target.value)}
           />
           <button
@@ -3296,7 +3483,7 @@ function SendStep({
   const appliancesQ = useQuery({
     queryKey: ["appliance-approval-list"],
     queryFn: () => applianceApprovalApi.list(),
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
     staleTime: 15_000,
   });
   const onlineAppliances = useMemo(

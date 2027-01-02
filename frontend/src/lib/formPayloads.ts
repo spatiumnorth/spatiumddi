@@ -8,6 +8,7 @@
 // #1596. On create there is no stored value to protect, so the hidden fields
 // keep going out as `null` exactly as before.
 
+import { readWholeNumber } from "@/lib/wholeNumber";
 import { hasOptions } from "@/lib/customFieldValues";
 import type {
   BlocklistWildcardMode,
@@ -15,6 +16,10 @@ import type {
   DNSBlockList,
   DNSPoolWrite,
 } from "@/lib/api";
+
+function triState(v: string): boolean | null {
+  return v === "yes" ? true : v === "no" ? false : null;
+}
 
 /** Blocking list: `feed_url` is shown for URL lists, `sinkhole_ip` for sinkhole mode. */
 export function blocklistPayload(
@@ -30,6 +35,13 @@ export function blocklistPayload(
     updateHours: number;
     feedWildcard: BlocklistWildcardMode;
     enabled: boolean;
+    /** Per-list RPZ options (#3575): "" = not set, "yes" / "no" for the
+     *  booleans, a number of seconds (as typed) for the TTL. */
+    rpzPolicy?: string;
+    rpzEde?: string;
+    rpzLog?: string;
+    rpzMaxTtl?: string;
+    rpzRecursiveOnly?: string;
   },
   editing: boolean,
 ): Partial<DNSBlockList> {
@@ -48,6 +60,15 @@ export function blocklistPayload(
   else if (!editing) body.feed_url = null;
   if (f.blockMode === "sinkhole") body.sinkhole_ip = f.sinkholeIp || null;
   else if (!editing) body.sinkhole_ip = null;
+  // The RPZ options are always visible, so an emptied one is a deliberate
+  // clear and goes out as null.
+  if (f.rpzPolicy !== undefined) body.rpz_policy = f.rpzPolicy || null;
+  if (f.rpzEde !== undefined) body.rpz_ede = f.rpzEde || null;
+  if (f.rpzLog !== undefined) body.rpz_log = triState(f.rpzLog);
+  if (f.rpzMaxTtl !== undefined)
+    body.rpz_max_policy_ttl = f.rpzMaxTtl.trim() ? Number(f.rpzMaxTtl) : null;
+  if (f.rpzRecursiveOnly !== undefined)
+    body.rpz_recursive_only = triState(f.rpzRecursiveOnly);
   return body;
 }
 
@@ -70,6 +91,28 @@ export function poolHealthCheckFields(
   return out;
 }
 
+/** DHCP static assignment: the MAC is required on a v4 scope, optional on a v6
+ *  one that carries a DUID (#3900). A blank v6 MAC goes out as null, which an
+ *  edit reads as "clear it". */
+export function staticMacField(f: { isV6: boolean; mac: string }): {
+  mac_address?: string | null;
+} {
+  const mac = f.mac.trim();
+  if (f.isV6) return { mac_address: mac || null };
+  return { mac_address: mac };
+}
+
+/** Whether a static-assignment form still lacks an identifier its scope
+ *  accepts: a MAC on v4, a MAC or a DUID on v6 (#3900). */
+export function staticIdentityMissing(f: {
+  isV6: boolean;
+  mac: string;
+  duid: string;
+}): boolean {
+  if (f.isV6) return !f.mac.trim() && !f.duid.trim();
+  return !f.mac.trim();
+}
+
 /** DHCP static assignment: the DUID field exists only on a v6 scope. */
 export function staticDuidField(
   f: { isV6: boolean; duid: string },
@@ -80,15 +123,17 @@ export function staticDuidField(
 }
 
 /** DNS server: the API port is hidden for cloud drivers (agentless, nothing
- *  to reach) and for `technitium_api` (addressed through its credential
- *  block's api_url). */
+ *  to reach), for `technitium_api` (addressed through its credential block's
+ *  api_url) and for `windows_dns` (WinRM port in its credentials; the API
+ *  refuses an api_port there, #6159). */
 export function serverApiPortField(
   f: { driver: string; cloud: boolean; apiPort: string },
   editing: boolean,
 ): { api_port?: number | null } {
   if (f.cloud) return editing ? {} : { api_port: null };
   if (f.driver === "technitium_api" && editing) return {};
-  return { api_port: f.apiPort ? parseInt(f.apiPort, 10) : null };
+  if (f.driver === "windows_dns") return editing ? {} : { api_port: null };
+  return { api_port: readWholeNumber("API port", f.apiPort, 1, 65535) };
 }
 
 /** Custom field definition form state. */

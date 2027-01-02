@@ -1,4 +1,5 @@
 import { formatAge } from "@/lib/spool-status";
+import { appliedNowhere } from "@/lib/blocklistFeedSkipped";
 
 // The list-row sync chip for a feed-sourced blocklist (#2313). The state
 // itself comes from the server (`feed_sync_state`, the same classification the
@@ -9,6 +10,10 @@ export interface FeedChipInput {
   last_success_at?: string | null;
   last_synced_at?: string | null;
   last_sync_error?: string | null;
+  enabled?: boolean;
+  applied_group_ids?: string[] | null;
+  applied_view_ids?: string[] | null;
+  unapplied_warning?: string | null;
 }
 
 export interface FeedChip {
@@ -37,7 +42,12 @@ export function feedChip(
         label: age ? `stale · ${age} ago` : "stale",
         tone: "amber",
         title:
-          "No successful refresh for more than 3x the update interval. Servers keep enforcing the entries the list last had.",
+          "No successful refresh for more than 3x the update interval. " +
+          (l.enabled === false || appliedNowhere(l)
+            ? "No server renders this list, so it blocks nothing yet."
+            : l.unapplied_warning
+              ? "Servers of its groups that render a blocklist keep enforcing the entries the list last had."
+              : "Servers keep enforcing the entries the list last had."),
       };
     }
     case "never":

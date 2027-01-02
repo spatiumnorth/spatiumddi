@@ -58,6 +58,13 @@ const config: Config = {
           "primary-foreground": "hsl(var(--sidebar-primary-foreground))",
         },
       },
+      // #6708: text takes a colour of its own; bg- and border- keep the fill.
+      textColor: {
+        destructive: {
+          DEFAULT: "hsl(var(--destructive-text))",
+          foreground: "hsl(var(--destructive-foreground))",
+        },
+      },
       borderRadius: {
         lg: "var(--radius)",
         md: "calc(var(--radius) - 2px)",

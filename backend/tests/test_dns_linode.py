@@ -101,6 +101,17 @@ class _Server:
 _CREDS = {"api_token": "tok"}
 
 
+@pytest.fixture(autouse=True)
+def _nothing_to_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests here queue exactly the calls of a zone write. What the zone
+    holds is looked at first since #7080: tests/test_dns_hosted_existing_zone_7080.py."""
+
+    async def _no_records(*_a: Any, **_k: Any) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(LinodeDNSDriver, "_live_records", _no_records)
+
+
 # ── _list_zones pagination + reverse flag ───────────────────────────────
 async def test_list_zones_paginates_and_flags_reverse(monkeypatch: pytest.MonkeyPatch) -> None:
     page1 = _env(
@@ -166,7 +177,10 @@ async def test_list_zone_records_relativizes_and_normalizes_ttl(
 async def test_apply_record_create_posts_relative_name(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _FakeClient(
         {
-            "get": [_FakeResponse(200, _env([{"id": 42, "domain": "example.com"}]))],
+            "get": [
+                _FakeResponse(200, _env([{"id": 42, "domain": "example.com"}])),
+                _FakeResponse(200, _env([])),
+            ],
             "post": [_FakeResponse(200, {"id": 500})],
         }
     )
@@ -194,7 +208,10 @@ async def test_apply_record_create_posts_relative_name(monkeypatch: pytest.Monke
 async def test_apply_record_create_apex_empty_name(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = _FakeClient(
         {
-            "get": [_FakeResponse(200, _env([{"id": 42, "domain": "example.com"}]))],
+            "get": [
+                _FakeResponse(200, _env([{"id": 42, "domain": "example.com"}])),
+                _FakeResponse(200, _env([])),
+            ],
             "post": [_FakeResponse(200, {"id": 500})],
         }
     )
@@ -219,7 +236,9 @@ async def test_apply_record_update_puts_existing(monkeypatch: pytest.MonkeyPatch
             "get": [
                 _FakeResponse(200, _env([{"id": 42, "domain": "example.com"}])),  # resolve
                 # find existing record (target-keyed lookup)
-                _FakeResponse(200, _env([{"id": 700, "type": "A", "target": "2.2.2.2"}])),
+                _FakeResponse(
+                    200, _env([{"id": 700, "type": "A", "name": "www", "target": "2.2.2.2"}])
+                ),
             ],
             "put": [_FakeResponse(200, {"id": 700})],
         }
@@ -273,7 +292,9 @@ async def test_apply_record_delete_dispatches(monkeypatch: pytest.MonkeyPatch) -
         {
             "get": [
                 _FakeResponse(200, _env([{"id": 42, "domain": "example.com"}])),
-                _FakeResponse(200, _env([{"id": 700, "type": "A", "target": "1.1.1.1"}])),
+                _FakeResponse(
+                    200, _env([{"id": 700, "type": "A", "name": "www", "target": "1.1.1.1"}])
+                ),
             ],
             "delete": [_FakeResponse(200, {})],
         }
@@ -333,7 +354,7 @@ async def test_apply_record_update_matches_target_in_multivalue_rrset(
         {
             "get": [
                 _FakeResponse(200, _env([{"id": 42, "domain": "example.com"}])),  # resolve
-                _FakeResponse(200, multi),  # find existing record (name+type X-Filter)
+                _FakeResponse(200, multi),  # find existing record (type X-Filter)
             ],
             "put": [_FakeResponse(200, {"id": 801})],
         }
@@ -348,9 +369,9 @@ async def test_apply_record_update_matches_target_in_multivalue_rrset(
 
     await driver._apply_record(_Server(), _CREDS, change)
 
-    # The lookup carried the name+type X-Filter so Linode narrows the RRset…
+    # The lookup carried the type X-Filter so Linode narrows the list…
     lookup = fake.calls[1]
-    assert lookup["headers"] == {"X-Filter": json.dumps({"type": "A", "name": "www"})}
+    assert lookup["headers"] == {"X-Filter": json.dumps({"type": "A"})}
     # …and we PUT against the id whose target actually matched the op value.
     put = next(c for c in fake.calls if c["method"] == "put")
     assert put["path"] == "/domains/42/records/801"
@@ -585,7 +606,10 @@ async def test_error_envelope_raises_clouddnserror(monkeypatch: pytest.MonkeyPat
 
 async def test_error_envelope_with_field_is_qualified(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = {"errors": [{"reason": "domain must be unique", "field": "domain"}]}
-    fake = _FakeClient({"post": [_FakeResponse(400, payload)]})
+    # The refused create is followed by a look for the domain (#7114).
+    fake = _FakeClient(
+        {"post": [_FakeResponse(400, payload)], "get": [_FakeResponse(200, _env([]))]}
+    )
     driver = _patch_client(monkeypatch, fake)
     zone = type("Z", (), {"name": "example.org."})()
 
@@ -654,7 +678,10 @@ async def test_apply_record_create_srv_sends_weight_and_port(
 ) -> None:
     fake = _FakeClient(
         {
-            "get": [_FakeResponse(200, _env([{"id": 42, "domain": "example.com"}]))],
+            "get": [
+                _FakeResponse(200, _env([{"id": 42, "domain": "example.com"}])),
+                _FakeResponse(200, _env([])),
+            ],
             "post": [_FakeResponse(200, {"id": 501})],
         }
     )
@@ -681,6 +708,8 @@ async def test_apply_record_create_srv_sends_weight_and_port(
     assert post["json"]["weight"] == 20
     assert post["json"]["port"] == 5060
     assert post["json"]["target"] == "sip.example.com"
+    assert (post["json"]["service"], post["json"]["protocol"]) == ("sip", "tcp")
+    assert "name" not in post["json"]
 
 
 async def test_list_zone_records_srv_weight_and_port(monkeypatch: pytest.MonkeyPatch) -> None:

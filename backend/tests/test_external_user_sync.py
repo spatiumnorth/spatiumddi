@@ -29,7 +29,7 @@ from app.core.auth.user_sync import (
 )
 from app.core.security import create_access_token, hash_password
 from app.models.audit import AuditLog
-from app.models.auth import Group, User, UserSession
+from app.models.auth import APIToken, Group, User, UserSession
 from app.models.auth_provider import AuthGroupMapping, AuthProvider
 
 _MIGRATION = (
@@ -225,6 +225,17 @@ async def test_a_legacy_account_is_refused_when_several_providers_could_own_it(
 # ── The admin link ───────────────────────────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _stepup_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linking a superadmin account asks for the step-up, whose attempt budget
+    lives in Redis."""
+
+    async def _blocked(_user_id: object) -> bool:
+        return False
+
+    monkeypatch.setattr("app.api.stepup.stepup_password_blocked", _blocked, raising=False)
+
+
 async def _superadmin_headers(db: AsyncSession) -> dict[str, str]:
     admin = User(
         username=f"admin-{uuid.uuid4().hex[:8]}",
@@ -251,7 +262,7 @@ async def test_an_admin_link_lets_the_next_login_claim_the_account(
     resp = await client.post(
         f"/api/v1/users/{legacy.id}/link-provider",
         headers=headers,
-        json={"auth_provider_id": str(domain_a.id)},
+        json={"auth_provider_id": str(domain_a.id), "stepup_password": "pw-1235"},
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["auth_provider_id"] == str(domain_a.id)
@@ -285,7 +296,7 @@ async def test_the_link_only_authorises_its_own_provider(
     resp = await client.post(
         f"/api/v1/users/{legacy.id}/link-provider",
         headers=headers,
-        json={"auth_provider_id": str(domain_a.id)},
+        json={"auth_provider_id": str(domain_a.id), "stepup_password": "pw-1235"},
     )
     assert resp.status_code == 200, resp.text
     with pytest.raises(ExternalSyncRejected) as exc:
@@ -340,7 +351,7 @@ async def test_the_link_revokes_the_accounts_sessions(
     resp = await client.post(
         f"/api/v1/users/{legacy.id}/link-provider",
         headers=headers,
-        json={"auth_provider_id": str(domain_a.id)},
+        json={"auth_provider_id": str(domain_a.id), "stepup_password": "pw-1235"},
     )
     assert resp.status_code == 200, resp.text
     await db_session.refresh(session_row)
@@ -635,6 +646,78 @@ async def test_deleting_a_provider_revokes_its_accounts_sessions(
     assert resp.status_code == 204, resp.text
     await db_session.refresh(session_row)
     assert session_row.revoked is True
+
+
+async def _token_for(db: AsyncSession, user: User) -> APIToken:
+    tok = APIToken(
+        name="t",
+        token_hash=uuid.uuid4().hex,
+        prefix="sddi_x",
+        user_id=user.id,
+        created_by_user_id=user.id,
+        is_active=True,
+    )
+    db.add(tok)
+    await db.flush()
+    return tok
+
+
+async def test_deleting_a_provider_leaves_api_tokens_unless_asked_5809(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    group = await _group(db_session)
+    idp = await _provider(db_session, group, "oidc")
+    member = await sync_external_user(db_session, idp, _subject("1"))
+    tok = await _token_for(db_session, member)
+    headers = await _superadmin_headers(db_session)
+    await db_session.commit()
+
+    listed = await client.get("/api/v1/auth-providers", headers=headers)
+    assert [p["api_token_count"] for p in listed.json() if p["id"] == str(idp.id)] == [1]
+
+    resp = await client.delete(f"/api/v1/auth-providers/{idp.id}", headers=headers)
+    assert resp.status_code == 204, resp.text
+    assert resp.headers["X-API-Tokens-Live"] == "1"
+    assert resp.headers["X-API-Tokens-Revoked"] == "0"
+    await db_session.refresh(tok)
+    assert tok.is_active is True
+    row = (
+        await db_session.execute(
+            select(AuditLog).where(
+                AuditLog.resource_type == "auth_provider", AuditLog.action == "delete"
+            )
+        )
+    ).scalar_one()
+    assert row.new_value["api_tokens_left_live"] == 1
+    assert row.new_value["api_tokens_revoked"] == 0
+
+
+async def test_deleting_a_provider_can_revoke_its_accounts_api_tokens_5809(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    group = await _group(db_session)
+    idp = await _provider(db_session, group, "oidc")
+    member = await sync_external_user(db_session, idp, _subject("1"))
+    tok = await _token_for(db_session, member)
+    headers = await _superadmin_headers(db_session)
+    await db_session.commit()
+
+    resp = await client.delete(
+        f"/api/v1/auth-providers/{idp.id}?revoke_api_tokens=true", headers=headers
+    )
+    assert resp.status_code == 204, resp.text
+    assert resp.headers["X-API-Tokens-Revoked"] == "1"
+    assert resp.headers["X-API-Tokens-Live"] == "0"
+    await db_session.refresh(tok)
+    assert tok.is_active is False
+    row = (
+        await db_session.execute(
+            select(AuditLog).where(
+                AuditLog.resource_type == "auth_provider", AuditLog.action == "delete"
+            )
+        )
+    ).scalar_one()
+    assert row.new_value["api_tokens_revoked"] == 1
 
 
 async def test_an_admin_cannot_delete_the_provider_their_own_account_uses(

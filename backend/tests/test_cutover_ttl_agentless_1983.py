@@ -187,8 +187,9 @@ async def test_cloudflare_keeps_all_three(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     changes = await _preflight_changes(db_session, monkeypatch, "cloudflare")
+    name = f"rr.{changes[0].zone_name.rstrip('.')}"
     rows = [
-        {"id": f"r{i}", "type": "A", "content": v, "ttl": 3600}
+        {"id": f"r{i}", "type": "A", "name": name, "content": v, "ttl": 3600}
         for i, v in enumerate(sorted(VALUES))
     ]
     fake = _FakeClient(

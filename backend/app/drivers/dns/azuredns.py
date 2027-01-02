@@ -18,6 +18,9 @@ records (``a_records``, ``mx_records``, …). We expand each record set into
 one neutral :class:`RecordData` per contained record so the import + drift
 machinery sees a flat record list like every other driver.
 
+A TXT record is a list of strings of at most 255 bytes each, sent without
+quotation marks (#7076).
+
 The ``azure.*`` SDKs are lazy-imported inside :meth:`_client` so importing
 this module never fails when the optional dependency is absent, and tests
 can monkeypatch the client factory. Blocking SDK calls run in
@@ -27,17 +30,22 @@ can monkeypatch the client factory. Blocking SDK calls run in
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from typing import Any
+from urllib.parse import quote
 
 import structlog
 
-from app.drivers.dns._caa import caa_value_octets, parse_caa
+from app.drivers.dns._caa import caa_text, caa_value_octets, parse_caa
 from app.drivers.dns._cloud_base import (
     CloudDNSDriverBase,
     CloudDNSError,
     CloudDNSZone,
+    joined_form,
     normalize_fqdn,
+    record_key,
 )
+from app.drivers.dns._txt import quote_strings, txt_strings, txt_value
 from app.drivers.dns.base import RecordChange, RecordData
 
 # Azure record-set ``type`` is the full ARM resource type. Map the suffix
@@ -86,6 +94,78 @@ def _zone_label(zone_name: str) -> str:
     return normalize_fqdn(zone_name).rstrip(".")
 
 
+def _alias_target(record_set: Any) -> str | None:
+    """The Azure resource an alias record set points at, else None.
+
+    Azure sends ``targetResource: {}`` on ordinary sets, so only an id counts.
+    """
+    target = getattr(getattr(record_set, "target_resource", None), "id", None)
+    return target if isinstance(target, str) and target else None
+
+
+def _alias_refusal(zone_label: str, relative: str, rtype: str) -> CloudDNSError:
+    fqdn = zone_label if relative == "@" else f"{relative}.{zone_label}"
+    return CloudDNSError(
+        f"{fqdn} {rtype} is an alias of an Azure resource, which SpatiumDDI does not "
+        "replace, so this record was not published. Change it in the Azure portal."
+    )
+
+
+_TXT_NOT_TEXT = (
+    "Azure DNS: a TXT value must be text. One of its strings holds bytes that are not UTF-8, "
+    "which Azure DNS cannot store."
+)
+
+
+def _txt_list(value: str) -> list[str]:
+    """A stored TXT value as the list of strings Azure takes."""
+    try:
+        return [s.decode("utf-8") for s in txt_strings(value)]
+    except UnicodeDecodeError as exc:
+        raise CloudDNSError(_TXT_NOT_TEXT) from exc
+
+
+def _entry_record(rtype: str, entry: dict[str, Any]) -> RecordData:
+    """One record-list entry (``_build_record_entry``'s shape) as a record."""
+    if rtype == "TXT":
+        value = quote_strings([s.encode("utf-8") for s in entry.get("value", [])])
+    elif rtype == "CAA":
+        # A value written with its literal quotes before #2943 is the same record
+        # as the bare one, so an upgrade can still delete or correct it.
+        value = caa_text(
+            int(entry.get("flags") or 0),
+            str(entry.get("tag") or ""),
+            caa_value_octets(str(entry.get("value") or "")),
+        )
+    else:
+        field = {
+            "A": "ipv4_address",
+            "AAAA": "ipv6_address",
+            "MX": "exchange",
+            "NS": "nsdname",
+            "PTR": "ptrdname",
+            "SRV": "target",
+        }[rtype]
+        value = entry[field]
+    return RecordData(
+        name="@",
+        record_type=rtype,
+        value=value,
+        ttl=None,
+        priority=entry.get("priority", entry.get("preference")),
+        weight=entry.get("weight"),
+        port=entry.get("port"),
+    )
+
+
+def _distinct(members: Sequence[RecordData]) -> list[RecordData]:
+    """``members`` with one spelling of each value: a set holds a value once."""
+    out: dict[tuple[Any, ...], RecordData] = {}
+    for member in members:
+        out.setdefault(record_key(member, ""), member)
+    return list(out.values())
+
+
 def _relative_name(name: str) -> str:
     """Azure uses ``"@"`` for the apex, same as us — pass through."""
     n = (name or "").strip()
@@ -96,6 +176,23 @@ class AzureDNSDriver(CloudDNSDriverBase):
     """Agentless Azure DNS driver via the ``azure-mgmt-dns`` SDK."""
 
     name = "azure_dns"
+    honours_adopt_existing = True
+    joined_txt_on_read = True
+
+    def legacy_txt_strings(self, value: str) -> list[list[bytes]]:
+        # The value went as one string, quotation marks and all.
+        return [[value.strip().encode("utf-8")]]
+
+    @staticmethod
+    def record_value_refusal(record_type: str, value: str) -> str | None:
+        """Why Azure DNS cannot hold this record value, or None (#7076)."""
+        if record_type.upper() != "TXT":
+            return None
+        try:
+            _txt_list(value)
+        except CloudDNSError as exc:
+            return str(exc)
+        return None
 
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         sub_id = str(creds.get("subscription_id") or "").strip().lower()
@@ -218,6 +315,69 @@ class AzureDNSDriver(CloudDNSDriverBase):
         return out
 
     # ── Record listing ───────────────────────────────────────────────────
+    async def zone_signed(self, server: Any, zone: dict[str, Any]) -> bool | None:
+        # ``azure-mgmt-dns`` has no DNSSEC operation, so read the zone's
+        # configuration as a generic resource. The Reader role covers it.
+        creds = self._load_credentials(server)
+        client = self._resource_client(creds)
+        resource_id = (
+            f"/subscriptions/{quote(str(creds['subscription_id']), safe='')}"
+            f"/resourceGroups/{quote(self._resource_group(creds), safe='')}"
+            f"/providers/Microsoft.Network/dnsZones/{quote(str(zone['zone_id']), safe='')}"
+            "/dnssecConfigs/default"
+        )
+
+        def _get() -> bool:
+            from azure.core.exceptions import ResourceNotFoundError  # noqa: PLC0415
+
+            try:
+                client.resources.get_by_id(resource_id, api_version="2023-07-01-preview")
+            except ResourceNotFoundError:
+                return False
+            return True
+
+        return await asyncio.to_thread(_get)
+
+    def _resource_client(self, creds: dict[str, Any]) -> Any:
+        """A ``ResourceManagementClient``, for what ``_client`` cannot read."""
+        self._validate_credentials(creds)
+        from azure.identity import ClientSecretCredential  # noqa: PLC0415
+        from azure.mgmt.resource.resources import ResourceManagementClient  # noqa: PLC0415
+
+        credential = ClientSecretCredential(
+            tenant_id=creds["tenant_id"],
+            client_id=creds["client_id"],
+            client_secret=creds["client_secret"],
+        )
+        return ResourceManagementClient(credential, creds["subscription_id"])
+
+    async def pull_zone_for_import(
+        self, server: Any, zone_name: str
+    ) -> tuple[list[RecordData], list[tuple[str, str]]]:
+        """An alias set has a target and no records, and a type that is not
+        mapped is not read: both are named, not dropped (#7577)."""
+        creds = self._load_credentials(server)
+        client = self._client(creds)
+        rg = self._resource_group(creds)
+
+        def _list() -> list[Any]:
+            return list(client.record_sets.list_by_dns_zone(rg, _zone_label(zone_name)))
+
+        try:
+            record_sets = await asyncio.to_thread(_list)
+        except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
+            raise self._wrap_errors(exc) from exc
+        records: list[RecordData] = []
+        left_out: list[tuple[str, str]] = []
+        for rs in record_sets:
+            kind = str(getattr(rs, "type", "") or "").rsplit("/", 1)[-1].upper()
+            expanded = self._expand_record_set(rs)
+            records.extend(expanded)
+            unread = getattr(rs, "type", "") not in _AZURE_TYPE_TO_RECORD_TYPE
+            if not expanded and kind != "SOA" and (unread or _alias_target(rs)):
+                left_out.append((_relative_name(getattr(rs, "name", "@")), kind))
+        return records, left_out
+
     async def _list_zone_records(
         self, server: Any, creds: dict[str, Any], zone_name: str
     ) -> list[RecordData]:
@@ -280,7 +440,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
                 )
         elif rtype == "TXT":
             for r in getattr(rs, "txt_records", None) or []:
-                add("".join(r.value))
+                add(txt_value([s.encode("utf-8") for s in r.value]))
         elif rtype == "NS":
             for r in getattr(rs, "ns_records", None) or []:
                 add(r.nsdname)
@@ -313,12 +473,18 @@ class AzureDNSDriver(CloudDNSDriverBase):
         relative = _relative_name(change.record.name)
         rtype = change.record.record_type.upper()
 
+        members = change.rrset.as_records(change.record) if change.rrset else []
+
         if change.op == "delete":
-            await self._apply_delete(client, rg, zone_label, relative, rtype, change.record)
+            await self._apply_delete(
+                client, rg, zone_label, relative, rtype, change.record, members
+            )
             return
 
         if change.op == "create":
-            await self._apply_create(client, rg, zone_label, relative, rtype, change.record)
+            await self._apply_create(
+                client, rg, zone_label, relative, rtype, change.record, members
+            )
             return
 
         # update — replace the RRset. #783: with a resolved RRset the
@@ -333,22 +499,56 @@ class AzureDNSDriver(CloudDNSDriverBase):
         # common single-value RRset (CNAME, a host with one A/TXT).
         attr = _RECORD_TYPE_TO_AZURE_ATTR.get(rtype)
         if change.rrset is not None and change.rrset.members and attr is not None:
+            if rtype == "TXT":
+                held = await self._held_txt(client, rg, zone_label, relative)
+                members = self._as_held(change.record, members, held, deleting=False)
             params = {
                 "ttl": (
                     change.rrset.ttl
                     if change.rrset.ttl is not None
                     else (change.record.ttl if change.record.ttl is not None else 3600)
                 ),
-                attr: [self._build_record_entry(r) for r in change.rrset.as_records(change.record)],
+                attr: [self._build_record_entry(r) for r in _distinct(members)],
             }
         else:
             params = self._build_record_set_params(change.record)
 
+        await self._put_unless_alias(client, rg, zone_label, relative, rtype, params)
+
+    async def _held_txt(
+        self, client: Any, rg: str, zone_label: str, relative: str
+    ) -> list[list[bytes]]:
+        """The strings of each TXT value Azure holds at ``relative``."""
+        try:
+            existing = await asyncio.to_thread(
+                self._get_record_set, client, rg, zone_label, relative, "TXT"
+            )
+        except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
+            raise self._wrap_errors(exc) from exc
+        records = getattr(existing, "txt_records", None) or []
+        return [[s.encode("utf-8") for s in r.value] for r in records]
+
+    async def _put_unless_alias(
+        self,
+        client: Any,
+        rg: str,
+        zone_label: str,
+        relative: str,
+        rtype: str,
+        params: dict[str, Any],
+    ) -> None:
+        """Write a whole record set, unless it is an alias (#7079)."""
+
         def _put() -> None:
+            existing = self._get_record_set(client, rg, zone_label, relative, rtype)
+            if _alias_target(existing):
+                raise _alias_refusal(zone_label, relative, rtype)
             client.record_sets.create_or_update(rg, zone_label, relative, rtype, params)
 
         try:
             await asyncio.to_thread(_put)
+        except CloudDNSError:
+            raise
         except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
             raise self._wrap_errors(exc) from exc
 
@@ -360,6 +560,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
         relative: str,
         rtype: str,
         record: RecordData,
+        members: Sequence[RecordData] = (),
     ) -> None:
         """Create one record value, read-merging into the live RRset.
 
@@ -373,21 +574,21 @@ class AzureDNSDriver(CloudDNSDriverBase):
         # set to merge into, so use the plain replace path.
         if rtype not in _RECORD_TYPE_TO_AZURE_ATTR:
             params = self._build_record_set_params(record)
-
-            def _put() -> None:
-                client.record_sets.create_or_update(rg, zone_label, relative, rtype, params)
-
-            try:
-                await asyncio.to_thread(_put)
-            except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
-                raise self._wrap_errors(exc) from exc
+            await self._put_unless_alias(client, rg, zone_label, relative, rtype, params)
             return
 
         new_entry = self._build_record_entry(record)
 
         def _merge_and_put() -> None:
             existing = self._get_record_set(client, rg, zone_label, relative, rtype)
+            # An alias set has no entries, only a target: it would read as
+            # empty and the write would replace it (#7079).
+            if _alias_target(existing):
+                raise _alias_refusal(zone_label, relative, rtype)
             entries = [] if existing is None else self._existing_entries(existing, rtype)
+            # A TXT an older release wrote wrong for this value gives way.
+            legacy = self._legacy_entry_keys(record, members)
+            entries = [e for e in entries if self._entry_key(rtype, e) not in legacy]
             # Dedupe: if this value is already in the set, it's a no-op.
             new_key = self._entry_key(rtype, new_entry)
             if rtype == "CAA":
@@ -410,6 +611,8 @@ class AzureDNSDriver(CloudDNSDriverBase):
 
         try:
             await asyncio.to_thread(_merge_and_put)
+        except CloudDNSError:
+            raise
         except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
             raise self._wrap_errors(exc) from exc
 
@@ -421,6 +624,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
         relative: str,
         rtype: str,
         record: RecordData,
+        members: Sequence[RecordData] = (),
     ) -> None:
         """Delete one record value, reducing the live RRset.
 
@@ -434,6 +638,10 @@ class AzureDNSDriver(CloudDNSDriverBase):
             if existing is None:
                 # RRset already absent — idempotent no-op.
                 return
+            if _alias_target(existing):
+                # Nothing of ours is in an alias set, and it is not ours to
+                # delete (a CNAME row whose add was refused).
+                return
 
             # CNAME / unlistable types: deleting the value deletes the set.
             if rtype not in _RECORD_TYPE_TO_AZURE_ATTR:
@@ -442,10 +650,35 @@ class AzureDNSDriver(CloudDNSDriverBase):
 
             target_key = self._entry_key(rtype, self._build_record_entry(record))
             entries = self._existing_entries(existing, rtype)
-            remaining = [e for e in entries if self._entry_key(rtype, e) != target_key]
+            doomed = self._legacy_entry_keys(record, members) | {target_key}
+            # A value a record that stays also has is kept (#7328). Compared
+            # string by string for TXT, unlike ``_entry_key``.
+            spared = {record_key(m, "") for m in members}
+            remaining = [
+                e
+                for e in entries
+                if self._entry_key(rtype, e) not in doomed
+                or record_key(_entry_record(rtype, e), "") in spared
+            ]
             if len(remaining) == len(entries):
                 # Value isn't present — idempotent no-op.
                 return
+            if rtype == "TXT":
+                # A record that stays, stored joined by an older release, takes
+                # the place of the other strings of its text (#7309).
+                kept = {b"".join(txt_strings(_entry_record(rtype, e).value)) for e in remaining}
+                text = b"".join(txt_strings(record.value))
+                twin = next(
+                    (
+                        m
+                        for m in members
+                        if joined_form(txt_strings(m.value))
+                        and b"".join(txt_strings(m.value)) == text
+                    ),
+                    None,
+                )
+                if twin is not None and text not in kept:
+                    remaining.append(self._build_record_entry(twin))
             if not remaining:
                 client.record_sets.delete(rg, zone_label, relative, rtype)
                 return
@@ -542,11 +775,24 @@ class AzureDNSDriver(CloudDNSDriverBase):
         entry: dict[str, Any] = params[attr][0]
         return entry
 
+    def _legacy_entry_keys(
+        self, record: RecordData, members: Sequence[RecordData]
+    ) -> set[tuple[Any, ...]]:
+        """``_entry_key`` of ``record`` as an older release wrote it, unless
+        that is another record at the name (``members``)."""
+        if record.record_type.upper() != "TXT":
+            return set()
+        old = {("TXT", record.value.strip())}
+        held = [record, *members]
+        return old - {("TXT", "".join(_txt_list(m.value))) for m in held}
+
     def _entry_key(self, rtype: str, entry: dict[str, Any]) -> tuple[Any, ...]:
         """A hashable, comparison-stable identity for one record entry.
 
         Used for dedupe (create) and removal (delete) so the same value
-        compares equal regardless of incidental representation. The TXT case
+        compares equal regardless of incidental representation: an address in
+        any spelling, a host name or a CAA record's CA in any case, with or
+        without its root dot (``record_key``, #7328). The TXT case
         joins the value chunks: Azure may store a long TXT string split into
         several 255-byte chunks (``["v=spf1 ", "-all"]``) while a freshly
         built entry has a single chunk (``["v=spf1 -all"]``) — both denote
@@ -554,17 +800,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
         """
         if rtype == "TXT":
             return ("TXT", "".join(entry.get("value", [])))
-        if rtype == "CAA":
-            # Tag case-insensitive (RFC 8659 §4.1); a value written with its
-            # literal quotes before #2943 is the same record as the bare one,
-            # so an upgrade can still delete or correct it.
-            return (
-                "CAA",
-                int(entry.get("flags") or 0),
-                str(entry.get("tag") or "").lower(),
-                caa_value_octets(str(entry.get("value") or "")),
-            )
-        return (rtype, tuple(sorted(entry.items(), key=lambda kv: kv[0])))
+        return record_key(_entry_record(rtype, entry), "")
 
     def _build_record_set_params(self, record: RecordData) -> dict[str, Any]:
         """Build the create_or_update body for one neutral record.
@@ -589,7 +825,8 @@ class AzureDNSDriver(CloudDNSDriverBase):
             pref = record.priority if record.priority is not None else 10
             params["mx_records"] = [{"preference": pref, "exchange": value}]
         elif rtype == "TXT":
-            params["txt_records"] = [{"value": [value]}]
+            # Not the stripped ``value``: blanks at either end are text.
+            params["txt_records"] = [{"value": _txt_list(record.value)}]
         elif rtype == "NS":
             params["ns_records"] = [{"nsdname": value}]
         elif rtype == "SRV":
@@ -626,6 +863,37 @@ class AzureDNSDriver(CloudDNSDriverBase):
         return params
 
     # ── Zone write ───────────────────────────────────────────────────────
+    async def _live_records(
+        self, server: Any, creds: dict[str, Any], zone_name: str
+    ) -> list[RecordData]:
+        """As ``_list_zone_records``, plus a placeholder for each record set it
+        leaves out (an alias record, a type it does not map): the zone is not
+        empty, and SpatiumDDI does not have what is in it."""
+        client = self._client(creds)
+        rg = self._resource_group(creds)
+
+        def _list() -> list[Any]:
+            return list(client.record_sets.list_by_dns_zone(rg, _zone_label(zone_name)))
+
+        try:
+            record_sets = await asyncio.to_thread(_list)
+        except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
+            raise self._wrap_errors(exc) from exc
+        records: list[RecordData] = []
+        for rs in record_sets:
+            kind = str(getattr(rs, "type", "") or "").rsplit("/", 1)[-1].upper()
+            records.extend(
+                self._expand_record_set(rs)
+                or [
+                    RecordData(
+                        name=_relative_name(getattr(rs, "name", "@")),
+                        record_type=kind,
+                        value="(not shown)",
+                    )
+                ]
+            )
+        return records
+
     async def _apply_zone(
         self,
         server: Any,
@@ -634,6 +902,7 @@ class AzureDNSDriver(CloudDNSDriverBase):
         op: str,
         *,
         managed_records: list[RecordData] | None = None,
+        adopt_existing: bool = False,
     ) -> bool | None:
         client = self._client(creds)
         rg = self._resource_group(creds)
@@ -643,10 +912,9 @@ class AzureDNSDriver(CloudDNSDriverBase):
 
             # #1537 — ``If-None-Match: *`` makes the PUT create-only: an
             # existing zone of this name in this resource group answers
-            # 412 Precondition Failed, which is the converged state (a zone
-            # name is unique per resource group, so it IS the same zone).
-            # Without it the PUT silently overwrote the existing zone's
-            # tags / properties.
+            # 412 Precondition Failed. Without it the PUT silently overwrote
+            # the existing zone's tags / properties. Whether the zone found
+            # may be taken over depends on what is in it (#7080).
             def _create() -> None:
                 client.zones.create_or_update(
                     rg, zone_label, {"location": "global"}, if_none_match="*"
@@ -656,14 +924,19 @@ class AzureDNSDriver(CloudDNSDriverBase):
                 await asyncio.to_thread(_create)
             except Exception as exc:  # noqa: BLE001 — wrapped into CloudDNSError
                 if _http_status(exc) == 412:
-                    logger.info(
-                        "azure_dns.apply_zone.create_already_exists",
-                        server=str(getattr(server, "id", "")),
-                        zone=zone_label,
-                    )
-                    return False
+                    live = await self._live_records(server, creds, zone.name)
+                    return self._take_existing_zone(server, zone.name, live, adopt_existing)
                 raise self._wrap_errors(exc) from exc
             return True
+
+        try:
+            live = await self._live_records(server, creds, zone.name)
+        except CloudDNSError as exc:
+            # An absent zone: the delete below answers for it.
+            if getattr(exc.__cause__, "status_code", None) != 404:
+                raise
+        else:
+            self._refuse_unmanaged_delete(zone.name, live, managed_records)
 
         # delete — zone delete is a long-running operation; block on the
         # poller. Some SDK versions expose a synchronous ``delete`` instead.

@@ -17,6 +17,8 @@ from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, validates
 
+from app.core.line_text import clip, one_line, storable
+from app.core.request_meta import fit_source_ip
 from app.models.base import Base
 
 
@@ -41,6 +43,9 @@ class AuditLog(Base):
 
     __tablename__ = "audit_log"
     __table_args__ = (
+        # Migration d92f4a18c763 creates this UNIQUE; it guards the hash chain
+        # (#1253: the model used to omit it, so create_all lacked it).
+        Index("ix_audit_log_seq", "seq", unique=True),
         Index("ix_audit_log_timestamp", "timestamp"),
         Index("ix_audit_log_user_id", "user_id"),
         Index("ix_audit_log_resource", "resource_type", "resource_id"),
@@ -91,16 +96,6 @@ class AuditLog(Base):
     resource_id: Mapped[str] = mapped_column(String(255), nullable=False)
     resource_display: Mapped[str] = mapped_column(String(500), nullable=False)
 
-    @validates("resource_display")
-    def _fit_resource_display(self, _key: str, value: str) -> str:
-        # A caller's display label can carry user data (a 512-character
-        # blocklist name plus the list's name, #5211); the column holds 500.
-        # Clip here, on assignment and so before the row hash is computed,
-        # instead of failing the whole mutation at flush.
-        if value is not None and len(value) > 500:
-            return value[:499] + "\u2026"
-        return value
-
     # State change
     old_value: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     new_value: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
@@ -117,6 +112,38 @@ class AuditLog(Base):
     # ``prev_hash`` is NULL only on the very first row.
     row_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     prev_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # Much of what a row records is text somebody else chose: a typed name, an
+    # object's name, a request path. A value the column cannot hold would fail
+    # the INSERT, and with it the change or the refusal being recorded, so each
+    # is made to fit here: on assignment, so before the row hash is computed.
+    # A row loaded from the database does not pass through, so what an older
+    # release stored keeps its hash.
+    @validates(
+        "user_display_name",
+        "auth_source",
+        "user_agent",
+        "action",
+        "resource_type",
+        "resource_id",
+        "resource_display",
+        "request_id",
+        "result",
+    )
+    def _fit_column(self, key: str, value: str | None) -> str | None:
+        if not isinstance(value, str):
+            return value
+        return clip(one_line(value), self.__table__.c[key].type.length)
+
+    @validates("source_ip")
+    def _fit_address(self, _key: str, value: str | None) -> str | None:
+        # An address is not cut: a shortened one names another host.
+        return fit_source_ip(value) if isinstance(value, str) else value
+
+    @validates("error_detail")
+    def _fit_error_detail(self, _key: str, value: str | None) -> str | None:
+        # ``Text``: no length, and its line breaks are part of the message.
+        return storable(value) if isinstance(value, str) else value
 
 
 # The row triggers that make ``audit_log`` append-only: trigger name ->

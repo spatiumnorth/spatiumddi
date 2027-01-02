@@ -33,10 +33,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from ipaddress import ip_network
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,7 +47,9 @@ from app.api.v1.dns.router import NULLABLE_OPTION_FIELDS as _NULLABLE_OPTION_FIE
 from app.api.v1.dns.router import ServerOptionsUpdate as _ServerOptionsUpdate
 from app.api.v1.dns.router import TrustAnchorCreate as _TrustAnchorCreate
 from app.core import maintenance_mode
+from app.core.address_text import parse_network
 from app.core.config_text import has_control_chars, reject_control_chars
+from app.core.json_equality import json_equal
 from app.core.permissions import is_effective_superadmin
 from app.models.auth import User
 from app.services.ai.operations import (
@@ -59,7 +60,8 @@ from app.services.ai.operations import (
     register,
 )
 from app.services.appliance.syslog import validate_syslog_filter, validate_syslog_host
-from app.services.dns import dnssec_policy_support
+from app.services.dns import dnssec_policy_support, signed_zone_ttl
+from app.services.dns.dnssec_signers import UNSIGN_ORDER
 
 # Re-declared here (tiny) rather than imported from the routers, so this
 # module doesn't drag the whole router import graph in at load time.
@@ -276,7 +278,7 @@ async def _apply_update_conformity_policy(
 
     applied: dict[str, Any] = {}
     for key, value in changes.items():
-        if getattr(p, key) != value:
+        if not json_equal(getattr(p, key), value):
             setattr(p, key, value)
             applied[key] = value
     if "enabled" in applied and not p.enabled:
@@ -306,6 +308,64 @@ async def _apply_update_conformity_policy(
     await db.commit()
     await db.refresh(p)
     return {"id": str(p.id), "name": p.name, "updated_fields": list(applied)}
+
+
+class CloneConformityPolicyArgs(BaseModel):
+    policy_id: uuid.UUID = Field(description="The policy to copy (usually a built-in one).")
+    name: str | None = Field(
+        default=None, min_length=1, max_length=255, description="Name for the copy."
+    )
+
+
+async def _preview_clone_conformity_policy(
+    db: AsyncSession, user: User, args: CloneConformityPolicyArgs
+) -> PreviewResult:
+    from app.models.conformity import ConformityPolicy  # noqa: PLC0415
+
+    p = await db.get(ConformityPolicy, args.policy_id)
+    if p is None:
+        return PreviewResult(ok=False, detail=f"Conformity policy {args.policy_id} not found")
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=(
+            f"Clone policy {p.name!r} into an editable, disabled custom policy "
+            f"{args.name or 'Copy of ' + p.name!r}"
+        ),
+    )
+
+
+async def _apply_clone_conformity_policy(
+    db: AsyncSession, user: User, args: CloneConformityPolicyArgs
+) -> dict[str, Any]:
+    _enforce_declared_gate(user, "clone_conformity_policy")
+    from app.models.conformity import ConformityPolicy  # noqa: PLC0415
+    from app.services.conformity.clone import clone_policy_row  # noqa: PLC0415
+
+    src = await db.get(ConformityPolicy, args.policy_id)
+    if src is None:
+        raise ValueError(f"Conformity policy {args.policy_id} not found")
+    row = clone_policy_row(src, args.name)
+    db.add(row)
+    await db.flush()
+    write_audit(
+        db,
+        user=user,
+        action="create",
+        resource_type="conformity_policy",
+        resource_id=str(row.id),
+        resource_display=row.name,
+        new_value={
+            "via": "ai_proposal",
+            "cloned_from": str(src.id),
+            "framework": row.framework,
+            "check_kind": row.check_kind,
+            "target_kind": row.target_kind,
+        },
+    )
+    await db.commit()
+    await db.refresh(row)
+    return {"id": str(row.id), "name": row.name, "framework": row.framework}
 
 
 class EvaluateConformityPolicyArgs(BaseModel):
@@ -373,6 +433,17 @@ register(
         args_model=UpdateConformityPolicyArgs,
         preview=_preview_update_conformity_policy,
         apply=_apply_update_conformity_policy,
+        category="compliance",
+        required_permission=("admin", "conformity"),
+    )
+)
+register(
+    Operation(
+        name="clone_conformity_policy",
+        description="Clone a conformity policy into an editable, disabled custom copy.",
+        args_model=CloneConformityPolicyArgs,
+        preview=_preview_clone_conformity_policy,
+        apply=_apply_clone_conformity_policy,
         category="compliance",
         required_permission=("admin", "conformity"),
     )
@@ -514,12 +585,16 @@ async def _preview_update_webhook(
     sub = await db.get(EventSubscription, args.subscription_id)
     if sub is None:
         return PreviewResult(ok=False, detail=f"Webhook {args.subscription_id} not found")
-    bits = [f for f in ("name", "url", "enabled", "event_types") if getattr(args, f) is not None]
+    changed = ("name", "url", "description", "enabled", "timeout_seconds", "max_attempts")
+    bits = [f for f in changed if getattr(args, f) is not None]
+    # A null filter is a change too: the webhook then gets every event.
+    if "event_types" in args.model_fields_set:
+        bits.append(f"event_types to {args.event_types or 'all events'}")
     return PreviewResult(
         ok=True,
         detail="ready",
         preview_text=f"Update webhook {sub.name!r}"
-        + (f" — change {', '.join(bits)}" if bits else " (no identity changes)"),
+        + (f" — change {', '.join(bits)}" if bits else " (no changes)"),
     )
 
 
@@ -541,9 +616,9 @@ async def _apply_update_webhook(
     # _apply_body does a full replace, so merge existing values for any
     # field the operator didn't override. secret=None keeps the existing.
     # event_types is special: ``None`` is a meaningful value ("subscribe
-    # to all events"), so distinguish "explicitly set (even to None)"
-    # from "omitted" via model_fields_set — otherwise an update could
-    # never clear a filter back to all-events.
+    # to all events"), so "explicitly set (even to None)" and "omitted" are
+    # told apart via model_fields_set — otherwise an update could never
+    # clear a filter. The stored row keeps the two apart (``null_is_a_value``).
     if "event_types" in args.model_fields_set:
         event_types = args.event_types
     else:
@@ -680,6 +755,7 @@ register(
         args_model=UpdateWebhookArgs,
         preview=_preview_update_webhook,
         apply=_apply_update_webhook,
+        null_is_a_value=("event_types",),
         category="webhooks",
         requires_superadmin=True,
     )
@@ -1061,6 +1137,10 @@ async def _preview_sign_zone_dnssec(
         )
         if msg:
             return PreviewResult(ok=False, detail=msg)
+    # #6541 — the REST sign endpoint's refusal; apply meets it at flush.
+    refusal = await signed_zone_ttl.signing_refusal(db, zone)
+    if refusal is not None:
+        return PreviewResult(ok=False, detail=refusal)
     return PreviewResult(
         ok=True,
         detail="ready",
@@ -1076,6 +1156,9 @@ async def _apply_sign_zone_dnssec(
     from app.services.dns.record_ops import enqueue_dnssec_op  # noqa: PLC0415
 
     zone = await _dnssec_lookup(db, user, args.group_id, args.zone_id, "dnssec_sign")
+    refusal = await signed_zone_ttl.signing_refusal(db, zone)
+    if refusal is not None:
+        raise ValueError(refusal)
     if args.policy_id is not None:
         pol = await db.get(DNSSECPolicy, args.policy_id)
         if pol is None:
@@ -1115,12 +1198,14 @@ async def _preview_unsign_zone_dnssec(
         zone = await _dnssec_lookup(db, user, args.group_id, args.zone_id, "dnssec_unsign")
     except ValueError as exc:
         return PreviewResult(ok=False, detail=str(exc))
+    ds = "; ".join(str(d) for d in zone.dnssec_ds_records or [])
     return PreviewResult(
         ok=True,
         detail="ready",
         preview_text=(
-            f"Disable DNSSEC on zone {zone.name} — clears keys + DS; validating "
-            "resolvers will SERVFAIL until the parent DS is removed"
+            f"Disable DNSSEC on zone {zone.name} — clears keys + DS. {UNSIGN_ORDER} "
+            "SpatiumDDI does not look at the parent. "
+            + (f"DS records of the zone's keys: {ds}" if ds else "No DS records are reported.")
         ),
     )
 
@@ -1134,7 +1219,7 @@ async def _apply_unsign_zone_dnssec(
     zone = await _dnssec_lookup(db, user, args.group_id, args.zone_id, "dnssec_unsign")
     # Flag + DS/key cleanup + conditional enqueue, shared with the REST
     # unsign endpoint and the update-zone flip (#811 review).
-    await dns_router._flip_dnssec_off(db, zone)  # noqa: SLF001
+    old_value = await dns_router._flip_dnssec_off(db, zone)  # noqa: SLF001
     write_audit(
         db,
         user=user,
@@ -1142,6 +1227,7 @@ async def _apply_unsign_zone_dnssec(
         resource_type="dns_zone",
         resource_id=str(zone.id),
         resource_display=zone.name,
+        old_value=old_value,
         new_value={"via": "ai_proposal"},
     )
     await db.commit()
@@ -1214,6 +1300,16 @@ class SetZoneUpdateAclArgs(BaseModel):
         default=None,
         description="Optionally flip whether the zone accepts dynamic updates at all.",
     )
+    windows_updates: Literal["allow", "refuse_all"] | None = Field(
+        default=None,
+        description=(
+            "Windows DNS only, and only when the operator asks for it. 'refuse_all' sets "
+            "the server's zone to None: the computers and domain controllers of the domain "
+            "can no longer register their names in it. 'allow' lets updates in again. "
+            "Leave unset otherwise; the server then keeps its own setting when updates "
+            "are switched off."
+        ),
+    )
     entries: list[SetZoneUpdateAclEntry] = Field(
         default_factory=list,
         description="Full ordered ACL to set (replaces the existing one). Empty clears it.",
@@ -1222,7 +1318,7 @@ class SetZoneUpdateAclArgs(BaseModel):
         default=None,
         description=(
             "Leave unset. The proposal pins the ACL version current when it is "
-            "proposed, and Apply refuses if the ACL has changed since."
+            "proposed, and Approve is refused if the ACL has changed since."
         ),
     )
 
@@ -1246,6 +1342,7 @@ def _build_acl_replace(args: SetZoneUpdateAclArgs) -> Any:
         raise ValueError(f"invalid ACL entry: {exc}") from exc
     return ZoneUpdateAclReplace(
         dynamic_update_enabled=args.dynamic_update_enabled,
+        windows_updates=args.windows_updates,
         entries=entries,
         expected_version=args.expected_version,
     )
@@ -1306,8 +1403,16 @@ async def _preview_set_zone_update_acl(
         )
 
     flag = ""
-    if args.dynamic_update_enabled is not None:
-        flag = f", dynamic updates {'ON' if args.dynamic_update_enabled else 'OFF'}"
+    if body.dynamic_update_enabled is not None:
+        flag = f", dynamic updates {'ON' if body.dynamic_update_enabled else 'OFF'}"
+    if "windows_dns" in driver_names:
+        if body.windows_updates == "refuse_all":
+            flag += (
+                ". The Windows DNS zone will REFUSE ALL dynamic updates: computers and "
+                "domain controllers of the domain can no longer register their names in it"
+            )
+        elif body.dynamic_update_enabled is False:
+            flag += " (the Windows DNS server keeps its own setting)"
     return PreviewResult(
         ok=True,
         detail="ready",
@@ -1341,6 +1446,11 @@ async def _apply_set_zone_update_acl(
         await dns_router._lock_acl_and_check_version(  # noqa: SLF001
             db, zone, body.expected_version
         )
+        was_enabled = zone.dynamic_update_enabled
+        had_ip = any(
+            e.match_kind == "ip"
+            for e in await dns_router._load_acl_out(db, zone.id)  # noqa: SLF001
+        )
         _driver_names, warnings = await dns_router._replace_update_acl_rows(  # noqa: SLF001
             db, args.group_id, zone, body
         )
@@ -1359,7 +1469,11 @@ async def _apply_set_zone_update_acl(
         resource_type="dns_zone",
         resource_id=str(zone.id),
         resource_display=f"{zone.name} dynamic-update ACL",
-        new_value={"via": "ai_proposal", "entry_count": len(body.entries)},
+        new_value={
+            "via": "ai_proposal",
+            "entry_count": len(body.entries),
+            **({"windows_updates": body.windows_updates} if body.windows_updates else {}),
+        },
     )
     collect_wake(dns_group_channel(args.group_id))
     await db.commit()
@@ -1371,6 +1485,9 @@ async def _apply_set_zone_update_acl(
         zone,
         zone.dynamic_update_enabled,
         any(e.match_kind == "ip" for e in body.entries),
+        was_enabled=was_enabled,
+        had_ip=had_ip,
+        asked=body.windows_updates,
     )
     return {
         "id": str(zone.id),
@@ -1711,7 +1828,7 @@ def _canonical_networks(v: list[str] | None) -> list[str] | None:
         if not s:
             continue
         try:
-            out.append(str(ip_network(s, strict=False)))
+            out.append(str(parse_network(s)))
         except ValueError as exc:
             raise ValueError(f"invalid CIDR or host: {raw!r} ({exc})") from exc
     return out
@@ -2329,6 +2446,7 @@ async def _dhcp_import_pull(db: AsyncSession, args: CommitDHCPImportArgs) -> Any
     from app.services.dhcp_import import (  # noqa: PLC0415
         WindowsDHCPImportError,
         detect_conflicts,
+        leave_out_server_options,
         parse_windows_dhcp_server,
     )
 
@@ -2351,13 +2469,26 @@ async def _dhcp_import_pull(db: AsyncSession, args: CommitDHCPImportArgs) -> Any
         target_group_id=args.target_group_id,
         ipam_space_id=args.ipam_space_id,
     )
+    preview.warnings.extend(
+        await leave_out_server_options(db, preview, target_group_id=args.target_group_id)
+    )
     return preview
 
 
-def _dhcp_preview_text(preview: Any) -> str:
+def _dhcp_preview_text(preview: Any, *, keeps_state: bool = False) -> str:
     return (
         f"Import {len(preview.scopes)} scope(s) / {preview.total_pools} pool(s) / "
         f"{preview.total_reservations} reservation(s) from {preview.source}"
+        + (
+            " into the group this server is in. Each scope is imported enabled or "
+            "disabled as Windows has it."
+            if keeps_state
+            # #6197 — this path does not enable them: Windows is still serving.
+            else ". New scopes are imported disabled; an operator enables each one once the "
+            "source server has stopped answering for it, or uses the guided Windows cutover."
+        )
+        # #6987 — what the pull could not read or did not copy is said here too.
+        + "".join(f" {warning}" for warning in preview.warnings)
     )
 
 
@@ -2372,7 +2503,14 @@ async def _preview_commit_dhcp_import(
         return PreviewResult(ok=False, detail=str(exc))
     if not preview.scopes:
         return PreviewResult(ok=False, detail="No scopes found to import from the source")
-    return PreviewResult(ok=True, detail="ready", preview_text=_dhcp_preview_text(preview))
+    from app.services.dhcp_import import windows_group_keeps_state  # noqa: PLC0415
+
+    keeps_state = await windows_group_keeps_state(db, args.target_group_id, args.server_id)
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=_dhcp_preview_text(preview, keeps_state=keeps_state),
+    )
 
 
 async def _apply_commit_dhcp_import(
@@ -2405,6 +2543,9 @@ async def _apply_commit_dhcp_import(
         "subnets_created": result.total_subnets_created,
         "pools_created": result.total_pools_created,
         "reservations_created": result.total_reservations_created,
+        # #6197 — carries "imported disabled" where that is so, and the answer
+        # then does not read as a server that is now serving.
+        "warnings": list(result.warnings)[:20],
     }
 
 
@@ -2571,6 +2712,18 @@ register(
 # agent config bundle to wake (contrast the DNS / DHCP imports).
 
 
+# How many of a NetBox or phpIPAM import's warnings a proposal shows.
+_IMPORT_WARNINGS = 20
+
+
+def _with_warnings(text: str, preview: Any) -> str:
+    """``text``, and under it what the import renames and what it leaves out (#7157)."""
+    lines = [text, *preview.warnings[:_IMPORT_WARNINGS]]
+    if len(preview.warnings) > _IMPORT_WARNINGS:
+        lines.append(f"And {len(preview.warnings) - _IMPORT_WARNINGS} more warnings.")
+    return "\n".join(lines)
+
+
 class CommitNetboxImportArgs(BaseModel):
     base_url: str = Field(description="NetBox base URL, e.g. https://netbox.example.com")
     token: str = Field(description="NetBox API token (not persisted).")
@@ -2593,7 +2746,8 @@ class CommitNetboxImportArgs(BaseModel):
     status: str | None = Field(default=None, description="NetBox prefix/address status slug.")
     family: Literal[4, 6] | None = Field(default=None, description="Address family filter (4 / 6).")
     within_include: str | None = Field(
-        default=None, description="Only prefixes within (and including) this CIDR."
+        default=None,
+        description="Only prefixes and IP addresses within (and including) this CIDR.",
     )
 
 
@@ -2629,10 +2783,11 @@ async def _netbox_import_pull(db: AsyncSession, args: CommitNetboxImportArgs) ->
 
 def _netbox_preview_text(preview: Any) -> str:
     conflicts = len(preview.conflicts)
-    return (
+    return _with_warnings(
         f"Import {len(preview.subnets)} subnet(s) / {len(preview.addresses)} address(es) / "
         f"{len(preview.blocks)} block(s) / {len(preview.vrfs)} VRF(s) from {preview.source}"
-        + (f"; {conflicts} conflict(s) will be SKIPPED" if conflicts else "")
+        + (f"; {conflicts} conflict(s) will be SKIPPED" if conflicts else ""),
+        preview,
     )
 
 
@@ -2648,7 +2803,8 @@ async def _preview_commit_netbox_import(
     except ValueError as exc:
         return PreviewResult(ok=False, detail=str(exc))
     if not (preview.subnets or preview.addresses or preview.blocks):
-        return PreviewResult(ok=False, detail="No IPAM rows found to import from NetBox")
+        why = _with_warnings("No IPAM rows found to import from NetBox", preview)
+        return PreviewResult(ok=False, detail=why)
     return PreviewResult(ok=True, detail="ready", preview_text=_netbox_preview_text(preview))
 
 
@@ -2660,7 +2816,7 @@ async def _apply_commit_netbox_import(
 
     preview = await _netbox_import_pull(db, args)
     if not (preview.subnets or preview.addresses or preview.blocks):
-        raise ValueError("No IPAM rows found to import from NetBox")
+        raise ValueError(_with_warnings("No IPAM rows found to import from NetBox", preview))
     result = await commit_import(
         db,
         preview=preview,
@@ -2680,6 +2836,7 @@ async def _apply_commit_netbox_import(
         "addresses_created": result.addresses_created,
         "total_skipped": result.total_skipped,
         "total_failed": result.total_failed,
+        "warnings": result.warnings[:_IMPORT_WARNINGS],
     }
 
 
@@ -2690,6 +2847,138 @@ register(
         args_model=CommitNetboxImportArgs,
         preview=_preview_commit_netbox_import,
         apply=_apply_commit_netbox_import,
+        category="ipam",
+        requires_superadmin=True,
+    )
+)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# phpIPAM IPAM import (commit) — live-pull one-shot migration (#4734)
+# ══════════════════════════════════════════════════════════════════════
+#
+# Sister of the NetBox import above, the same pipeline behind it: the apply
+# pulls from the operator-typed phpIPAM URL and commits in one go; the preview
+# shows the would-import counts. Seeds IPAM rows only, so no agent wake.
+
+
+class CommitPhpipamImportArgs(BaseModel):
+    base_url: str = Field(description="phpIPAM base URL, e.g. https://ipam.example.com")
+    app_id: str = Field(description="The phpIPAM API application id.")
+    token: str | None = Field(default=None, description="App code (not persisted).")
+    username: str | None = Field(default=None, description="Alternative to token.")
+    password: str | None = Field(default=None, description="Alternative to token (not persisted).")
+    verify_tls: bool = True
+    space_strategy: Literal["per_section", "single"] = Field(
+        default="per_section",
+        description=(
+            "'per_section' makes one IPSpace per phpIPAM section; "
+            "'single' collapses everything into target_space_id."
+        ),
+    )
+    target_space_id: uuid.UUID | None = Field(
+        default=None, description="Target IP space when space_strategy='single'."
+    )
+    section_ids: list[int] | None = Field(
+        default=None, max_length=1000, description="Only these phpIPAM section ids."
+    )
+    family: Literal[4, 6] | None = Field(default=None, description="Address family filter.")
+    within_include: str | None = Field(
+        default=None, max_length=64, description="Only subnets within (and including) this CIDR."
+    )
+
+    @model_validator(mode="after")
+    def _one_credential(self) -> CommitPhpipamImportArgs:
+        if not self.token and not (self.username and self.password):
+            raise ValueError("provide an app-code token, or a username and password")
+        return self
+
+
+async def _phpipam_import_pull(db: AsyncSession, args: CommitPhpipamImportArgs) -> Any:
+    """Live-pull the phpIPAM install into an ImportPreview (conflicts attached
+    by the service's own preview). Raises ValueError with operator-facing text."""
+    from app.services.phpipam_import import (  # noqa: PLC0415
+        PhpipamClientError,
+        preview_phpipam_import,
+    )
+
+    try:
+        return await preview_phpipam_import(
+            db,
+            base_url=args.base_url,
+            app_id=args.app_id,
+            token=args.token,
+            username=args.username,
+            password=args.password,
+            verify_tls=args.verify_tls,
+            space_strategy=args.space_strategy,
+            target_space_id=args.target_space_id,
+            filters={
+                "section_ids": args.section_ids,
+                "family": args.family,
+                "within_include": args.within_include,
+            },
+        )
+    except PhpipamClientError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+async def _preview_commit_phpipam_import(
+    db: AsyncSession, user: User, args: CommitPhpipamImportArgs
+) -> PreviewResult:
+    if (block := _superadmin_preview_block(user)) is not None:
+        return block
+    if args.space_strategy == "single" and args.target_space_id is None:
+        return PreviewResult(ok=False, detail="space_strategy='single' requires target_space_id")
+    try:
+        preview = await _phpipam_import_pull(db, args)
+    except ValueError as exc:
+        return PreviewResult(ok=False, detail=str(exc))
+    if not (preview.subnets or preview.addresses or preview.blocks):
+        why = _with_warnings("No IPAM rows found to import from phpIPAM", preview)
+        return PreviewResult(ok=False, detail=why)
+    return PreviewResult(ok=True, detail="ready", preview_text=_netbox_preview_text(preview))
+
+
+async def _apply_commit_phpipam_import(
+    db: AsyncSession, user: User, args: CommitPhpipamImportArgs
+) -> dict[str, Any]:
+    _require_superadmin(user)
+    from app.services.netbox_import import commit_import  # noqa: PLC0415
+
+    preview = await _phpipam_import_pull(db, args)
+    if not (preview.subnets or preview.addresses or preview.blocks):
+        raise ValueError(_with_warnings("No IPAM rows found to import from phpIPAM", preview))
+    result = await commit_import(
+        db,
+        preview=preview,
+        conflict_actions={},
+        space_strategy=args.space_strategy,
+        target_space_id=args.target_space_id,
+        default_router_name="Imported VLANs (phpIPAM)",
+        actor=user,
+    )
+    return {
+        "custom_fields_created": result.custom_fields_created,
+        "vrfs_created": result.vrfs_created,
+        "spaces_created": result.spaces_created,
+        "vlans_created": result.vlans_created,
+        "blocks_created": result.blocks_created,
+        "subnets_created": result.subnets_created,
+        "addresses_created": result.addresses_created,
+        "total_skipped": result.total_skipped,
+        "total_failed": result.total_failed,
+        "warnings": result.warnings[:_IMPORT_WARNINGS],
+    }
+
+
+register(
+    Operation(
+        name="commit_phpipam_import",
+        description="Live-pull + one-shot import of phpIPAM IPAM into native rows.",
+        args_model=CommitPhpipamImportArgs,
+        preview=_preview_commit_phpipam_import,
+        apply=_apply_commit_phpipam_import,
         category="ipam",
         requires_superadmin=True,
     )
@@ -2773,5 +3062,231 @@ register(
         apply=_apply_allowlist_bgp_origin,
         category="network",
         required_permission=("write", "manage_asns"),
+    )
+)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# Populate IPAM from existing DNS records (#2251)
+# ══════════════════════════════════════════════════════════════════════
+# Creates / links IPAM rows only. No DNS record is written, queued or
+# re-published, so there is no agent config bundle to wake.
+
+
+class PopulateIpamFromDnsArgs(BaseModel):
+    space_id: uuid.UUID | None = Field(default=None, description="Scope: a whole IP space.")
+    block_id: uuid.UUID | None = Field(default=None, description="Scope: a block and its children.")
+    subnet_id: uuid.UUID | None = Field(default=None, description="Scope: one subnet.")
+    zone_ids: list[uuid.UUID] | None = Field(
+        default=None, description="Source DNS zones; omit for every forward zone you can read."
+    )
+    status: Literal["allocated", "reserved", "deprecated"] = "allocated"
+    dynamic_action: Literal["skip", "dhcp", "static"] = Field(
+        default="skip",
+        description=(
+            "Records a DHCP server / client registered dynamically (Windows aging "
+            "timestamp): skip them, import as 'dhcp' rows, or as the chosen static status."
+        ),
+    )
+    link_ptr: bool = True
+
+
+async def populate_ipam_from_dns_plan(db: AsyncSession, user: User, args: PopulateIpamFromDnsArgs):  # type: ignore[no-untyped-def]
+    from app.services.ipam.populate_from_dns import (  # noqa: PLC0415
+        PopulateOptions,
+        build_plan,
+        resolve_subnets,
+    )
+
+    opts = PopulateOptions(
+        zone_ids=args.zone_ids,
+        status=args.status,
+        dynamic_action=args.dynamic_action,
+        link_ptr=args.link_ptr,
+    )
+    subnets = await resolve_subnets(
+        db, space_id=args.space_id, block_id=args.block_id, subnet_id=args.subnet_id
+    )
+    return await build_plan(db, user, subnets, opts), opts
+
+
+async def _preview_populate_ipam_from_dns(
+    db: AsyncSession, user: User, args: PopulateIpamFromDnsArgs
+) -> PreviewResult:
+    from app.services.ipam.populate_from_dns import PopulateError  # noqa: PLC0415
+
+    try:
+        plan, _ = await populate_ipam_from_dns_plan(db, user, args)
+    except PopulateError as exc:
+        return PreviewResult(ok=False, detail=exc.detail)
+    c = plan.counts()
+    todo = c.get("new", 0) + c.get("link", 0)
+    if not todo:
+        return PreviewResult(ok=False, detail="Nothing to create or link from these zones")
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=(
+            f"Create {c.get('new', 0)} and link {c.get('link', 0)} IPAM address(es) from "
+            f"existing DNS records as '{args.status}'; {c.get('conflict', 0)} conflict(s) and "
+            f"{c.get('dynamic', 0)} dynamic record(s) are left alone. No DNS record is written."
+        ),
+    )
+
+
+async def _apply_populate_ipam_from_dns(
+    db: AsyncSession, user: User, args: PopulateIpamFromDnsArgs
+) -> dict[str, Any]:
+    _enforce_declared_gate(user, "populate_ipam_from_dns")
+    from app.services.ipam.populate_from_dns import (  # noqa: PLC0415
+        PopulateError,
+        commit_plan,
+    )
+
+    try:
+        plan, opts = await populate_ipam_from_dns_plan(db, user, args)
+        scope_type, scope_id = (
+            ("subnet", args.subnet_id)
+            if args.subnet_id
+            else ("ip_block", args.block_id) if args.block_id else ("ip_space", args.space_id)
+        )
+        assert scope_id is not None
+        result = await commit_plan(db, user, plan, opts, scope_type=scope_type, scope_id=scope_id)
+    except PopulateError as exc:
+        raise ValueError(exc.detail) from exc
+    await db.commit()
+    return result.as_dict()
+
+
+register(
+    Operation(
+        name="populate_ipam_from_dns",
+        description=(
+            "Create IPAM addresses from A / AAAA records that already exist in DNS and "
+            "link them to those records, writing no DNS (#2251)."
+        ),
+        args_model=PopulateIpamFromDnsArgs,
+        preview=_preview_populate_ipam_from_dns,
+        apply=_apply_populate_ipam_from_dns,
+        category="ipam",
+        required_permission=("write", "subnet"),
+    )
+)
+
+
+# ── decommission_host (#4493) ──────────────────────────────────────────
+
+
+class DecommissionHostItem(BaseModel):
+    kind: str = Field(description="ip_address | dns_record | dhcp_static | dhcp_mac_block")
+    id: uuid.UUID
+    version: str = Field(description="The row's ``version`` from find_host_footprint.")
+
+
+class DecommissionHostArgs(BaseModel):
+    """Args for ``decommission_host``: the host's anchor plus the footprint rows
+    to remove, each pinned to the version the proposer saw."""
+
+    address_id: uuid.UUID | None = None
+    ip: str | None = None
+    mac: str | None = None
+    hostname: str | None = None
+    items: list[DecommissionHostItem] = Field(min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def _has_anchor(self) -> DecommissionHostArgs:
+        if self.address_id is None and not (self.ip or self.mac or self.hostname):
+            raise ValueError("Give one of address_id, ip, mac or hostname.")
+        return self
+
+
+async def _decommission_footprint(db: AsyncSession, user: User, args: DecommissionHostArgs) -> Any:
+    from app.api.v1.ipam.host_footprint import build_footprint  # noqa: PLC0415
+
+    return await build_footprint(
+        db, user, address_id=args.address_id, ip=args.ip, mac=args.mac, hostname=args.hostname
+    )
+
+
+async def _preview_decommission_host(
+    db: AsyncSession, user: User, args: DecommissionHostArgs
+) -> PreviewResult:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.ipam.host_footprint import (  # noqa: PLC0415
+        DecommissionItemIn,
+        DecommissionRequest,  # noqa: PLC0415
+        _preflight,
+        _refuse_if_approval_required,
+    )
+
+    try:
+        fp = await _decommission_footprint(db, user, args)
+        body = DecommissionRequest(
+            address_id=args.address_id,
+            ip=args.ip,
+            mac=args.mac,
+            hostname=args.hostname,
+            items=[DecommissionItemIn(kind=i.kind, id=i.id, version=i.version) for i in args.items],
+        )
+        chosen = _preflight(fp, body)
+        await _refuse_if_approval_required(db, user, chosen)
+    except ValueError as exc:
+        return PreviewResult(ok=False, detail=str(exc))
+    except HTTPException as exc:
+        return PreviewResult(ok=False, detail=str(exc.detail))
+    lines = [f"- {i.kind}: {i.label} ({i.detail})" for i in chosen]
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=(
+            f"Decommission host: remove {len(chosen)} row(s) through the normal delete paths. "
+            "Addresses become orphans and the DNS records they published are removed until the "
+            "address is restored; other DNS records go to the Trash; DHCP reservations and MAC "
+            "blocks are removed outright.\n" + "\n".join(lines)
+        ),
+    )
+
+
+async def _apply_decommission_host(
+    db: AsyncSession, user: User, args: DecommissionHostArgs
+) -> dict[str, Any]:
+    _enforce_declared_gate(user, "decommission_host")
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.ipam.host_footprint import (  # noqa: PLC0415
+        DecommissionItemIn,
+        decommission_host,
+    )
+
+    try:
+        result = await decommission_host(
+            db,
+            user,
+            address_id=args.address_id,
+            ip=args.ip,
+            mac=args.mac,
+            hostname=args.hostname,
+            items=[DecommissionItemIn(kind=i.kind, id=i.id, version=i.version) for i in args.items],
+        )
+    except HTTPException as exc:
+        await db.rollback()
+        raise ValueError(str(exc.detail)) from exc
+    return result.model_dump()
+
+
+register(
+    Operation(
+        name="decommission_host",
+        description=(
+            "Remove a host's whole footprint (addresses, DNS records, DHCP reservations, MAC "
+            "blocks) through the normal delete paths (#4493). Always go through "
+            "propose_decommission_host — never call this directly."
+        ),
+        args_model=DecommissionHostArgs,
+        preview=_preview_decommission_host,
+        apply=_apply_decommission_host,
+        category="ipam",
+        required_permission=("delete", "subnet"),
     )
 )

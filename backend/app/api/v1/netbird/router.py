@@ -34,6 +34,10 @@ from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace
 from app.models.netbird import NetbirdInstance
 from app.services.dns.bundle_dirty import mark_integration_dns_released
+from app.services.dns.mirror_record_ops import (
+    queue_target_record_deletes,
+    release_unbound_mirror_zones,
+)
 from app.services.integration_ownership import release_integration_rows
 from app.services.netbird.client import (
     NetbirdClient,
@@ -357,6 +361,10 @@ async def update_instance(
         else:
             setattr(t, k, v)
 
+    # #7395 — a zone outside the group bound now is the operator's from here on.
+    await release_unbound_mirror_zones(
+        db, own_fk="netbird_instance_id", target_id=t.id, bound_group_id=t.dns_group_id, user=user
+    )
     _audit(
         db,
         user=user,
@@ -376,14 +384,17 @@ async def delete_instance(instance_id: uuid.UUID, db: DB, user: SuperAdmin) -> N
     t = await db.get(NetbirdInstance, instance_id)
     if t is None:
         raise HTTPException(status_code=404, detail="NetBird instance not found")
-    _audit(db, user=user, action="delete", instance_id=t.id, instance_name=t.name)
     # #2287 — hand back operator-made rows in mirrored subnets / blocks before
     # the FK cascade can destroy them.
     await release_integration_rows(
         db, own_fk="netbird_instance_id", target_id=t.id, user=user, target_name=t.name
     )
+    # #7141 — queue the record deletes while the rows are still there.
+    await queue_target_record_deletes(db, own_fk="netbird_instance_id", target_id=t.id)
     # #2288 — the DNS rows cascade in the database; mark their groups' bundles dirty.
     await mark_integration_dns_released(db, own_fk="netbird_instance_id", target_id=t.id)
+    # Last: the audit chain lock comes after the zone rows (#3503).
+    _audit(db, user=user, action="delete", instance_id=t.id, instance_name=t.name)
     await db.delete(t)
     await db.commit()
 
@@ -430,7 +441,11 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="NetBird instance not found")
         require_secret_for_changed_connection(
             stored,
-            {"api_url": body.api_url, "api_key": body.api_key},
+            {
+                "api_url": body.api_url,
+                "api_key": body.api_key,
+                "verify_tls": None if body.api_url is None else body.verify_tls,
+            },
             destination=("api_url",),
             secrets={"api_key": stored.api_key_encrypted},
         )

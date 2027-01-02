@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { Link, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Loader2, Pencil, Route as RouteIcon } from "lucide-react";
@@ -10,7 +11,10 @@ import {
   type VRF,
 } from "@/lib/api";
 import { HeaderButton } from "@/components/ui/header-button";
-import { ListReadError } from "@/components/ui/list-read-error";
+import {
+  ListReadError,
+  RecordReadError,
+} from "@/components/ui/list-read-error";
 import { isRefused } from "@/lib/refusal";
 import { ServicesUsingButton } from "@/components/ServicesUsingButton";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
@@ -69,7 +73,7 @@ function RtChips({ values }: { values: string[] }) {
 // carry ``ext_communities``/``route_distinguisher``; plain ipv4/ipv6-unicast
 // routes matched purely by IPAM footprint show "—" in those columns.
 function VrfRoutesPanel({ vrf }: { vrf: VRF }) {
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ["bgp-lg-routes-by-vrf", vrf.id],
     queryFn: () =>
       lookingGlassApi.searchRoutes({
@@ -81,6 +85,14 @@ function VrfRoutesPanel({ vrf }: { vrf: VRF }) {
   });
   if (isLoading) {
     return <p className="p-6 text-sm text-muted-foreground">Loading…</p>;
+  }
+  // #6799 — a refused read is said, not drawn as "no routes".
+  if (error && !data) {
+    return (
+      <p className="p-10 text-center text-sm">
+        <ListReadError error={error} what="BGP routes" />
+      </p>
+    );
   }
   const items = data?.items ?? [];
   if (items.length === 0) {
@@ -159,6 +171,7 @@ export function VRFDetailPage() {
     data: vrf,
     isLoading,
     isError,
+    error,
   } = useQuery({
     queryKey: ["vrfs", id],
     queryFn: () => vrfsApi.get(id),
@@ -221,7 +234,13 @@ export function VRFDetailPage() {
   if (isError || !vrf) {
     return (
       <div className="p-6">
-        <p className="text-sm text-destructive">VRF not found.</p>
+        <p className="text-sm">
+          <RecordReadError
+            error={error}
+            what="this VRF"
+            notFound="VRF not found."
+          />
+        </p>
         <Link
           to="/network/vrfs"
           className="mt-2 inline-flex items-center gap-1 text-sm text-primary hover:underline"
@@ -276,7 +295,10 @@ export function VRFDetailPage() {
           </div>
         </div>
 
-        <div className="mt-4 -mb-px flex gap-1">
+        <div
+          className="mt-4 -mb-px flex gap-1"
+          {...tabListProps("VRF sections")}
+        >
           {(
             [
               [
@@ -299,6 +321,7 @@ export function VRFDetailPage() {
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key

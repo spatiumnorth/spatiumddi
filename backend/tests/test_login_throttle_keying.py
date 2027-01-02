@@ -56,7 +56,7 @@ def test_login_throttle_key(ip: str, key: str) -> None:
 
 @pytest.fixture
 async def redis_keys():  # type: ignore[no-untyped-def]
-    r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+    r = make_async_redis(settings.redis_url, socket_connect_timeout=20)
     keys: list[str] = []
     try:
         yield r, keys

@@ -2,6 +2,7 @@ from app.models.acme import ACMEAccount
 from app.models.acme_client import ACMEClientAccount, ACMEHTTPChallenge, ACMEOrder
 from app.models.address_set import ADDRESS_SET_RANGE_KINDS, AddressSet
 from app.models.agent_ingest import AgentIngestReceipt
+from app.models.agent_psk import AgentPskOverlap
 from app.models.ai import AIChatMessage, AIChatSession, AIProvider
 from app.models.alerts import AlertEvent, AlertRule
 from app.models.appliance import (
@@ -24,20 +25,28 @@ from app.models.av import AVFlowProfile, AVReservedRange
 from app.models.backup import BackupTarget, RestoreDrill
 from app.models.bacnet import BACnetDevice
 from app.models.base import Base
-from app.models.bgp_looking_glass import BGPLGPeer, BGPLGRoute, LookingGlassCollector
+from app.models.bgp_looking_glass import (
+    BGPLGBMPRouter,
+    BGPLGPeer,
+    BGPLGRoute,
+    LookingGlassCollector,
+)
 from app.models.bgp_monitor import BGPHijackDetection, BGPTrackedPrefix
 from app.models.block_sync import NetworkBlock, NetworkBlockPush
 from app.models.change_request import ApprovalPolicy, ChangeRequest
 from app.models.circuit import Circuit
 from app.models.cloud import CloudEndpoint
 from app.models.conformity import ConformityPolicy, ConformityResult
+from app.models.ct_watch import CTWatchAllowedIssuer, CTWatchCertificate, CTWatchDomain
 from app.models.cutover import (
     CutoverChecklistItem,
     CutoverEvent,
     CutoverItem,
     CutoverPlan,
 )
+from app.models.ddi_mirror import DDIMirrorObject, DDIMirrorTarget
 from app.models.dhcp import (
+    DHCPAgentBundle,
     DHCPClientClass,
     DHCPConfigOp,
     DHCPFailoverRelationship,
@@ -54,7 +63,7 @@ from app.models.dhcp import (
 )
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.dhcp_fingerprint import DHCPFingerprint
-from app.models.diagnostics import InternalError
+from app.models.diagnostics import InternalError, InternalErrorOccurrence
 from app.models.dicom import DICOMApplicationEntity, DICOMPeer
 from app.models.dns import (
     DNSAcl,
@@ -63,8 +72,11 @@ from app.models.dns import (
     DNSBlockList,
     DNSBlockListEntry,
     DNSBlockListException,
+    DNSBlockListRevision,
+    DNSDelegationCheck,
     DNSIngestSnapshot,
     DNSRecord,
+    DNSSecondaryZoneState,
     DNSServer,
     DNSServerGroup,
     DNSServerOptions,
@@ -76,6 +88,7 @@ from app.models.dns import (
 from app.models.dns_rpz_hit import DNSRPZHit
 from app.models.dns_threat import DNSClientWindow
 from app.models.dns_threat_mute import DNSThreatMute
+from app.models.dns_zone_transfer import DNSZoneTransferEvent
 from app.models.dnsbl import DNSBLList, DNSBLListing, DNSBLPinnedIP
 from app.models.docker import DockerHost
 from app.models.domain import Domain
@@ -100,6 +113,7 @@ from app.models.firewall import (
 )
 from app.models.firewall_feed import FirewallFeed
 from app.models.fortinet import FortinetFirewall
+from app.models.icon import IconDefault
 from app.models.influxdb import InfluxDBTarget
 from app.models.ipam import (
     CustomFieldDefinition,
@@ -114,7 +128,8 @@ from app.models.ipam import (
     VLANMapping,
 )
 from app.models.kubernetes import KubernetesCluster
-from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
+from app.models.logs import DHCPLogEntry, DNSQueryLogCounter, DNSQueryLogEntry
+from app.models.lorawan import LoRaWANDevAddrBlock, LoRaWANGateway, LoRaWANNetID
 from app.models.meraki import MerakiOrg
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
 from app.models.multicast import (
@@ -147,15 +162,19 @@ from app.models.panos import FirewallObject, PANOSFirewall
 from app.models.pcap import PacketCapture
 from app.models.proxmox import ProxmoxNode
 from app.models.release_schema import ReleaseSchemaHead
+from app.models.report_schedule import ReportSchedule
 from app.models.saved_view import SavedView
 from app.models.settings import BrandingAsset, PlatformSettings
+from app.models.subnet_hold import SubnetHold  # noqa: F401
 from app.models.system_upgrade import SystemUpgradeRun
 from app.models.tailscale import TailscaleTenant
+from app.models.tenant import Tenant
 from app.models.time_bound_grant import TimeBoundGrant
 from app.models.tls_cert import TLSCertProbe, TLSCertTarget
 from app.models.unifi import UnifiController
 from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
+from app.models.vsphere import VSphereTarget
 from app.models.wol_schedule import (
     WolCalendar,
     WolCalendarEvent,
@@ -214,6 +233,7 @@ __all__ = [
     "NetworkBlock",
     "NetworkBlockPush",
     "LookingGlassCollector",
+    "BGPLGBMPRouter",
     "BGPLGPeer",
     "BGPLGRoute",
     "User",
@@ -238,6 +258,8 @@ __all__ = [
     "BrandingAsset",
     "DNSServerGroup",
     "DNSServer",
+    "DNSDelegationCheck",
+    "DNSSecondaryZoneState",
     "DNSServerZoneState",
     "DNSIngestSnapshot",
     "DNSServerOptions",
@@ -254,9 +276,11 @@ __all__ = [
     "DNSBlockList",
     "DNSBlockListEntry",
     "DNSBlockListException",
+    "DNSBlockListRevision",
     "Router",
     "VLAN",
     "VRF",
+    "DHCPAgentBundle",
     "DHCPServerGroup",
     "DHCPServer",
     "DHCPFailoverRelationship",
@@ -274,11 +298,13 @@ __all__ = [
     "DHCPRecordOp",
     "NATMapping",
     "AgentIngestReceipt",
+    "AgentPskOverlap",
     "DNSMetricSample",
     "DHCPMetricSample",
     "DNSClientWindow",
     "DNSThreatMute",
     "DNSQueryLogEntry",
+    "DNSQueryLogCounter",
     "DHCPLogEntry",
     "CloudEndpoint",
     "DockerHost",
@@ -287,11 +313,17 @@ __all__ = [
     "FirewallObject",
     "FirewallFeed",
     "FortinetFirewall",
+    "LoRaWANDevAddrBlock",
+    "LoRaWANGateway",
+    "LoRaWANNetID",
     "MerakiOrg",
     "NetbirdInstance",
     "OPNsenseRouter",
     "PANOSFirewall",
+    "DDIMirrorObject",
+    "DDIMirrorTarget",
     "ProxmoxNode",
+    "VSphereTarget",
     "ReleaseSchemaHead",
     "SystemUpgradeRun",
     "TailscaleTenant",
@@ -307,12 +339,18 @@ __all__ = [
     "MulticastMembership",
     "NmapScan",
     "PacketCapture",
+    "IconDefault",
+    "ReportSchedule",
     "SavedView",
     "TLSCertTarget",
     "TLSCertProbe",
+    "CTWatchAllowedIssuer",
+    "CTWatchCertificate",
+    "CTWatchDomain",
     "EventSubscription",
     "EventOutbox",
     "Customer",
+    "Tenant",
     "Site",
     "Provider",
     "Circuit",
@@ -331,6 +369,7 @@ __all__ = [
     "FirewallRule",
     "InfluxDBTarget",
     "InternalError",
+    "InternalErrorOccurrence",
     "BackupTarget",
     "RestoreDrill",
     "TimeBoundGrant",
@@ -342,6 +381,7 @@ __all__ = [
     "WolCalendar",
     "WolCalendarEvent",
     "DNSRPZHit",
+    "DNSZoneTransferEvent",
     "CutoverPlan",
     "CutoverItem",
     "CutoverChecklistItem",

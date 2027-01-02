@@ -1,4 +1,6 @@
+import { ListReadError } from "@/components/ui/list-read-error";
 import { armRemovalFocus } from "@/components/ui/focus-return";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -7,7 +9,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Github,
   Loader2,
   RefreshCw,
   Trash2,
@@ -19,7 +20,10 @@ import {
   type InternalErrorListItem,
   formatApiError,
 } from "@/lib/api";
-import { copyToClipboard } from "@/lib/clipboard";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
+import { GithubMark } from "@/components/ui/github-mark";
+import { copyOrAlert, copyToClipboard } from "@/lib/clipboard";
 import { SupportBundleSection } from "./SupportBundleSection";
 
 /**
@@ -94,11 +98,12 @@ export function DiagnosticsErrorsPage() {
       qc.invalidateQueries({ queryKey: ["diagnostics-errors"] });
     },
   });
+  const confirmDelete = useConfirmAction<InternalErrorListItem>();
   const deleteMut = useMutation({
     mutationFn: (id: string) => diagnosticsApi.delete(id),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["diagnostics-errors"] });
-    },
+    // Returned, so the row has gone by the time the dialog closes and focus
+    // goes to a neighbouring row.
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["diagnostics-errors"] }),
   });
 
   const errors = listQ.data ?? [];
@@ -196,7 +201,10 @@ export function DiagnosticsErrorsPage() {
       </div>
 
       <div className="border-b bg-card px-6">
-        <div className="-mb-px flex gap-1">
+        <div
+          className="-mb-px flex gap-1"
+          {...tabListProps("Diagnostics sections")}
+        >
           {(
             [
               ["errors", "Errors"],
@@ -206,6 +214,7 @@ export function DiagnosticsErrorsPage() {
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key
@@ -249,7 +258,8 @@ export function DiagnosticsErrorsPage() {
               <thead className="sticky top-0 z-10 bg-card text-left text-xs text-muted-foreground">
                 <tr className="border-b">
                   <th className="w-8 px-2 py-2"></th>
-                  <th className="px-3 py-2">When</th>
+                  <th className="px-3 py-2">First seen</th>
+                  <th className="px-3 py-2">Last seen</th>
                   <th className="px-3 py-2">Service</th>
                   <th className="px-3 py-2">Class</th>
                   <th className="px-3 py-2">Message</th>
@@ -273,16 +283,10 @@ export function DiagnosticsErrorsPage() {
                       ackMut.mutate(row.id);
                     }}
                     onSuppress={() => suppressMut.mutate(row.id)}
-                    onDelete={() => {
-                      armRemovalFocus();
-                      deleteMut.mutate(row.id);
-                    }}
+                    onDelete={() => confirmDelete.ask(row)}
                     pendingAck={ackMut.isPending && ackMut.variables === row.id}
                     pendingSuppress={
                       suppressMut.isPending && suppressMut.variables === row.id
-                    }
-                    pendingDelete={
-                      deleteMut.isPending && deleteMut.variables === row.id
                     }
                   />
                 ))}
@@ -291,6 +295,32 @@ export function DiagnosticsErrorsPage() {
           )}
         </div>
       )}
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete error row"
+        message={
+          <>
+            Delete this error row (
+            <code className="break-all font-mono">
+              {confirmDelete.target?.exception_class}
+            </code>
+            )? Suppress is the gentler option for noisy crashes.
+          </>
+        }
+        confirmLabel={"Delete error row"}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "Delete failed")
+            : null
+        }
+        onConfirm={() =>
+          confirmDelete.run((row) => deleteMut.mutateAsync(row.id))
+        }
+        onClose={confirmDelete.close}
+      />
     </div>
   );
 }
@@ -319,7 +349,6 @@ function ErrorRow({
   onDelete,
   pendingAck,
   pendingSuppress,
-  pendingDelete,
 }: {
   row: InternalErrorListItem;
   expanded: boolean;
@@ -329,7 +358,6 @@ function ErrorRow({
   onDelete: () => void;
   pendingAck: boolean;
   pendingSuppress: boolean;
-  pendingDelete: boolean;
 }) {
   const isAcked = row.acknowledged_by !== null;
   const isSuppressed =
@@ -352,6 +380,9 @@ function ErrorRow({
               <ChevronRight className="h-3.5 w-3.5" />
             )}
           </button>
+        </td>
+        <td className="whitespace-nowrap px-3 py-2 text-xs text-muted-foreground">
+          {new Date(row.first_seen_at).toLocaleString()}
         </td>
         <td className="whitespace-nowrap px-3 py-2 text-xs text-muted-foreground">
           {new Date(row.last_seen_at).toLocaleString()}
@@ -405,7 +436,8 @@ function ErrorRow({
                 type="button"
                 onClick={onAck}
                 disabled={pendingAck}
-                title="Acknowledge"
+                title="Mark this error as seen by you. It stays listed and is counted as acknowledged."
+                aria-label="Acknowledge"
                 className="rounded p-1 hover:bg-accent disabled:opacity-50"
               >
                 {pendingAck ? (
@@ -419,7 +451,8 @@ function ErrorRow({
               type="button"
               onClick={onSuppress}
               disabled={pendingSuppress}
-              title="Suppress 24h"
+              title="Silence this error for 24 hours: repeats still bump its count but add no new rows."
+              aria-label="Suppress 24h"
               className="rounded p-1 hover:bg-accent disabled:opacity-50"
             >
               {pendingSuppress ? (
@@ -430,24 +463,11 @@ function ErrorRow({
             </button>
             <button
               type="button"
-              onClick={() => {
-                if (
-                  confirm(
-                    "Delete this error row? Suppress is the gentler option for noisy crashes.",
-                  )
-                ) {
-                  onDelete();
-                }
-              }}
-              disabled={pendingDelete}
+              onClick={onDelete}
               title="Delete"
-              className="rounded p-1 hover:bg-destructive/10 disabled:opacity-50"
+              className="rounded p-1 hover:bg-destructive/10"
             >
-              {pendingDelete ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Trash2 className="h-3.5 w-3.5 text-destructive" />
-              )}
+              <Trash2 className="h-3.5 w-3.5 text-destructive" />
             </button>
           </div>
         </td>
@@ -465,12 +485,12 @@ function ErrorDetailRow({ id }: { id: string }) {
 
   return (
     <tr className="border-b bg-muted/30">
-      <td colSpan={9} className="px-6 py-4">
+      <td colSpan={10} className="px-6 py-4">
         {detailQ.isLoading ? (
           <Loader2 className="h-4 w-4 animate-spin" />
         ) : detailQ.isError ? (
           <div role="alert" className="text-xs text-destructive">
-            Failed to load detail.
+            <ListReadError error={detailQ.error} what="this error's detail" />
           </div>
         ) : detailQ.data ? (
           <ErrorDetailContent detail={detailQ.data} />
@@ -482,6 +502,7 @@ function ErrorDetailRow({ id }: { id: string }) {
 
 function ErrorDetailContent({ detail }: { detail: InternalErrorDetail }) {
   const [bodyTooBigForUrl, setBodyTooBigForUrl] = useState(false);
+  const [askingGithub, setAskingGithub] = useState(false);
 
   function buildIssueUrl(): { url: string; oversize: boolean } {
     const title = `[bug] ${detail.exception_class}: ${detail.message.slice(0, 60)}`;
@@ -490,9 +511,9 @@ function ErrorDetailContent({ detail }: { detail: InternalErrorDetail }) {
 - Service: ${detail.service}
 - Route / task: ${detail.route_or_task ?? "n/a"}
 - Request ID: ${detail.request_id ?? "n/a"}
-- Occurred: ${detail.timestamp}
+- First seen: ${detail.first_seen_at}
 - Last seen: ${detail.last_seen_at}
-- Recurrence: ${detail.occurrence_count}×
+- Occurrences: ${detail.occurrence_count}
 
 ## What happened
 
@@ -521,11 +542,10 @@ ${JSON.stringify(detail.context_json, null, 2)}
     return { url, oversize: url.length > GITHUB_BODY_URL_CAP };
   }
 
-  async function onSubmitBug() {
-    const ok = confirm(
-      "This will open GitHub with your traceback prefilled. The traceback has been sanitised but please review before posting if your install handles sensitive data.",
-    );
-    if (!ok) return;
+  // Runs from the dialog button's click: nothing may be awaited before
+  // `window.open`, or a popup blocker stops the new tab.
+  async function openIssue() {
+    setAskingGithub(false);
     const { url, oversize } = buildIssueUrl();
     if (oversize) {
       // Body too long for a query param. Copy to clipboard + open
@@ -533,9 +553,10 @@ ${JSON.stringify(detail.context_json, null, 2)}
       const title = `[bug] ${detail.exception_class}: ${detail.message.slice(0, 60)}`;
       const params = new URLSearchParams({ title, labels: "bug" });
       const fallback = `${GITHUB_NEW_ISSUE_URL}?${params.toString()}`;
-      await copyToClipboard(extractBodyOnly(url));
-      setBodyTooBigForUrl(true);
+      // Started before the tab opens, while this page still has the focus.
+      const copied = copyOrAlert(extractBodyOnly(url));
       window.open(fallback, "_blank", "noopener,noreferrer");
+      setBodyTooBigForUrl(await copied);
       return;
     }
     window.open(url, "_blank", "noopener,noreferrer");
@@ -552,10 +573,10 @@ ${JSON.stringify(detail.context_json, null, 2)}
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          onClick={onSubmitBug}
+          onClick={() => setAskingGithub(true)}
           className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs hover:bg-accent"
         >
-          <Github className="h-3.5 w-3.5" />
+          <GithubMark className="h-3.5 w-3.5" />
           Submit bug
         </button>
         <button
@@ -571,6 +592,7 @@ ${JSON.stringify(detail.context_json, null, 2)}
           <code className="font-mono">{detail.fingerprint.slice(0, 12)}…</code>
         </span>
       </div>
+      <OccurrencesTable detail={detail} />
       <div>
         <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
           Traceback
@@ -587,6 +609,97 @@ ${JSON.stringify(detail.context_json, null, 2)}
           {JSON.stringify(detail.context_json, null, 2)}
         </pre>
       </div>
+      <ConfirmModal
+        open={askingGithub}
+        title="Submit bug on GitHub"
+        message="This will open GitHub with your traceback prefilled. The traceback has been sanitised but please review before posting if your install handles sensitive data."
+        confirmLabel="Open GitHub"
+        autoFocusCancel
+        onConfirm={() => void openIssue()}
+        onClose={() => setAskingGithub(false)}
+      />
+    </div>
+  );
+}
+
+const OCCURRENCE_PAGE = 10;
+
+function OccurrencesTable({ detail }: { detail: InternalErrorDetail }) {
+  const [offset, setOffset] = useState(0);
+  const occQ = useQuery({
+    queryKey: ["diagnostics-error-occurrences", detail.id, offset],
+    queryFn: () =>
+      diagnosticsApi.occurrences(detail.id, {
+        limit: OCCURRENCE_PAGE,
+        offset,
+      }),
+    placeholderData: (prev) => prev,
+  });
+  const page = occQ.data;
+  const older = page ? detail.occurrence_count - page.total : 0;
+  return (
+    <div>
+      <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+        Occurrences ({detail.occurrence_count})
+      </div>
+      {occQ.isLoading ? (
+        <Loader2 className="h-4 w-4 animate-spin" />
+      ) : occQ.isError ? (
+        <div role="alert" className="text-xs text-destructive">
+          Failed to load occurrences.
+        </div>
+      ) : page && page.items.length === 0 ? (
+        <div className="text-xs text-muted-foreground">
+          No individual occurrences were recorded for this error.
+        </div>
+      ) : page ? (
+        <>
+          <table className="w-full rounded-md border bg-background text-xs">
+            <thead className="text-left text-muted-foreground">
+              <tr className="border-b">
+                <th className="px-2 py-1">Time</th>
+                <th className="px-2 py-1">Request ID</th>
+                <th className="px-2 py-1">Route / Task</th>
+              </tr>
+            </thead>
+            <tbody>
+              {page.items.map((o) => (
+                <tr key={o.id} className="border-b last:border-0">
+                  <td className="whitespace-nowrap px-2 py-1">
+                    {new Date(o.occurred_at).toLocaleString()}
+                  </td>
+                  <td className="px-2 py-1 font-mono">{o.request_id ?? "—"}</td>
+                  <td className="px-2 py-1 font-mono">
+                    {o.route_or_task ?? "—"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
+            <span>
+              {offset + 1}–{offset + page.items.length} of {page.total} recorded
+              {older > 0 ? ` (${older} older not kept)` : ""}
+            </span>
+            <button
+              type="button"
+              disabled={offset === 0}
+              onClick={() => setOffset(Math.max(0, offset - OCCURRENCE_PAGE))}
+              className="rounded border px-2 py-0.5 hover:bg-accent disabled:opacity-50"
+            >
+              Newer
+            </button>
+            <button
+              type="button"
+              disabled={offset + OCCURRENCE_PAGE >= page.total}
+              onClick={() => setOffset(offset + OCCURRENCE_PAGE)}
+              className="rounded border px-2 py-0.5 hover:bg-accent disabled:opacity-50"
+            >
+              Older
+            </button>
+          </div>
+        </>
+      ) : null}
     </div>
   );
 }

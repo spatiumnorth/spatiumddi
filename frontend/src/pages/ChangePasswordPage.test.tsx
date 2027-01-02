@@ -36,6 +36,9 @@ vi.mock("react-router-dom", () => ({
 
 const changePassword = vi.fn();
 const passwordPolicy = vi.fn();
+const logout = vi.fn(async () => {});
+vi.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ logout }) }));
+
 vi.mock("@/lib/api", () => ({
   authApi: {
     changePassword: (...a: unknown[]) => changePassword(...a),
@@ -46,6 +49,11 @@ vi.mock("@/lib/api", () => ({
 // Thin stand-in: the page uses exactly one query and only its `data`.
 vi.mock("@tanstack/react-query", () => ({
   useQuery: ({ queryFn }: { queryFn: () => unknown }) => ({ data: queryFn() }),
+}));
+
+// Reads the branding query; its own test is ChangePasswordBanner6592.
+vi.mock("@/components/layout/EnvironmentBanner", () => ({
+  EnvironmentBanner: () => null,
 }));
 
 const { ChangePasswordPage } = await import("./ChangePasswordPage");
@@ -113,7 +121,7 @@ describe("submit gate", () => {
     expect(submit.disabled).toBe(false);
     fireEvent.click(submit);
     await waitFor(() =>
-      expect(changePassword).toHaveBeenCalledWith("old", "Abcdefghij12"),
+      expect(changePassword).toHaveBeenCalledWith("old", "Abcdefghij12", false),
     );
   });
 
@@ -239,5 +247,63 @@ describe("a refused change is announced (#4970)", () => {
     fireEvent.click(submit);
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("Password was used recently");
+  });
+});
+
+describe("the password attempt limit says how long to wait", () => {
+  it.each([true, false])("voluntary=%s", async (voluntary) => {
+    const wait = "Too many incorrect attempts. Try again in 15 minute(s).";
+    changePassword.mockRejectedValue({
+      isAxiosError: true,
+      response: { status: 429, data: { detail: wait } },
+    });
+    locationState = voluntary ? { voluntary: true } : null;
+    const { submit, type } = setup();
+    fill(type, "old", "Abcdefghij12");
+    fireEvent.click(submit);
+    expect((await screen.findByRole("alert")).textContent).toContain(wait);
+  });
+});
+
+describe("the token step does not leave focus on the page body (#5811)", () => {
+  it("says the tokens are still active in a status and focuses the heading", async () => {
+    changePassword.mockResolvedValue({ api_token_count: 2 });
+    const { submit, type } = setup();
+    fill(type, "old", "Abcdefghij12");
+    fireEvent.click(submit);
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toContain("2 API tokens are still active");
+    const heading = screen.getByRole("heading", { name: "Password changed" });
+    await waitFor(() => expect(document.activeElement).toBe(heading));
+  });
+});
+
+describe("Change Password sign out (#6526)", () => {
+  it("ends the session from the forced screen", async () => {
+    locationState = null;
+    passwordPolicy.mockReturnValue(POLICY);
+    render(<ChangePasswordPage />);
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() =>
+      expect(navigate).toHaveBeenCalledWith("/login", { replace: true }),
+    );
+    expect(logout).toHaveBeenCalled();
+  });
+
+  it("leaves the forced screen when the server does not answer", async () => {
+    locationState = null;
+    passwordPolicy.mockReturnValue(POLICY);
+    logout.mockRejectedValueOnce(new Error("Network Error"));
+    render(<ChangePasswordPage />);
+    navigate.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    await waitFor(() =>
+      expect(navigate).toHaveBeenCalledWith("/login", { replace: true }),
+    );
+  });
+
+  it("offers Cancel, not Sign out, on a voluntary change", () => {
+    setupVoluntary();
+    expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
   });
 });

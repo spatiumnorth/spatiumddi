@@ -268,6 +268,7 @@ export function QueryTab({ collectors }: { collectors: BGPLGCollector[] }) {
                   <button
                     key={k}
                     type="button"
+                    aria-pressed={vantageTool === k}
                     onClick={() => setVantageTool(k)}
                     className={cn(
                       "rounded-md px-2.5 py-1 text-xs capitalize",

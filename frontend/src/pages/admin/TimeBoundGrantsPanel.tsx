@@ -102,7 +102,8 @@ function GrantsTable({
                   <button
                     onClick={() => onRevoke(g)}
                     className="inline-flex items-center gap-1 rounded p-1 text-muted-foreground hover:text-destructive"
-                    title="Revoke now"
+                    title="End this grant before it expires, after you confirm. The grant row is kept for audit history."
+                    aria-label="Revoke now"
                   >
                     <XCircle className="h-3.5 w-3.5" />
                   </button>

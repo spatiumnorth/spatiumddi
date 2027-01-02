@@ -78,9 +78,9 @@ class ProviderCreate(BaseModel):
 class ProviderUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
     kind: ProviderKind | None = None
-    account_number: str | None = None
-    contact_email: str | None = None
-    contact_phone: str | None = None
+    account_number: str | None = Field(default=None, max_length=64)
+    contact_email: str | None = Field(default=None, max_length=255)
+    contact_phone: str | None = Field(default=None, max_length=64)
     notes: str | None = None
     default_asn_id: uuid.UUID | None = None
     tags: dict[str, Any] | None = None

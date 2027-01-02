@@ -15,8 +15,10 @@ Apply policy:
 
 For ``applies_to='block'`` templates with a non-null ``child_layout``,
 ``carve_children`` walks the layout list and creates one Subnet per
-child entry under the block. Idempotent — children already at a
-target CIDR are left alone.
+child entry under the block. Idempotent — a child is left alone when the
+block already holds a subnet at its CIDR, or the template's own earlier
+carve is at that CIDR elsewhere. A child that overlaps any other live
+subnet of the IP space is refused.
 """
 
 from __future__ import annotations
@@ -24,12 +26,18 @@ from __future__ import annotations
 import ipaddress
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
+from sqlalchemy import cast as sql_cast
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import CIDR
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.json_equality import json_equal
+from app.core.name_templates import name_template_error
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
+from app.services.ipam.holds import hold_overlap_detail
 
 
 class TemplateError(Exception):
@@ -99,7 +107,7 @@ def _differs(current: Any, new: Any) -> bool:
     ``{}``, ``[]`` and ``""`` are all "empty" and count as the same value."""
     if _is_empty(current) and _is_empty(new):
         return False
-    return bool(current != new)
+    return not json_equal(current, new)
 
 
 # Dict columns a forced stamp merges into rather than replaces: a key the
@@ -157,7 +165,7 @@ def _stamp_dhcp_group(target: Any, dhcp_group_id: uuid.UUID | None, *, force: bo
     return False
 
 
-def _ddns_fields_set_by(template: IPAMTemplate) -> list[str]:
+def ddns_fields_set_by(template: Any) -> list[str]:
     """The DDNS columns ``template`` sets away from the create schema's
     defaults: the values its DDNS lock exists to make take effect."""
     fields: list[str] = []
@@ -189,7 +197,7 @@ def _locks_ddns(target: Any, template: IPAMTemplate) -> bool:
     inherit flag.
     """
     return bool(getattr(target, "ddns_inherit_settings", False)) and bool(
-        _ddns_fields_set_by(template)
+        ddns_fields_set_by(template)
     )
 
 
@@ -197,11 +205,13 @@ def _locks_ddns(target: Any, template: IPAMTemplate) -> bool:
 
 
 def _apply_to_carrier(
-    template: IPAMTemplate, target: IPBlock | Subnet, *, force: bool
+    template: IPAMTemplate, target: IPBlock | Subnet, *, force: bool, record: bool = True
 ) -> list[str]:
     """Stamp ``template`` onto an existing block or subnet per the apply
     policy. Returns the column names that were actually written, the DDNS
-    lock's ``ddns_inherit_settings`` included. Caller commits.
+    lock's ``ddns_inherit_settings`` included. ``record`` False leaves
+    ``applied_template_id`` as it is, so a later reapply does not take the
+    carrier as an instance. Caller commits.
     """
     lock_ddns = _locks_ddns(target, template)
     written: list[str] = []
@@ -216,8 +226,29 @@ def _apply_to_carrier(
     if lock_ddns:
         target.ddns_inherit_settings = False
         written.append("ddns_inherit_settings")
-    target.applied_template_id = template.id
+    if record:
+        target.applied_template_id = template.id
     return written
+
+
+# Every column ``_apply_to_carrier`` reads or writes on a carrier.
+_CARRIER_FIELDS: tuple[str, ...] = _TEMPLATE_FIELDS_COMMON + (
+    "dns_group_ids",
+    "dhcp_server_group_id",
+    "ddns_inherit_settings",
+    "applied_template_id",
+)
+
+
+def planned_changes(
+    template: IPAMTemplate, target: IPBlock | Subnet, *, force: bool
+) -> dict[str, Any]:
+    """The columns applying ``template`` to ``target`` would change, with their
+    new values. ``target`` is not touched, so the caller can check the write
+    before it happens."""
+    draft = SimpleNamespace(**{name: getattr(target, name) for name in _CARRIER_FIELDS})
+    written = _apply_to_carrier(template, cast("IPBlock | Subnet", draft), force=force)
+    return {name: getattr(draft, name) for name in written}
 
 
 def apply_template_to_block(
@@ -225,6 +256,7 @@ def apply_template_to_block(
     block: IPBlock,
     *,
     force: bool = False,
+    record: bool = True,
 ) -> list[str]:
     """Stamp ``template`` values onto ``block``. Returns the list of
     column names that were actually written. Caller commits.
@@ -233,7 +265,7 @@ def apply_template_to_block(
         raise TemplateError(
             f"Template {template.name!r} applies to {template.applies_to!r}, not 'block'."
         )
-    return _apply_to_carrier(template, block, force=force)
+    return _apply_to_carrier(template, block, force=force, record=record)
 
 
 def apply_template_to_subnet(
@@ -241,12 +273,13 @@ def apply_template_to_subnet(
     subnet: Subnet,
     *,
     force: bool = False,
+    record: bool = True,
 ) -> list[str]:
     if template.applies_to != "subnet":
         raise TemplateError(
             f"Template {template.name!r} applies to {template.applies_to!r}, not 'subnet'."
         )
-    return _apply_to_carrier(template, subnet, force=force)
+    return _apply_to_carrier(template, subnet, force=force, record=record)
 
 
 # ── Pre-fill on create ────────────────────────────────────────────────
@@ -302,7 +335,7 @@ def _lock_ddns_on_create(template: IPAMTemplate, body: Any, supplied: set[str]) 
     """
     if not hasattr(body, "ddns_inherit_settings"):
         return
-    if any(name not in supplied for name in _ddns_fields_set_by(template)):
+    if any(name not in supplied for name in ddns_fields_set_by(template)):
         _prefill_unset(body, "ddns_inherit_settings", False)
 
 
@@ -346,7 +379,7 @@ def apply_template_on_create_subnet(template: IPAMTemplate, body: Any) -> None:
 class CarvedChild:
     cidr: str
     name: str
-    skipped: bool  # True if a Subnet at this CIDR already existed
+    skipped: bool  # True if this child was already there
 
 
 def _render_child_name(
@@ -390,6 +423,9 @@ def _validate_child_layout(layout: dict[str, Any], parent_prefix: int) -> list[d
         name_template = raw.get("name_template", "")
         if not isinstance(name_template, str):
             raise TemplateError(f"child_layout.children[{idx}].name_template must be a string.")
+        # A template stored before the bound is refused when it is applied.
+        if error := name_template_error(name_template):
+            raise TemplateError(f"child_layout.children[{idx}].name_template: {error}.")
         cleaned.append(
             {
                 "prefix": prefix,
@@ -402,16 +438,23 @@ def _validate_child_layout(layout: dict[str, Any], parent_prefix: int) -> list[d
     return cleaned
 
 
-async def _existing_subnets_under_block(db: AsyncSession, block: IPBlock) -> set[str]:
+async def _live_subnets_in_range(
+    db: AsyncSession, block: IPBlock
+) -> list[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, uuid.UUID, uuid.UUID | None]]:
+    """``(network, block_id, applied_template_id)`` of every live subnet of
+    the space that overlaps ``block``, whichever block it sits under."""
     rows = (
         await db.execute(
-            select(Subnet.network).where(
-                Subnet.block_id == block.id,
+            select(Subnet.network, Subnet.block_id, Subnet.applied_template_id)
+            .where(
+                Subnet.space_id == block.space_id,
                 Subnet.deleted_at.is_(None),
+                Subnet.network.op("&&")(sql_cast(str(block.network), CIDR)),
             )
+            .order_by(Subnet.network, Subnet.id)
         )
     ).all()
-    return {str(r[0]) for r in rows}
+    return [(ipaddress.ip_network(str(n), strict=False), b, t) for n, b, t in rows]
 
 
 async def carve_children(
@@ -420,7 +463,10 @@ async def carve_children(
     block: IPBlock,
 ) -> list[CarvedChild]:
     """Carve sub-subnets per ``template.child_layout``. Idempotent —
-    skips any CIDR that already has a Subnet under this block.
+    skips a CIDR that already has a subnet under this block, or that the
+    template carved earlier and another block holds now. Any other overlap
+    with a live subnet of the space raises :class:`TemplateError`, the rule
+    of New Subnet (#6623).
 
     Children are carved sequentially: the layout consumes blocks of
     each child's prefix size starting at the block's network address.
@@ -433,8 +479,12 @@ async def carve_children(
 
     parent_net = ipaddress.ip_network(str(block.network), strict=False)
     spec = _validate_child_layout(template.child_layout, parent_net.prefixlen)
-    existing = await _existing_subnets_under_block(db, block)
-    existing_nets = [ipaddress.ip_network(c, strict=False) for c in existing]
+    in_range = await _live_subnets_in_range(db, block)
+    own_block = [net for net, block_id, _ in in_range if block_id == block.id]
+    # Already there: any subnet of this block, or one this template carved
+    # that sits elsewhere now (a child block took it over) or still sits on
+    # the parent a new block is about to take it from.
+    existing = set(own_block) | {net for net, _, tid in in_range if tid == template.id}
     results: list[CarvedChild] = []
 
     cursor = int(parent_net.network_address)
@@ -467,19 +517,30 @@ async def carve_children(
             else ""
         )
         cursor = aligned + size
-        if cidr in existing:
+        if child_net in existing:
             results.append(CarvedChild(cidr=cidr, name=rendered_name, skipped=True))
             continue
         # Idempotency is exact-CIDR above; also refuse to carve into a
         # *different* subnet that already overlaps this range rather than
         # silently creating an overlap the model has no DB constraint to
         # catch (#494).
-        clash = next((n for n in existing_nets if n.overlaps(child_net)), None)
+        clash = next((n for n in own_block if n.overlaps(child_net)), None)
         if clash is not None:
             raise TemplateError(
                 f"child_layout child /{prefix} at {cidr} overlaps existing "
                 f"subnet {clash} under block {block.network}."
             )
+        clash = next((n for n, _, _ in in_range if n.overlaps(child_net)), None)
+        if clash is not None:
+            raise TemplateError(
+                f"child_layout child /{prefix} at {cidr} overlaps existing "
+                f"subnet {clash} in this IP space."
+            )
+        # A hold keeps its range for a future project; carving a subnet into
+        # it would only fail later, at the hold's Convert (#5831).
+        hold_detail = await hold_overlap_detail(db, block.space_id, cidr)
+        if hold_detail is not None:
+            raise TemplateError(f"child_layout child /{prefix} at {cidr}: {hold_detail}.")
         # Carved subnets skip the network/broadcast auto-address rows
         # because we're not going through ``create_subnet``. Operator
         # can flesh them out via the IPAM UI afterward; the row exists
@@ -497,7 +558,6 @@ async def carve_children(
             kind=_subnet_kind(child_net),
         )
         db.add(sub)
-        existing_nets.append(child_net)
         results.append(CarvedChild(cidr=cidr, name=rendered_name, skipped=False))
 
     return results

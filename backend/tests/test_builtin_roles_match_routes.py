@@ -186,6 +186,13 @@ OPEN_DNS_DHCP_WRITES: frozenset[tuple[str, str]] = frozenset(
     }
     | {
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/records/bulk-delete"),
+        # #4830 — record changes held until a set time.
+        ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/scheduled-changes"),
+        ("PUT", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/scheduled-changes/{{change_id}}"),
+        (
+            "POST",
+            f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/scheduled-changes/{{change_id}}/cancel",
+        ),
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/apply-template"),
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/apply-template/preview"),
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/delegate-from-parent"),
@@ -196,6 +203,10 @@ OPEN_DNS_DHCP_WRITES: frozenset[tuple[str, str]] = frozenset(
         # Read-only: compiles an option-82 match spec to its Kea test and stores
         # nothing (#54), so it takes read on dhcp_client_class like a preview.
         ("POST", f"{_DHCP}/client-classes/compile-match"),
+        # #4736: an on-demand delegation check of one zone, like
+        # sync-with-server; it reaches the public DNS only when the
+        # superadmin-only dns_delegation_public_lookup_enabled is on.
+        ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/delegation-health/check"),
     }
 )
 

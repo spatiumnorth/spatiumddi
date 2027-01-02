@@ -114,7 +114,7 @@ def test_render_wraps_zones_in_view_blocks(tmp_path: Path) -> None:
     # One view block per view, with the right match-clients + recursion.
     assert 'view "internal" {' in conf
     assert 'view "external" {' in conf
-    assert "match-clients { 10.0.0.0/8; };" in conf
+    assert 'match-clients { key "spatium-health-1"; !key "spatium-health-2"; 10.0.0.0/8; };' in conf
     # internal recursion yes, external recursion no. Internal (order 0)
     # is emitted before external (order 1), so the internal block is the
     # text between the two view headers.
@@ -174,7 +174,8 @@ def test_per_view_allow_query_acl_is_enforced(tmp_path: Path) -> None:
     assert "allow-query { 10.0.0.0/8; localhost; };" in internal_block
     assert "allow-query-cache { 10.0.0.0/8; };" in internal_block
     # The unset view emits neither line (inherits server options).
-    assert "allow-query {" not in external_block
+    # (the #5596 health zone carries its own ``allow-query { localhost; }``)
+    assert "    allow-query {" not in external_block
     assert "allow-query-cache {" not in external_block
 
 
@@ -311,11 +312,11 @@ def test_each_view_admits_its_own_transfer_key_before_the_operators_clients(
     conf = (tmp_path / "rendered.new" / "named.conf").read_text()
 
     assert (
-        'match-clients { key "spatium_xfr_internal"; !key "spatium_xfr_external"; '
+        'match-clients { key "spatium-health-1"; !key "spatium-health-2"; key "spatium_xfr_internal"; !key "spatium_xfr_external"; '
         "10.0.0.0/8; };" in _view_block(conf, "internal")
     )
     assert (
-        'match-clients { key "spatium_xfr_external"; !key "spatium_xfr_internal"; '
+        'match-clients { key "spatium-health-2"; !key "spatium-health-1"; key "spatium_xfr_external"; !key "spatium_xfr_internal"; '
         "any; };" in _view_block(conf, "external")
     )
 
@@ -365,7 +366,7 @@ def test_a_view_pinned_to_a_destination_admits_its_key_there_too(tmp_path: Path)
     Bind9Driver(state_dir=tmp_path).render(bundle)
     conf = (tmp_path / "rendered.new" / "named.conf").read_text()
 
-    assert 'match-destinations { key "spatium_xfr_internal"; 192.0.2.53; };' in _view_block(
+    assert 'match-destinations { key "spatium-health-1"; key "spatium_xfr_internal"; 192.0.2.53; };' in _view_block(
         conf, "internal"
     )
     assert "match-destinations" not in _view_block(conf, "external")
@@ -381,8 +382,8 @@ def test_a_bundle_without_view_transfer_keys_renders_exactly_as_before(
     Bind9Driver(state_dir=tmp_path).render(bundle)
     conf = (tmp_path / "rendered.new" / "named.conf").read_text()
 
-    assert "match-clients { 10.0.0.0/8; };" in conf
-    assert "match-clients { any; };" in conf
+    assert 'match-clients { key "spatium-health-1"; !key "spatium-health-2"; 10.0.0.0/8; };' in conf
+    assert 'match-clients { key "spatium-health-2"; !key "spatium-health-1"; any; };' in conf
     assert "view-transfer.key" not in conf
     assert 'allow-transfer { key "spatium-grp"; };' in conf
     assert not (tmp_path / "rendered.new" / "tsig" / "view-transfer.key").exists()

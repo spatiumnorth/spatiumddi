@@ -246,7 +246,9 @@ async def test_randomized_flag_and_polled_freshness(
     ps.dhcp_pull_leases_interval_seconds = 45
     e = await _estate(db_session, "10.1.0.0/24", driver="windows_dhcp")
     rand = "02:bb:cc:dd:ee:01"  # locally-administered bit set
-    await _lease(db_session, e, "10.1.0.5", rand)
+    lease = await _lease(db_session, e, "10.1.0.5", rand)
+    # As a poll stores it: no expiry would make it a reservation (#6155).
+    lease.expires_at = NOW() + timedelta(hours=1)
     await db_session.commit()
     row = (await _by_mac(client, token, [rand]))[rand]
     assert row["randomized"] is True

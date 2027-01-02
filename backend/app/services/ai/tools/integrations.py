@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.auth import User
@@ -41,7 +41,9 @@ from app.models.panos import FirewallObject, PANOSFirewall
 from app.models.proxmox import ProxmoxNode
 from app.models.tailscale import TailscaleTenant
 from app.models.unifi import UnifiController
-from app.services.ai.tools.base import register_tool
+from app.models.vsphere import VSphereTarget
+from app.services.ai.tools.base import register_tool, tool_permission_allows
+from app.services.feature_modules import get_enabled_modules
 from app.services.integration_credentials import credential_status
 from app.services.ipam.integration_space_audit import find_cross_space_adoptions, suspect_to_dict
 from app.services.tailscale.client import is_auth_rejected
@@ -254,6 +256,66 @@ async def list_proxmox_targets(
                 row[opt] = val
         out.append(row)
     return out
+
+
+# ── list_vsphere_targets ──────────────────────────────────────────────
+
+
+class ListVSphereTargetsArgs(BaseModel):
+    search: str | None = _common_target_args()["search"]
+    enabled: bool | None = _common_target_args()["enabled"]
+    limit: int = _common_target_args()["limit"]
+
+
+@register_tool(
+    name="list_vsphere_targets",
+    permission=("read", "vsphere_target"),
+    module="integrations.vsphere",
+    description=(
+        "List configured VMware vCenter targets that SpatiumDDI mirrors "
+        "into IPAM. Each row carries id, name, description, host, enabled "
+        "flag, ipam_space_id, sync_interval_seconds, last_synced_at, "
+        "last_sync_error, vcenter_version and the host / VM counts of the "
+        "last pass. Use for 'which vCenters are configured?' or 'is vSphere "
+        "syncing?'. Passwords never appear."
+    ),
+    args_model=ListVSphereTargetsArgs,
+    category="integrations",
+)
+async def list_vsphere_targets(
+    db: AsyncSession, user: User, args: ListVSphereTargetsArgs
+) -> list[dict[str, Any]]:
+    stmt = select(VSphereTarget)
+    if args.search:
+        like = f"%{args.search.lower()}%"
+        stmt = stmt.where(
+            or_(
+                func.lower(VSphereTarget.name).like(like),
+                func.lower(VSphereTarget.description).like(like),
+                func.lower(VSphereTarget.host).like(like),
+            )
+        )
+    if args.enabled is not None:
+        stmt = stmt.where(VSphereTarget.enabled.is_(args.enabled))
+    stmt = stmt.order_by(VSphereTarget.name.asc()).limit(args.limit)
+    rows = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": str(r.id),
+            "name": r.name,
+            "description": r.description or "",
+            "host": r.host,
+            "enabled": r.enabled,
+            "ipam_space_id": str(r.ipam_space_id),
+            "sync_interval_seconds": r.sync_interval_seconds,
+            "last_synced_at": r.last_synced_at.isoformat() if r.last_synced_at else None,
+            "last_sync_error": r.last_sync_error,
+            "vcenter_version": r.vcenter_version,
+            "host_count": r.host_count,
+            "vm_count": r.vm_count,
+        }
+        for r in rows
+    ]
 
 
 # ── list_tailscale_targets ────────────────────────────────────────────
@@ -687,6 +749,28 @@ def _firewall_owner_match(firewall_id: Any) -> Any:
     )
 
 
+# Vendor -> its owner column, the type its REST router asks for, and its
+# integration module. The two tools below span the three vendors, so their gate
+# takes any one of the types and each vendor's rows are narrowed here.
+_FIREWALL_VENDORS = (
+    (FirewallObject.panos_firewall_id, "panos_firewall", "integrations.paloalto"),
+    (FirewallObject.fortinet_firewall_id, "fortinet_firewall", "integrations.fortinet"),
+    (FirewallObject.meraki_org_id, "meraki_org", "integrations.meraki"),
+)
+
+
+async def _readable_vendor_rows(db: AsyncSession, user: User) -> Any:
+    """A predicate for the FirewallObject rows of the vendors whose type the
+    caller may read and whose integration is switched on."""
+    enabled = await get_enabled_modules(db)
+    owned = [
+        column.isnot(None)
+        for column, rtype, module in _FIREWALL_VENDORS
+        if module in enabled and tool_permission_allows(user, ("read", rtype))
+    ]
+    return or_(*owned) if owned else false()
+
+
 class FindFirewallObjectsArgs(BaseModel):
     firewall_id: str | None = Field(
         default=None,
@@ -727,7 +811,8 @@ _SOURCE_KIND_COL = {
         "IPAM' store. Each row carries source_kind, name, kind (host/network/"
         "range/fqdn/group), value, description, tags, the resolved CIDR, and "
         "whether it links to a live IPAM subnet/address. Use unlinked_only=true "
-        "to surface drift ('firewall objects with no IPAM row'). Read-only."
+        "to surface drift ('firewall objects with no IPAM row'). Covers the "
+        "vendors the caller may read whose integration is on. Read-only."
     ),
     args_model=FindFirewallObjectsArgs,
     category="read",
@@ -738,7 +823,7 @@ async def find_firewall_objects(
 ) -> dict[str, Any]:
     import uuid as _uuid  # noqa: PLC0415
 
-    stmt = select(FirewallObject)
+    stmt = select(FirewallObject).where(await _readable_vendor_rows(db, user))
     if args.firewall_id:
         try:
             stmt = stmt.where(_firewall_owner_match(_uuid.UUID(args.firewall_id)))
@@ -801,7 +886,8 @@ class CountFirewallObjectsArgs(BaseModel):
         "Count mirrored firewall address objects across every vendor (Palo Alto "
         "#605, Fortinet + Meraki #606) grouped by kind, plus the number that "
         "resolve to a CIDR/IP but link no IPAM row (the drift count). Use to "
-        "size the shadow-IPAM set. Read-only."
+        "size the shadow-IPAM set. Counts the vendors the caller may read "
+        "whose integration is on. Read-only."
     ),
     args_model=CountFirewallObjectsArgs,
     category="read",
@@ -819,8 +905,11 @@ async def count_firewall_objects(
         except ValueError:
             return {"total": 0, "by_kind": {}, "unlinked": 0, "error": "invalid firewall_id"}
 
-    kind_stmt = select(FirewallObject.kind, func.count(FirewallObject.id)).group_by(
-        FirewallObject.kind
+    readable = await _readable_vendor_rows(db, user)
+    kind_stmt = (
+        select(FirewallObject.kind, func.count(FirewallObject.id))
+        .where(readable)
+        .group_by(FirewallObject.kind)
     )
     if fw_filter is not None:
         kind_stmt = kind_stmt.where(_firewall_owner_match(fw_filter))
@@ -828,6 +917,7 @@ async def count_firewall_objects(
 
     unlinked_stmt = (
         select(func.count(FirewallObject.id))
+        .where(readable)
         .where(FirewallObject.resolved_cidr.isnot(None))
         .where(FirewallObject.ip_address_id.is_(None))
         .where(FirewallObject.subnet_id.is_(None))
@@ -969,7 +1059,8 @@ class ListFirewallFeedsArgs(BaseModel):
     module="security.firewall_feeds",
     description=(
         "List SpatiumDDI-hosted firewall block-list feeds (#606). A feed-polling "
-        "firewall (FortiGate External Threat Feed, Cisco Security Intelligence) "
+        "firewall (FortiGate External Threat Feed, Cisco Security Intelligence, "
+        "F5 BIG-IP AFM feed list or external data group via ?format=) "
         "subscribes to a feed's token-scoped URL to enforce the block set with no "
         "write credentials held by SpatiumDDI. Each row carries id, name, "
         "description, enabled, kind, poll_count, and last_polled_at/ip so you can "

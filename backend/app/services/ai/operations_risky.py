@@ -75,6 +75,7 @@ from app.services.ai.operations import (
     register,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
+from app.services.lock_order import lock_ipam_restructure
 from app.services.log_stream_forward import prune_filter_ids
 
 logger = structlog.get_logger(__name__)
@@ -177,18 +178,21 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
     (``_purge_leases_for_scope_batch``), its lease mirrors on its subnet, and
     its reservations' mirrors whatever subnet they sit in, as
     ``remove_ipam_for_scope_statics`` finds them by the reservation alone; and
-    for a subnet its every lease mirror (``_revoke_subnet_lease_mirrors``).
-    Their records go with them, so the retraction never sees them, and neither
-    does the preview's count of it (spatiumddi#3536); nor does the stamp of a
-    reverse zone the delete trashes, so the preview's count of that zone's
-    records leaves them out too (spatiumddi#3511)."""
+    for a subnet every lease mirror nothing hangs on
+    (``_revoke_subnet_lease_mirrors``). Their records go with them, so the
+    retraction never sees them, and neither does the preview's count of it
+    (spatiumddi#3536); nor does the stamp of a reverse zone the delete trashes,
+    so the preview's count of that zone's records leaves them out too
+    (spatiumddi#3511)."""
     from app.models.bacnet import BACnetDevice  # noqa: PLC0415
     from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment  # noqa: PLC0415
     from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
     from app.models.dns import DNSRecord  # noqa: PLC0415
     from app.models.ipam import IPAddress, Subnet  # noqa: PLC0415
+    from app.models.lorawan import LoRaWANGateway  # noqa: PLC0415
     from app.models.multicast import MulticastMembership  # noqa: PLC0415
     from app.models.ot import OTDevice  # noqa: PLC0415
+    from app.services.ipam.hung_records import kept_through_trash_clause  # noqa: PLC0415
 
     # Uncorrelated, so Postgres builds each set once per statement and probes
     # it per address (a hashed SubPlan), and costs it that way. A correlated
@@ -197,7 +201,18 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
     # hash memory; the inflated cost also made Postgres JIT-compile the
     # preview's counts.
     mirror = aliased(IPAddress)
-    own_scope = and_(DHCPScope.subnet_id == mirror.subnet_id, DHCPScope.deleted_at.is_(None))
+    # The batch's scopes as one array parameter: a space's worth of them as an
+    # IN list, beside the count's own list of subnets, could pass asyncpg's
+    # bind-parameter limit.
+    scope_ids = _batch_scope_ids(batch)
+    in_batch = any_(literal(scope_ids, ARRAY(PG_UUID(as_uuid=True))))
+    # The batch's scopes only (#7425): without that test this selects the lease
+    # mirrors of the whole installation.
+    own_scope = and_(
+        DHCPScope.id == in_batch,
+        DHCPScope.subnet_id == mirror.subnet_id,
+        DHCPScope.deleted_at.is_(None),
+    )
     lease_mirrors = (
         select(mirror.id)
         .join(DHCPScope, own_scope)
@@ -207,13 +222,9 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
         )
         .where(mirror.auto_from_lease.is_(True))
     )
-    # The batch's scopes as one array parameter: a space's worth of them as an
-    # IN list, beside the count's own list of subnets, could pass asyncpg's
-    # bind-parameter limit.
-    scope_ids = [row.obj.id for row in batch.rows if isinstance(row.obj, DHCPScope)]
     reservations = (
         select(cast(DHCPStaticAssignment.id, String)).where(
-            DHCPStaticAssignment.scope_id == any_(literal(scope_ids, ARRAY(PG_UUID(as_uuid=True))))
+            DHCPStaticAssignment.scope_id == in_batch
         )
         # Trashed reservations too, as ``remove_ipam_for_scope_statics`` reads them.
         .execution_options(include_deleted=True)
@@ -244,10 +255,23 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
                     DICOMApplicationEntity.ip_address_id.is_not(None)
                 )
             ),
+            # ...and a LoRaWAN gateway's (#4747), whose link is nullable the same way.
+            IPAddress.id.not_in(
+                select(LoRaWANGateway.ip_address_id).where(
+                    LoRaWANGateway.ip_address_id.is_not(None)
+                )
+            ),
         ),
     ]
     if isinstance(root, Subnet):
-        torn.insert(0, and_(IPAddress.subnet_id == root.id, IPAddress.auto_from_lease.is_(True)))
+        torn.insert(
+            0,
+            and_(
+                IPAddress.subnet_id == root.id,
+                IPAddress.auto_from_lease.is_(True),
+                not_(kept_through_trash_clause()),
+            ),
+        )
     return or_(*torn)
 
 
@@ -369,14 +393,26 @@ async def _purge_leases_for_scope_batch(
     rather than hold them through it, and one pass keeps the locks in id order.
     """
     from app.models.dhcp import DHCPScope  # noqa: PLC0415
+    from app.models.ipam import Subnet  # noqa: PLC0415
     from app.services.dhcp.static_ipam import remove_ipam_for_scope_statics  # noqa: PLC0415
 
+    # #6488 — a subnet going with this delete publishes nothing again.
+    subnets_going = {row.obj.id for row in batch.rows if isinstance(row.obj, Subnet)}
+    # #6079 — every scope going with this delete: their reservations take no
+    # address over from one another.
+    going = _batch_scope_ids(batch)
     for row in batch.rows:
         if isinstance(row.obj, DHCPScope):
             # A reservation's address an E911 binding names stays while its
             # scope is in the Trash (#4286); the restore finds it where it was.
             await remove_ipam_for_scope_statics(
-                db, row.obj.id, touched_subnets=touched_subnets, keep_bound=True, user=user
+                db,
+                row.obj.id,
+                touched_subnets=touched_subnets,
+                keep_bound=True,
+                user=user,
+                removing_scopes=going,
+                give_back=row.obj.subnet_id not in subnets_going,
             )
 
 
@@ -462,7 +498,7 @@ async def _preview_delete_subnet(
     if subnet is None:
         return PreviewResult(ok=False, detail="Subnet not found")
     # Per-row API-token binding — mirrors the inline handler.
-    _enforce_subnet_token_scope(user, args.subnet_id)
+    _enforce_subnet_token_scope(user, args.subnet_id, "delete")
 
     if args.permanent:
         from app.services.e911.delete_guard import (  # noqa: PLC0415
@@ -524,18 +560,23 @@ async def _apply_delete_subnet(
         _update_block_utilization,
     )
     from app.drivers.dhcp import is_agentless
-    from app.models.dhcp import DHCPConfigOp, DHCPScope, DHCPServer
+    from app.models.dhcp import DHCPScope, DHCPServer
     from app.models.ipam import Subnet
-    from app.services.dhcp.config_bundle import build_config_bundle
     from app.services.dhcp.lease_cleanup import delete_leases_for_scope
     from app.services.dhcp.windows_writethrough import push_scope_delete
     from app.services.dns.record_ops import retract_trashed_subnet_records
+    from app.services.lock_order import lock_subnet_allocation
     from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 
-    subnet = await db.get(Subnet, args.subnet_id)
-    if subnet is None:
+    # #6396, #6448 — before the subnet and what is under it are read. A DHCP
+    # import into the space, and address writes in it, finish first.
+    await lock_ipam_restructure(db, subnet_ids=[args.subnet_id])
+    # #6334: after the gates above.
+    await lock_subnet_allocation(db, args.subnet_id)
+    subnet = await db.get(Subnet, args.subnet_id, populate_existing=True)
+    if subnet is None or subnet.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
-    _enforce_subnet_token_scope(user, args.subnet_id)
+    _enforce_subnet_token_scope(user, args.subnet_id, "delete")
 
     if not args.permanent:
         # #3744: no lease row, mirror or DDNS record of the scopes' leases is
@@ -641,9 +682,8 @@ async def _apply_delete_subnet(
         .scalars()
         .all()
     )
-    for tsc in trashed_scopes:
-        db.add(_audit(user, "delete", "dhcp_scope", str(tsc.id), tsc.name))
     agent_servers_to_refresh: dict[uuid.UUID, DHCPServer] = {}
+    dhcp_wake_group_ids: set[UUID] = set()  # groups serving the scopes this delete removes
     # Recounted with the block below, never per scope: a recount holds its
     # locks to commit, through the next scope's push (#3354).
     touched: set[UUID] = set()
@@ -659,6 +699,53 @@ async def _apply_delete_subnet(
         # batches (each holding a scope ``FOR KEY SHARE``) would otherwise starve.
         await lock_scope_gates(db, [s.id for s in scope_rows], exclusive=True)
         await lock_lease_rows(db, DHCPLease.scope_id.in_([s.id for s in scope_rows]))
+    # #5370: then every address row the cascade deletes, then the zones, BEFORE
+    # the first audit row is staged. Staging one makes the next flush take the
+    # audit-chain lock, and the cascade's ``DELETE FROM ip_address`` after it
+    # waits for a row a concurrent Sync DNS Apply holds while it waits for that
+    # lock at its commit: 40P01. Steps 2 and 3 of ``app.services.lock_order``.
+    from app.models.ipam import IPAddress  # noqa: PLC0415
+    from app.services.lock_order import (  # noqa: PLC0415
+        lock_address_rows,
+        lock_zones_for_subnets,
+    )
+
+    await lock_address_rows(
+        db,
+        (
+            await db.execute(
+                select(IPAddress.id)
+                .where(IPAddress.subnet_id == args.subnet_id)
+                .execution_options(include_deleted=True)
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    await lock_zones_for_subnets(db, [args.subnet_id])
+    for tsc in trashed_scopes:
+        db.add(_audit(user, "delete", "dhcp_scope", str(tsc.id), tsc.name))
+    # The live scopes go the same way (FK cascade), and so do their pools,
+    # reservations and leases: one row each, naming the subnet and what went
+    # with the scope, counted before the teardown below (#5614, non-negotiable #4).
+    scope_cleanup = await _scope_delete_audit_detail(db, [s.id for s in scope_rows])
+    for scope in scope_rows:
+        db.add(
+            _audit(
+                user,
+                "delete",
+                "dhcp_scope",
+                str(scope.id),
+                scope.name,
+                old_value={
+                    "name": scope.name,
+                    "subnet_id": str(subnet.id),
+                    "subnet": f"{subnet.network} ({subnet.name})",
+                    "group_id": str(scope.group_id),
+                    **scope_cleanup[scope.id],
+                },
+            )
+        )
     for scope in scope_rows:
         await push_scope_delete(db, scope)
         # Leases have a nullable ON DELETE SET NULL backlink to the scope, so the
@@ -675,6 +762,7 @@ async def _apply_delete_subnet(
             .scalars()
             .all()
         )
+        dhcp_wake_group_ids.add(scope.group_id)
         for srv in group_servers:
             if not is_agentless(srv.driver):
                 agent_servers_to_refresh[srv.id] = srv
@@ -695,7 +783,11 @@ async def _apply_delete_subnet(
     # a sibling that still lives in it, else deleted the way the zone-delete
     # operation does it (agentless servers told, queued ops swept, records
     # deleted set-based, the group woken) instead of a bare row DELETE.
-    from app.core.agent_wake import collect_wake, dns_group_channel  # noqa: PLC0415
+    from app.core.agent_wake import (  # noqa: PLC0415
+        collect_wake,
+        dhcp_group_channel,
+        dns_group_channel,
+    )
     from app.services.dns.reverse_zone import retire_auto_reverse_zones  # noqa: PLC0415
 
     _retired, _relinked, zone_wake_group_ids = await retire_auto_reverse_zones(db, subnet)
@@ -716,31 +808,16 @@ async def _apply_delete_subnet(
     await recount_subnets_and_blocks(db, touched)
     await _update_block_utilization(db, block_id)
 
-    for server in agent_servers_to_refresh.values():
-        bundle = await build_config_bundle(db, server)
-        server.config_etag = bundle.etag
-        existing = (
-            await db.execute(
-                select(DHCPConfigOp).where(
-                    DHCPConfigOp.server_id == server.id,
-                    DHCPConfigOp.op_type == "apply_config",
-                    DHCPConfigOp.status == "pending",
-                )
-            )
-        ).scalar_one_or_none()
-        if existing is None:
-            db.add(
-                DHCPConfigOp(
-                    server_id=server.id,
-                    op_type="apply_config",
-                    payload={"etag": bundle.etag},
-                    status="pending",
-                )
-            )
+    # No ``apply_config`` op here (#5627). The scopes' removal already shifts the
+    # bundle ETag, so the agents' long-poll answers on the group wake or its poll
+    # tick; an op on top only held that long-poll open until the agent's next
+    # periodic report acked it, re-applying the unchanged config every second.
 
     await db.commit()
     for gid in dns_wake_group_ids:
         collect_wake(dns_group_channel(gid))
+    for gid in dhcp_wake_group_ids:
+        collect_wake(dhcp_group_channel(gid))
     return {"subnet_id": str(args.subnet_id), "mode": "delete"}
 
 
@@ -842,8 +919,12 @@ async def _apply_delete_block(
     from app.models.ipam import IPBlock
     from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 
-    block = await db.get(IPBlock, args.block_id)
-    if block is None:
+    # #6383, #6312 — a create or an import under the block holds the space's
+    # write lock to its commit: read the block and what is under it only once it
+    # has, or what it adds is left live under a block in the Trash.
+    await lock_ipam_restructure(db, block_ids=[args.block_id], write_lock=True)
+    block = await db.get(IPBlock, args.block_id, populate_existing=True)
+    if block is None or block.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP block not found")
 
     if args.permanent:
@@ -867,6 +948,8 @@ async def _apply_delete_block(
         return {"block_id": str(args.block_id), "mode": "delete"}
 
     from app.core.agent_wake import collect_wake  # noqa: PLC0415
+    from app.models.ipam import Subnet  # noqa: PLC0415
+    from app.services.lock_order import lock_subnet_allocation  # noqa: PLC0415
 
     batch = await collect_soft_delete_batch(db, block)
     # A block cascade reaches DHCP scopes (via its subnets), so it owes the same
@@ -877,6 +960,8 @@ async def _apply_delete_block(
         retire_auto_reverse_zones_for_batch,
     )
 
+    # #6334: bulk allocates in the block's subnets commit first. Before any row lock.
+    await lock_subnet_allocation(db, *(r.obj.id for r in batch.rows if isinstance(r.obj, Subnet)))
     await _gate_batch_scopes(db, batch)  # #3748: before any row lock
     await _lock_scope_batch_rows(db, batch)  # #3617
     zone_wake_group_ids = await retire_auto_reverse_zones_for_batch(db, batch)
@@ -979,6 +1064,52 @@ async def _space_not_empty_detail(db: AsyncSession, space_id: UUID, name: str) -
     )
 
 
+# Rows outside the space's subtree that hold it through a RESTRICT foreign key and are
+# not a kind the Trash takes (#5817): (module, class, space column, label).
+_SPACE_HOLDERS: tuple[tuple[str, str, str, str], ...] = (
+    ("multicast", "MulticastGroup", "space_id", "multicast group"),
+    ("network", "NetworkDevice", "ip_space_id", "network device"),
+    ("vsphere", "VSphereTarget", "ipam_space_id", "vSphere endpoint"),
+    ("cloud", "CloudEndpoint", "ipam_space_id", "cloud endpoint"),
+    ("docker", "DockerHost", "ipam_space_id", "Docker host"),
+    ("fortinet", "FortinetFirewall", "ipam_space_id", "FortiGate firewall"),
+    ("kubernetes", "KubernetesCluster", "ipam_space_id", "Kubernetes cluster"),
+    ("meraki", "MerakiOrg", "ipam_space_id", "Meraki organization"),
+    ("netbird", "NetbirdInstance", "ipam_space_id", "NetBird instance"),
+    ("opnsense", "OPNsenseRouter", "ipam_space_id", "OPNsense router"),
+    ("panos", "PANOSFirewall", "ipam_space_id", "PAN-OS firewall"),
+    ("proxmox", "ProxmoxNode", "ipam_space_id", "Proxmox node"),
+    ("tailscale", "TailscaleTenant", "ipam_space_id", "Tailscale tenant"),
+    ("unifi", "UnifiController", "ipam_space_id", "UniFi controller"),
+)
+
+
+async def _space_holders_detail(db: AsyncSession, space_id: UUID, name: str) -> str | None:
+    """Refusal text when something the Trash does not take still holds the space (#5817).
+
+    The space's soft-delete batch leaves these rows live, and their RESTRICT foreign key
+    then blocks the purge for good while the delete promised one. Refuse the delete instead.
+    """
+    import importlib
+
+    parts: list[str] = []
+    for module, cls, column, label in _SPACE_HOLDERS:
+        model = getattr(importlib.import_module(f"app.models.{module}"), cls)
+        count = (
+            await db.execute(
+                select(func.count()).select_from(model).where(getattr(model, column) == space_id)
+            )
+        ).scalar_one()
+        if count:
+            parts.append(f"{count} {label}{'' if count == 1 else 's'}")
+    if not parts:
+        return None
+    return (
+        f"IP space {name!r} is still used by {', '.join(parts)}. "
+        "Delete them or move them to another IP space before deleting the space."
+    )
+
+
 async def _preview_delete_space(
     db: AsyncSession, user: User, args: DeleteSpaceArgs
 ) -> PreviewResult:
@@ -990,6 +1121,8 @@ async def _preview_delete_space(
 
     if args.permanent:
         detail = await _space_not_empty_detail(db, args.space_id, space.name)
+        if detail is None:
+            detail = await _space_holders_detail(db, args.space_id, space.name)  # #5817
         if detail is not None:
             return PreviewResult(ok=False, detail=detail)
         return PreviewResult(
@@ -997,6 +1130,10 @@ async def _preview_delete_space(
             detail="ready",
             preview_text=f"Permanently delete empty IP space `{space.name}`",
         )
+
+    held = await _space_holders_detail(db, args.space_id, space.name)  # #5817
+    if held is not None:
+        return PreviewResult(ok=False, detail=held)
 
     # #3a: embed the current cascade counts so the approve-time drift check
     # catches new blocks / subnets / scopes added since the request.
@@ -1019,13 +1156,17 @@ async def _apply_delete_space(
     from app.models.ipam import IPSpace
     from app.services.soft_delete import apply_soft_delete, collect_soft_delete_batch
 
-    space = await db.get(IPSpace, args.space_id)
-    if space is None:
+    await lock_ipam_restructure(db, space_ids=[args.space_id], write_lock=True)  # #6383
+    space = await db.get(IPSpace, args.space_id, populate_existing=True)
+    if space is None or space.deleted_at is not None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP space not found")
 
     if args.permanent:
         ensure_superadmin_step(user, "A permanent space delete")
         detail = await _space_not_empty_detail(db, args.space_id, space.name)
+        if detail is None:
+            # The RESTRICT foreign key would otherwise surface as a 500 (#5817).
+            detail = await _space_holders_detail(db, args.space_id, space.name)
         if detail is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
 
@@ -1043,7 +1184,13 @@ async def _apply_delete_space(
         await db.commit()
         return {"space_id": str(args.space_id), "mode": "delete"}
 
+    held = await _space_holders_detail(db, args.space_id, space.name)  # #5817
+    if held is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=held)
+
     from app.core.agent_wake import collect_wake  # noqa: PLC0415
+    from app.models.ipam import Subnet  # noqa: PLC0415
+    from app.services.lock_order import lock_subnet_allocation  # noqa: PLC0415
 
     batch = await collect_soft_delete_batch(db, space)
     # A space cascade reaches DHCP scopes (via its subnets), so it owes the same
@@ -1054,6 +1201,8 @@ async def _apply_delete_space(
         retire_auto_reverse_zones_for_batch,
     )
 
+    # #6334: bulk allocates in the space's subnets commit first. Before any row lock.
+    await lock_subnet_allocation(db, *(r.obj.id for r in batch.rows if isinstance(r.obj, Subnet)))
     await _gate_batch_scopes(db, batch)  # #3748: before any row lock
     await _lock_scope_batch_rows(db, batch)  # #3617
     zone_wake_group_ids = await retire_auto_reverse_zones_for_batch(db, batch)
@@ -1105,6 +1254,34 @@ register(_OP_DELETE_SPACE)
 
 
 # ── delete_zone ────────────────────────────────────────────────────────────
+
+
+async def _zone_owned_rows_text(db: AsyncSession, zone_id: UUID) -> str:
+    """What a zone's permanent delete removes besides its records (#5652).
+
+    The update ACL entries, DNS pools, DNSSEC keys and ACME DNS-01 accounts
+    all go through ON DELETE CASCADE and none of them can be trashed, so the
+    approver is told how many, as the Trash dialog names them.
+    """
+    from app.models.acme import ACMEAccount  # noqa: PLC0415
+    from app.models.dns import DNSKey, DNSPool, DNSZoneUpdateAcl  # noqa: PLC0415
+
+    counts: list[int] = []
+    for model in (DNSZoneUpdateAcl, DNSPool, DNSKey, ACMEAccount):
+        counts.append(
+            (
+                await db.execute(
+                    select(func.count(model.id))
+                    .where(model.zone_id == zone_id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+        )
+    acl, pools, keys, acme = counts
+    return (
+        f"; also removes {acl} dynamic update ACL entr{'y' if acl == 1 else 'ies'},"
+        f" {pools} DNS pool(s), {keys} DNSSEC key(s) and {acme} ACME DNS-01 account(s)"
+    )
 
 
 class DeleteZoneArgs(BaseModel):
@@ -1159,6 +1336,7 @@ async def _preview_delete_zone(db: AsyncSession, user: User, args: DeleteZoneArg
         in_trash = f" ({trashed_count} of them in the Trash)" if trashed_count else ""
         suffix = (
             f" — cascades {rec_count} DNS record(s){in_trash}"
+            f"{await _zone_owned_rows_text(db, args.zone_id)}"
             " (pushes a remove-zone write-through to agentless servers first)"
         )
     else:
@@ -1344,6 +1522,7 @@ async def _preview_delete_scope(
 ) -> PreviewResult:
     from app.api.v1.dhcp.phone_profiles import refuse_scope_removal_orphaning_classes
     from app.models.dhcp import DHCPLease, DHCPScope
+    from app.services.dhcp.static_ipam import scope_alias_count  # noqa: PLC0415
 
     scope = await db.get(DHCPScope, args.scope_id)
     if scope is None:
@@ -1362,13 +1541,25 @@ async def _preview_delete_scope(
     # Dynamic leases aren't in the soft-delete batch (they're server-owned), but
     # scope deletion now clears them too (#623) — surface the count so the
     # preview / approval doesn't under-report the blast radius.
+    # Per address: an HA pair reports each lease once per member (#6889).
     lease_count = (
         await db.execute(
-            select(func.count()).select_from(DHCPLease).where(DHCPLease.scope_id == scope.id)
+            select(func.count(func.distinct(DHCPLease.ip_address))).where(
+                DHCPLease.scope_id == scope.id
+            )
         )
     ).scalar_one()
     if lease_count:
         cascade += f" + {lease_count} dynamic lease" + ("s" if lease_count != 1 else "")
+    # #6135 — the aliases of the reserved addresses: a soft delete keeps them,
+    # a permanent one takes them with the address.
+    alias_count = await scope_alias_count(db, [scope.id])
+    if alias_count:
+        noun = "DNS alias" if alias_count == 1 else "DNS aliases"
+        if args.permanent:
+            cascade += f" + {alias_count} {noun} of reserved addresses, deleted for good"
+        else:
+            cascade += f" ({alias_count} {noun} of reserved addresses kept until the Trash purge)"
     if args.permanent:
         suffix = (
             f" — {cascade} (unrecoverable; pushes a remove-scope write-through "
@@ -1461,6 +1652,31 @@ async def _lease_teardown_counts(
     for sid in scope_ids:
         leases, mirrors = await scope_lease_counts(db, sid)
         out[sid] = {"leases_removed": leases, "lease_mirrors_removed": mirrors}
+    return out
+
+
+async def _scope_delete_audit_detail(
+    db: AsyncSession, scope_ids: list[UUID]
+) -> dict[UUID, dict[str, int]]:
+    """Per live scope a permanent subnet delete removes, the pools, reservations,
+    leases and lease mirrors that go with it, for its audit row (#5614)."""
+    from app.models.dhcp import DHCPPool, DHCPStaticAssignment  # noqa: PLC0415
+
+    out = await _lease_teardown_counts(db, scope_ids)
+    for sid in scope_ids:
+        pools = (
+            await db.execute(
+                select(func.count()).select_from(DHCPPool).where(DHCPPool.scope_id == sid)
+            )
+        ).scalar_one()
+        statics = (
+            await db.execute(
+                select(func.count())
+                .select_from(DHCPStaticAssignment)
+                .where(DHCPStaticAssignment.scope_id == sid)
+            )
+        ).scalar_one()
+        out[sid] = {**out[sid], "pools_removed": pools, "reservations_removed": statics}
     return out
 
 
@@ -1593,9 +1809,10 @@ async def _apply_delete_scope(
     # (#3354).
     touched: set[UUID] = set()
     if args.permanent:
-        leases_removed, lease_mirrors = await delete_leases_for_scope(
-            db, scope.id, touched_subnets=touched
-        )
+        # Counted first, as addresses: the teardown answers in rows, one per
+        # HA peer (#7248).
+        leases_removed, _ = await scope_lease_counts(db, scope.id)
+        _, lease_mirrors = await delete_leases_for_scope(db, scope.id, touched_subnets=touched)
     else:
         leases_removed, lease_mirrors = await scope_lease_counts(db, scope.id)
     # A soft delete keeps a mirror an E911 binding names (#4286): the scope sits
@@ -1638,7 +1855,13 @@ async def _apply_delete_scope(
         resource_type="dhcp_scope",
         resource_id=str(scope.id),
         resource_display=str(scope.id),
-        old_value=cleanup_audit,
+        # The two ids tell a lease pull already under way that the scope went
+        # (``pull_leases._scope_removed_since``).
+        old_value={
+            "group_id": str(scope.group_id),
+            "subnet_id": str(scope.subnet_id),
+            **cleanup_audit,
+        },
     )
     await db.delete(scope)
     await recount_subnets_and_blocks(db, touched)
@@ -1718,14 +1941,30 @@ async def _preview_delete_group(
     if live:
         return PreviewResult(ok=False, detail=_group_holds_scopes(g.name, live))
     if in_trash:
-        return PreviewResult(
-            ok=True,
-            detail="ready",
-            preview_text=(
-                f"Delete DHCP server group `{g.name}` and, for good, its "
-                f"{in_trash} scope(s) in Trash with their pools and reservations"
-            ),
+        from app.models.dhcp import DHCPScope  # noqa: PLC0415
+        from app.services.dhcp.static_ipam import scope_alias_count  # noqa: PLC0415
+
+        text = (
+            f"Delete DHCP server group `{g.name}` and, for good, its "
+            f"{in_trash} scope(s) in Trash with their pools and reservations"
         )
+        scope_ids = (
+            (
+                await db.execute(
+                    select(DHCPScope.id)
+                    .where(DHCPScope.group_id == args.group_id)
+                    .execution_options(include_deleted=True)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        # #6135 — the addresses those reservations kept go with their aliases.
+        alias_count = await scope_alias_count(db, list(scope_ids))
+        if alias_count:
+            noun = "DNS alias" if alias_count == 1 else "DNS aliases"
+            text += f", and {alias_count} {noun} of their reserved addresses"
+        return PreviewResult(ok=True, detail="ready", preview_text=text)
     return PreviewResult(
         ok=True, detail="ready", preview_text=f"Delete empty DHCP server group `{g.name}`"
     )
@@ -2145,7 +2384,13 @@ def _purge_trashed_preview(trash_type: str) -> Any:
                     .execution_options(include_deleted=True)
                 )
             ).scalar_one()
-            text += f"; cascades {pool_count} DHCP pool(s) + {static_count} reservation(s)"
+            text += (
+                f"; cascades {pool_count} DHCP pool(s) + {static_count} reservation(s)"
+                "; also deletes the addresses those reservations kept through the Trash, with"
+                " their DNS aliases and published DNS records, OT devices, BACnet/IP devices"
+                " and multicast memberships (DICOM AEs are unlinked), and is refused while an"
+                " E911 location binding names one"
+            )
         elif trash_type == "dns_zone":
             # A zone's purge takes its records, the trashed ones included.
             from app.models.dns import DNSRecord  # noqa: PLC0415
@@ -2158,6 +2403,7 @@ def _purge_trashed_preview(trash_type: str) -> Any:
                 )
             ).scalar_one()
             text += f"; cascades {record_count} DNS record(s)"
+            text += await _zone_owned_rows_text(db, target.id)
         return PreviewResult(ok=True, detail="ready", preview_text=text + "; it cannot be restored")
 
     return _preview
@@ -2198,6 +2444,110 @@ for _trash_type, _op_name in PURGE_TRASHED_OPERATIONS.items():
     )
 
 
+# ── bulk_delete_addresses (#717) ───────────────────────────────────────────
+
+
+class BulkDeleteAddressesArgs(BaseModel):
+    ip_ids: list[UUID]
+    permanent: bool = False
+
+
+async def _eligible_bulk_delete_rows(
+    db: AsyncSession, args: BulkDeleteAddressesArgs
+) -> tuple[list[Any], int]:
+    """The rows a bulk delete would act on, and how many ids matched no live row.
+
+    Only what is true of the row itself (not what the caller may do to it): a
+    system row, a DHCP lease mirror and, for a soft delete, an orphan are left
+    alone by the delete, so they are left out here too. The per-caller checks
+    stay in the apply, where they skip a row with a reason.
+    """
+    from app.models.ipam import IPAddress  # noqa: PLC0415
+    from app.services.ipam.live_address import live_subnet_clause  # noqa: PLC0415
+
+    ids = set(args.ip_ids)
+    rows = list(
+        (await db.execute(select(IPAddress).where(IPAddress.id.in_(ids), live_subnet_clause())))
+        .scalars()
+        .all()
+    )
+    eligible = [
+        ip
+        for ip in rows
+        if ip.status not in ("network", "broadcast")
+        and not ip.auto_from_lease
+        and (args.permanent or ip.status != "orphan")
+    ]
+    return eligible, len(ids) - len(rows)
+
+
+async def _preview_bulk_delete_addresses(
+    db: AsyncSession, user: User, args: BulkDeleteAddressesArgs
+) -> PreviewResult:
+    import hashlib  # noqa: PLC0415
+
+    if not args.ip_ids:
+        return PreviewResult(ok=False, detail="ip_ids must not be empty")
+    eligible, missing = await _eligible_bulk_delete_rows(db, args)
+    if not eligible:
+        return PreviewResult(ok=False, detail="None of the selected addresses can be deleted")
+    # The digest is what makes an approval of a stale list refuse: it covers
+    # every eligible row's id, status and subnet, so an address that was
+    # deleted, moved or changed since the request was filed changes the text,
+    # and the approve spine's scope-drift guard answers 409 instead of deleting
+    # a set nobody reviewed.
+    digest = hashlib.sha256(
+        "\n".join(sorted(f"{ip.id}:{ip.status}:{ip.subnet_id}" for ip in eligible)).encode()
+    ).hexdigest()[:12]
+    mode = "Permanently delete" if args.permanent else "Soft-delete (orphan)"
+    subnets = len({ip.subnet_id for ip in eligible})
+    parts = [f"{mode} {len(eligible)} IP address(es) in {subnets} subnet(s)"]
+    skipped = len(set(args.ip_ids)) - len(eligible) - missing
+    if skipped:
+        parts.append(f"{skipped} system / lease / orphan row(s) will be skipped")
+    if missing:
+        parts.append(f"{missing} id(s) not found")
+    parts.append(f"list {digest}")
+    return PreviewResult(ok=True, detail="ready", preview_text="; ".join(parts))
+
+
+async def _apply_bulk_delete_addresses(
+    db: AsyncSession, user: User, args: BulkDeleteAddressesArgs
+) -> dict[str, Any]:
+    """The handler body of ``POST /ipam/addresses/bulk-delete``, replayed.
+
+    Run under the approver's identity: the per-row delete grants it applies are
+    the approver's, so a row the approver may not delete is skipped with its
+    reason, and a row that vanished since the request is reported in
+    ``not_found``. The per-item outcome is the result stored on the request.
+    """
+    from app.api.v1.ipam.router import (  # noqa: PLC0415
+        IPAddressBulkDeleteRequest,
+        _bulk_delete_addresses_impl,
+    )
+
+    res = await _bulk_delete_addresses_impl(
+        db, user, IPAddressBulkDeleteRequest(ip_ids=args.ip_ids, permanent=args.permanent)
+    )
+    return res.model_dump(mode="json")
+
+
+_OP_BULK_DELETE_ADDRESSES = Operation(
+    name="bulk_delete_addresses",
+    description=(
+        "Delete several IP addresses at once (soft-delete to orphan, or permanent). "
+        "Gated by a bulk_delete:ip_address approval policy, which can carry a row-count threshold."
+    ),
+    args_model=BulkDeleteAddressesArgs,
+    preview=_preview_bulk_delete_addresses,
+    apply=_apply_bulk_delete_addresses,
+    category="ipam",
+    required_permission=("delete", "ip_address"),
+    approval_key=("bulk_delete", "ip_address"),
+)
+register(_OP_BULK_DELETE_ADDRESSES)
+
+
 # Registry-completeness anchor for the startup assertion (sibling slice):
 # every operation name the seeded policies reference must exist here.
 RISKY_OPERATION_NAMES: frozenset[str] = frozenset(
@@ -2209,6 +2559,7 @@ RISKY_OPERATION_NAMES: frozenset[str] = frozenset(
         "delete_scope",
         "delete_group",
         "create_network_block",
+        "bulk_delete_addresses",
         *PURGE_TRASHED_OPERATIONS.values(),
     }
 )

@@ -47,6 +47,12 @@ export type HeaderMenuItem = {
   disabled?: boolean;
   /** Tooltip — carries the *reason* when disabled. */
   title?: string;
+  /**
+   * A line under the label, linked to the item with `aria-describedby`. Use
+   * it for the reason a disabled item is disabled: a `title` is a hover
+   * affordance a keyboard or touch user never sees (#4250).
+   */
+  description?: string;
   /** Renders in the destructive palette and, by convention, sits last. */
   destructive?: boolean;
   /** Draws a divider ABOVE this item. */
@@ -156,6 +162,15 @@ export function HeaderMenu({
     }
   };
 
+  // With everything in it off the menu cannot be opened, so the trigger says
+  // why, in the items' own words (#6806).
+  const allOffReasons =
+    enabled.length === 0
+      ? [...new Set(items.map((it) => it.title ?? it.description))]
+          .filter(Boolean)
+          .join("\n")
+      : "";
+
   // A menu with nothing in it is not a disabled menu, it is not a menu —
   // a forward zone has no Import / Export / Sync at all, and rendering a
   // trigger that opens an empty panel is worse than the row it replaced.
@@ -166,7 +181,7 @@ export function HeaderMenu({
       <HeaderButton
         ref={triggerRef}
         icon={Icon}
-        title={title}
+        title={allOffReasons || title}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
@@ -207,6 +222,9 @@ export function HeaderMenu({
                 aria-checked={it.checked}
                 title={it.title}
                 disabled={it.disabled}
+                aria-describedby={
+                  it.description ? `${menuId}-${it.key}-desc` : undefined
+                }
                 onClick={() => {
                   if (it.checked === undefined) {
                     // Hand focus back to the trigger BEFORE the item runs, so
@@ -239,7 +257,17 @@ export function HeaderMenu({
                     {it.checked ? "✓" : ""}
                   </span>
                 )}
-                <span className="min-w-0">{it.label}</span>
+                <span className="min-w-0">
+                  {it.label}
+                  {it.description && (
+                    <span
+                      id={`${menuId}-${it.key}-desc`}
+                      className="block text-[11px] font-normal text-muted-foreground"
+                    >
+                      {it.description}
+                    </span>
+                  )}
+                </span>
               </button>
             </div>
           ))}

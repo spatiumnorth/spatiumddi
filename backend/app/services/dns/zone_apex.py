@@ -63,7 +63,8 @@ class ServedApex:
     # with no A/AAAA record, passed over for the placeholder (#3670).
     unaddressed_primary_ns: str | None = None
     # The agent's ``unaddressed_ns`` note: declared apex NS inside the zone, other
-    # than the placeholder, with no A/AAAA record (BIND will not load the zone).
+    # than the placeholder, that BIND finds no address for in it
+    # (:func:`ns_target_has_address`), so it will not load the zone.
     unaddressed_ns: tuple[str, ...] = ()
 
     @property
@@ -115,6 +116,42 @@ def _labels_are_host_names(origin: str) -> bool:
     return not body or all(_HOST_LABEL_RE.match(label) for label in body.split("."))
 
 
+def ns_target_has_address(target: str, origin: str, owners: dict[str, set[str]]) -> bool:
+    """True when BIND accepts ``target``, a name inside zone ``origin``, as a
+    name server at the zone's apex (#6242).
+
+    ``owners`` maps each lowercase absolute owner name of the zone to the types
+    it holds. This is the check named makes when it loads a zone and before it
+    takes an update (BIND 9.20), where ``check-integrity no`` does not turn it
+    off: a name below a DNAME is refused; a name at or below a delegation is
+    accepted (the address is the child's business); a CNAME is refused; a name
+    that exists must hold an A or AAAA itself; one that does not takes the
+    wildcard of its closest existing ancestor. The agent's copy is
+    ``_ns_target_has_address`` in ``drivers/bind9.py``.
+    """
+    target, origin = target.lower(), origin.lower()
+    labels = target.removesuffix("." + origin).split(".") if target != origin else []
+    # The ancestors of ``target`` inside the zone, the apex first.
+    ancestors = [".".join([*labels[i:], origin]) for i in range(len(labels), 0, -1)]
+    for name in ancestors:
+        types = owners.get(name, set())
+        if "NS" in types and name != origin:
+            return True
+        if "DNAME" in types:
+            return False
+    types = owners.get(target, set())
+    if target != origin and "NS" in types:
+        return True
+
+    def _exists(name: str) -> bool:
+        return name in owners or any(o.endswith("." + name) for o in owners)
+
+    if not _exists(target):
+        closest = next((n for n in reversed(ancestors) if _exists(n)), origin)
+        types = owners.get(f"*.{closest}", set())
+    return "CNAME" not in types and bool(types & {"A", "AAAA"})
+
+
 def compute_served_apex(
     zone_name: str,
     primary_ns: str | None,
@@ -132,9 +169,11 @@ def compute_served_apex(
 
     addressed: set[str] = set()
     declared_ns: list[str] = []
+    owners: dict[str, set[str]] = {}
     for name, rtype_raw, value in records:
         rtype = str(rtype_raw or "").upper()
         owner = _zone_file_name(str(name or ""), origin)
+        owners.setdefault(owner.lower(), set()).add(rtype)
         if rtype in ("A", "AAAA"):
             addressed.add(owner.lower())
         elif rtype == "NS" and owner.lower() == origin.lower():
@@ -176,7 +215,9 @@ def compute_served_apex(
     unaddressed_ns = tuple(
         n
         for n in declared_ns
-        if _inside(n, origin) and n.lower() not in addressed and n.lower() != placeholder.lower()
+        if _inside(n, origin)
+        and n.lower() != placeholder.lower()
+        and not ns_target_has_address(n, origin, owners)
     )
     mname = primary or (declared_ns[0] if declared_ns else placeholder)
     rname = admin or rname_fallback
@@ -275,6 +316,51 @@ def _address_candidates(zone: DNSZone) -> set[str]:
     return out
 
 
+def stored_spellings(name: str, origin: str) -> set[str]:
+    """The lowercase ways owner ``name`` of zone ``origin`` may be stored in
+    ``DNSRecord.name``: relative or absolute."""
+    name, origin = name.lower(), origin.lower()
+    if name == origin:
+        return {name, "@", ""}
+    return {name, name[: -(len(origin) + 1)]}
+
+
+def _ns_target_names(origin: str, target: str) -> tuple[set[str], set[str]]:
+    """What :func:`ns_target_has_address` reads for ``target``, as stored owner
+    names: the rows to match exactly (the name itself, its ancestors for a
+    delegation or a DNAME, their wildcards), and the names whose subdomains
+    matter (one of them makes a name exist that holds nothing itself)."""
+    exact: set[str] = set()
+    below: set[str] = set()
+    name = target
+    while True:
+        exact |= stored_spellings(name, origin)
+        if _inside(f"*.{name}", origin):
+            exact |= stored_spellings(f"*.{name}", origin)
+        if name == origin:
+            return exact, below
+        below.add(name)
+        below.add(name[: -(len(origin) + 1)])
+        name = name.split(".", 1)[1]
+
+
+def _ns_targets(zone: DNSZone, rows: list[Any]) -> list[str]:
+    """The declared apex NS of ``zone`` that lie inside it, lowercase absolute."""
+    origin = _fqdn(zone).lower()
+    apex = stored_spellings(origin, origin)
+    targets = (
+        _zone_file_name(r.value, origin).lower()
+        for r in rows
+        if r.record_type.upper() == "NS" and r.name.lower() in apex
+    )
+    return list(dict.fromkeys(t for t in targets if _inside(t, origin)))
+
+
+def _fqdn(zone: DNSZone) -> str:
+    raw = str(zone.name or "")
+    return raw if raw.endswith(".") else raw + "."
+
+
 def _worst(apexes: list[ServedApex]) -> ServedApex:
     for a in apexes:
         if a.placeholder_glue:
@@ -296,8 +382,9 @@ async def served_apex_for_zones(
     every live record, ingest mirrors included (#2850), in the bundle's order,
     split per view by the bundle's own ``views_rendering_zone`` /
     ``records_for_view``. Only the rows that can decide an apex are read
-    (apex-candidate NS rows and the A/AAAA of the placeholder and the Primary
-    NS), so a zone's size does not set the cost of a records-list page.
+    (the NS rows, the A/AAAA of the placeholder and the Primary NS, and the
+    rows around each declared apex NS inside the zone), so a zone's size does
+    not set the cost of a records-list page.
     """
     primaries = [z for z in zones if z.zone_type == "primary"]
     if not primaries:
@@ -307,15 +394,16 @@ async def served_apex_for_zones(
     for z in primaries:
         addr_names |= _address_candidates(z)
     rtype = func.upper(DNSRecord.record_type)
+    columns = (
+        DNSRecord.zone_id,
+        DNSRecord.name,
+        DNSRecord.record_type,
+        DNSRecord.value,
+        DNSRecord.view_id,
+        DNSRecord.pool_member_id,
+    )
     rows = await db.execute(
-        select(
-            DNSRecord.zone_id,
-            DNSRecord.name,
-            DNSRecord.record_type,
-            DNSRecord.value,
-            DNSRecord.view_id,
-            DNSRecord.pool_member_id,
-        ).where(
+        select(*columns).where(
             DNSRecord.zone_id.in_(list(by_zone)),
             DNSRecord.deleted_at.is_(None),
             or_(
@@ -329,6 +417,57 @@ async def served_apex_for_zones(
     )
     for row in rows.all():
         by_zone[row.zone_id].append(row)
+    # What decides whether BIND takes the declared apex NS (#6242), read once
+    # their values are known. First by exact name, through the index; the names
+    # below, which take a scan of the zone, only for a name server that shows
+    # no address of its own.
+    targets = {z.id: _ns_targets(z, by_zone[z.id]) for z in primaries}
+    seen = {
+        (r.zone_id, r.name, r.record_type, r.value, r.view_id)
+        for recs in by_zone.values()
+        for r in recs
+    }
+
+    async def _read_more(wanted: list[Any]) -> None:
+        if not wanted:
+            return
+        extra = await db.execute(
+            select(*columns).where(DNSRecord.deleted_at.is_(None), rtype != "NS", or_(*wanted))
+        )
+        for row in extra.all():
+            key = (row.zone_id, row.name, row.record_type, row.value, row.view_id)
+            if key not in seen:
+                seen.add(key)
+                by_zone[row.zone_id].append(row)
+
+    lowered = func.lower(DNSRecord.name)
+    wanted: list[Any] = []
+    for z in primaries:
+        exact: set[str] = set()
+        for target in targets[z.id]:
+            exact |= _ns_target_names(_fqdn(z).lower(), target)[0]
+        if exact:
+            wanted.append(and_(DNSRecord.zone_id == z.id, lowered.in_(exact)))
+    await _read_more(wanted)
+    wanted = []
+    for z in primaries:
+        origin = _fqdn(z).lower()
+        # A view may leave a row out, so only a shared row settles it.
+        addressed = {
+            _zone_file_name(r.name, origin).lower()
+            for r in by_zone[z.id]
+            if r.record_type.upper() in ("A", "AAAA")
+            and r.view_id is None
+            and r.pool_member_id is None
+        }
+        below: set[str] = set()
+        for target in targets[z.id]:
+            if target not in addressed:
+                below |= _ns_target_names(origin, target)[1]
+        if below:
+            ends = [lowered.endswith("." + n, autoescape=True) for n in sorted(below)]
+            wanted.append(and_(DNSRecord.zone_id == z.id, or_(*ends)))
+    await _read_more(wanted)
 
     group_ids = {z.group_id for z in primaries}
     drivers: dict[uuid.UUID, set[str]] = {g: set() for g in group_ids}

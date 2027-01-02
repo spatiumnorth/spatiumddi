@@ -14,8 +14,9 @@ class Router(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """A physical or virtual L3 device that owns a set of VLANs."""
 
     __tablename__ = "router"
+    __table_args__ = (UniqueConstraint("name", name="uq_router_name"),)
 
-    name: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     location: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     management_ip: Mapped[str | None] = mapped_column(INET, nullable=True)

@@ -718,6 +718,20 @@ async def test_sync_blocked_target_stores_generic_error(db_session: AsyncSession
 # ══════════════════════════════════════════════════════════════════════
 
 
+@pytest.mark.parametrize("kind", ["ical_url", "caldav"])
+async def test_sync_says_a_refused_address_is_refused(db_session: AsyncSession, kind: str) -> None:
+    """#6521 — nothing was fetched, so nothing failed to parse."""
+    cal = await _make_calendar(db_session, kind=kind)
+    cal.url = "http://127.0.0.1:9/t/"
+
+    result = await sync_calendar(db_session, cal, force=True)
+
+    assert result["status"] == "error"
+    assert result["error"] == _SSRF_GENERIC_MESSAGE
+    await db_session.refresh(cal)
+    assert cal.last_sync_error == _SSRF_GENERIC_MESSAGE
+
+
 async def test_sync_empty_success_keeps_events_when_not_forced(
     db_session: AsyncSession,
 ) -> None:

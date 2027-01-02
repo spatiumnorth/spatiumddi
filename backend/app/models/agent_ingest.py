@@ -15,7 +15,7 @@ the replay a no-op. See ``app.services.agents.ingest_receipt``.
 ``server_id`` carries no foreign key because it names a row in either
 ``dns_server`` or ``dhcp_server``. Both are UUID4, so the two id spaces do not
 collide in practice, and a receipt that outlives its server is harmless — it
-is pruned with the rest after ``RECEIPT_RETENTION_DAYS``.
+is pruned with the rest (``expired_receipts_delete``).
 """
 
 from __future__ import annotations

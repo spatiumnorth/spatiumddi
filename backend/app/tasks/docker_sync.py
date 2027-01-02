@@ -56,8 +56,10 @@ async def _run_sweep() -> dict[str, Any]:
             errors: list[str] = []
 
             for host_id in host_ids:
-                host = await db.get(DockerHost, host_id)
-                if host is None:
+                # Read again (#7610): the ones before it may have taken a while,
+                # and it may be switched off or point somewhere else by now.
+                host = await db.get(DockerHost, host_id, populate_existing=True)
+                if host is None or not host.enabled:
                     continue
                 if host.last_synced_at is not None:
                     elapsed = now - host.last_synced_at

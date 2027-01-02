@@ -31,6 +31,10 @@ on:
       - ".github/actions/install-trivy/**"
       - ".github/actions/preflight-check/**"
       - ".github/scripts/trivy-gate.sh"
+      # #54 — the script the Kea config check step below runs.
+      - "scripts/kea-config-check.sh"
+      # #6224 — and the one the link-down step runs.
+      - "scripts/kea-link-down-check.sh"
   schedule:
     - cron: "23 5 * * 1"
   workflow_dispatch:
@@ -103,6 +107,21 @@ jobs:
         env:
           IMG: ghcr.io/spatiumnorth/${{ matrix.image }}:pr-scan-ubi
         run: ${{ matrix.smoke }}
+
+      # #54 — the golden rendered Kea config through this image's kea-dhcp4 -t.
+      # The UBI image builds Kea from source at its own pin, so it can accept or
+      # refuse what the Alpine image does not. This lane runs on image changes
+      # and weekly, not on every agent render change; the Alpine lane
+      # (build-dhcp-images.yml) is the one that gates those.
+      - name: Kea config check (kea-dhcp4 -t on the golden render)
+        if: matrix.image == 'dhcp-kea'
+        run: bash scripts/kea-config-check.sh "ghcr.io/spatiumnorth/${{ matrix.image }}:pr-scan-ubi"
+
+      # #6224 — the same entrypoint, the same Kea event handler: take eth0 down
+      # in this image too and check kea-dhcp4 stays idle.
+      - name: Kea link-down check (no CPU spin on a down interface)
+        if: matrix.image == 'dhcp-kea'
+        run: bash scripts/kea-link-down-check.sh "ghcr.io/spatiumnorth/${{ matrix.image }}:pr-scan-ubi"
 
       - name: Install Trivy
         uses: ./.github/actions/install-trivy

@@ -1,4 +1,5 @@
 import { ListEmpty } from "@/components/ui/list-read-error";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
@@ -567,7 +568,8 @@ export function ResourcesTab({
                   <td className="px-3 py-2 align-top text-right">
                     <button
                       type="button"
-                      title="Detach"
+                      title="Remove this resource from the service after you confirm. The resource itself is not deleted."
+                      aria-label="Detach"
                       onClick={() => {
                         setConfirm({
                           message: `Detach ${RESOURCE_KIND_LABELS[r.resource_kind]} from this service?`,
@@ -844,6 +846,7 @@ export function ServiceEditorModal({
 
   const mut = useMutation({
     mutationFn: async () => {
+      assertBoxesComplete();
       if (!name.trim()) throw new Error("Name is required");
       if (!customerId) throw new Error("Customer is required");
       const body: ServiceCreate | ServiceUpdate = {
@@ -1491,7 +1494,10 @@ export function ServicesPage() {
                     colSpan={10}
                   >
                     {byResourceActive ? (
-                      `No services reference this ${resourceKindParam ? RESOURCE_KIND_LABELS[resourceKindParam] : "resource"}.`
+                      // #6798 — a refused read is not "no services".
+                      <ListEmpty error={byResourceQuery.error} what="services">
+                        {`No services reference this ${resourceKindParam ? RESOURCE_KIND_LABELS[resourceKindParam] : "resource"}.`}
+                      </ListEmpty>
                     ) : (
                       <ListEmpty
                         error={query.error}

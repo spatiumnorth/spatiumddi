@@ -37,6 +37,7 @@ from app.services.dns.sync_check import (  # noqa: F401 — cidrs_overlap, rever
 )
 from app.services.ipam.zone_binding import prune_zone_ids
 from app.services.lock_order import lock_zone_rows
+from app.services.tenancy import every_tenant, session_scope
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -228,6 +229,15 @@ async def _live_reverse_zones(
     return list(by_name.values())
 
 
+def _serves_view(z: DNSZone, view_id: uuid.UUID | None) -> bool:
+    """Whether ``z`` answers for every view the forward zone is served in
+    (#5469): a zone of no view always does, one pinned to a view only when the
+    forward zone is pinned to that same view. A forward zone of NO view is
+    served in every view, so a covering zone pinned to just one of them leaves
+    the others without a reverse zone for the subnet."""
+    return z.view_id is None or z.view_id == view_id
+
+
 async def _covering_reverse_zones(
     db: AsyncSession,
     group: DNSServerGroup,
@@ -243,7 +253,11 @@ async def _covering_reverse_zones(
     silently. The covering zone owns those names: none is made, and the PTR
     pick already writes into it when it is a primary. The most specific
     covering zone wins. A zone IPAM made for ANOTHER subnet is not an owner
-    (it is that subnet's, shared by the rules of #844 / #1066)."""
+    (it is that subnet's, shared by the rules of #844 / #1066), unless that
+    subnet is a live, non-overlapping sibling in this subnet's own IP space
+    (#5670): a Split hands the parent's wide zone to its first child, and the
+    other children's PTRs are still in it, so a zone made inside it would
+    empty their reverse lookups."""
     wanted: dict[str, list[str]] = {}
     for name in names:
         labels = name.rstrip(".").split(".")
@@ -262,11 +276,29 @@ async def _covering_reverse_zones(
         .scalars()
         .all()
     )
+    other_ids = {
+        z.linked_subnet_id
+        for z in rows
+        if z.is_auto_generated and z.linked_subnet_id not in (None, subnet.id)
+    }
+    siblings: set[uuid.UUID] = set()
+    if other_ids:
+        mine = ipaddress.ip_network(str(subnet.network), strict=False)
+        for other in (await db.execute(select(Subnet).where(Subnet.id.in_(other_ids)))).scalars():
+            net = ipaddress.ip_network(str(other.network), strict=False)
+            if other.space_id == subnet.space_id and not (
+                net.version == mine.version and net.overlaps(mine)
+            ):
+                siblings.add(other.id)
     usable = [
         z
         for z in rows
-        if (view_id is None or z.view_id is None or z.view_id == view_id)
-        and not (z.is_auto_generated and z.linked_subnet_id not in (None, subnet.id))
+        if _serves_view(z, view_id)
+        and not (
+            z.is_auto_generated
+            and z.linked_subnet_id not in (None, subnet.id)
+            and z.linked_subnet_id not in siblings
+        )
     ]
     out: dict[str, DNSZone] = {}
     for name, candidates in wanted.items():
@@ -277,6 +309,25 @@ async def _covering_reverse_zones(
                 out[name] = hits[0]
                 break
     return out
+
+
+async def _zones_of_other_spaces(
+    db: AsyncSession, subnet: Subnet, zones: list[DNSZone]
+) -> set[uuid.UUID]:
+    """The ids of ``zones`` linked to a subnet of another IP space than
+    ``subnet``'s. Every tenant's subnets are read, and the trashed ones, as the
+    link outlives both; a tenant user is not told such a zone exists."""
+    linked = {z.linked_subnet_id for z in zones if z.linked_subnet_id}
+    if not linked:
+        return set()
+    query = (
+        select(Subnet.id)
+        .where(Subnet.id.in_(linked), Subnet.space_id != subnet.space_id)
+        .execution_options(include_deleted=True)
+    )
+    with every_tenant(db):
+        others = set(await db.scalars(query))
+    return {z.id for z in zones if z.linked_subnet_id in others}
 
 
 async def plan_reverse_zones(
@@ -290,7 +341,9 @@ async def plan_reverse_zones(
     in ``names`` (the zone set of the CIDR the subnet will have): the
     ``(existing, will_create)`` lists the commit will produce (#4987). Same
     opt-out, group resolution, view pin, authored-zone and cloud opt-out rules;
-    a subnet with no DNS group, or opted out, gets ``([], [])``. Writes nothing.
+    a subnet with no DNS group, or opted out, gets ``([], [])``. A tenant
+    user's ``existing`` leaves out a zone linked to another space's subnet.
+    Writes nothing.
     """
     if honour_opt_out and getattr(subnet, "skip_reverse_zone", False):
         return [], []
@@ -301,8 +354,14 @@ async def plan_reverse_zones(
     by_name = {z.name: z for z in await _live_reverse_zones(db, group, names, view_id)}
     covered = await _covering_reverse_zones(db, group, subnet, names, view_id)
     existing = [n for n in names if n in by_name and ipam_authors_zone(by_name[n])]
+    if existing and session_scope(db) is not None:
+        other_space = await _zones_of_other_spaces(db, subnet, [by_name[n] for n in existing])
+        existing = [n for n in existing if by_name[n].id not in other_space]
     missing = [n for n in names if n not in by_name and n not in covered]
-    if missing and await cloud_reverse_optout_driver(db, group) is not None:
+    if missing and (
+        session_scope(db) is not None  # a tenant user's write creates none
+        or await cloud_reverse_optout_driver(db, group) is not None
+    ):
         missing = []
     return existing, missing
 
@@ -337,6 +396,8 @@ async def ensure_reverse_zones_for_subnet(
     dns_group_id: uuid.UUID | None = None,
     dns_zone_id: uuid.UUID | None = None,
     honour_opt_out: bool = True,
+    view_zone_id: uuid.UUID | None = None,
+    defer_audits: bool = False,
 ) -> list[DNSZone]:
     """Create the matching reverse zones for ``subnet`` where they do not exist:
     one per /24 it spans (``compute_reverse_zone_names``, spatiumddi#1840).
@@ -367,7 +428,21 @@ async def ensure_reverse_zones_for_subnet(
     the subnet's reverse names, so that zone is left out of the result and
     nothing is created beside it (spatiumddi#1419).
 
-    Writes an ``audit_log`` entry on newly-created zones.
+    ``view_zone_id`` names the forward zone an ADDRESS is written to (#5470): the
+    reverse zones are then pinned to that zone's view rather than the subnet's
+    own forward zone's, so an address put in an additional zone of another
+    view gets a reverse zone served where its PTR goes.
+
+    A tenant user's request (#4263) creates none: DNS is shared between
+    tenants and closed to them, and the network is the tenant's own choice.
+    Zones that already exist are used as above; when the subnet is left without
+    one for part of its range, the request's answer says so
+    (``note_reverse_zone_withheld``). An operator creates it, for example with
+    the reverse-zone backfill.
+
+    Writes an ``audit_log`` entry on newly-created zones; ``defer_audits``
+    holds it to the commit, for a caller that works on long after this and must
+    not hold the audit-chain lock meanwhile (#6334).
     """
     if honour_opt_out and getattr(subnet, "skip_reverse_zone", False):
         return []
@@ -396,7 +471,7 @@ async def ensure_reverse_zones_for_subnet(
     # pinned to ANOTHER view of the group is not the subnet's: it neither
     # stands in for it nor is it returned, and the one made below is pinned
     # to the forward zone's view (the (group, view, name) key lets both exist).
-    view_id = await _forward_view_id(db, subnet, dns_zone_id, group.id)
+    view_id = await _forward_view_id(db, subnet, dns_zone_id, group.id, view_zone_id)
     found = await _live_reverse_zones(db, group, names, view_id)
     by_name = {z.name: z for z in found}
     # #5146 — a name a wider zone of the group already holds is that zone's.
@@ -412,7 +487,8 @@ async def ensure_reverse_zones_for_subnet(
                 zone_type=covered[name].zone_type,
             )
     names = [n for n in names if n in by_name or n not in covered]
-    if found and any(n not in by_name for n in names):
+    may_create = session_scope(db) is None
+    if may_create and found and any(n not in by_name for n in names):
         # #3503 — a zone created below is audited, and that audit row's flush
         # takes the audit-chain lock. The caller's PTR may then go into one of
         # the zones that ALREADY exist (a /23 with one /24 zone in place), and
@@ -429,7 +505,7 @@ async def ensure_reverse_zones_for_subnet(
     # Ones it already holds are still returned, as they were.
     optout_driver = (
         await cloud_reverse_optout_driver(db, group)
-        if any(n not in by_name for n in names)
+        if may_create and any(n not in by_name for n in names)
         else None
     )
     if optout_driver is not None:
@@ -446,13 +522,31 @@ async def ensure_reverse_zones_for_subnet(
         )
     out: list[DNSZone] = []
     for name in names:
-        if optout_driver is not None and name not in by_name:
+        if name not in by_name and (not may_create or optout_driver is not None):
             continue
         zone = await _ensure_zone_named(
-            db, subnet, group, name, by_name.get(name), current_user, view_id
+            db,
+            subnet,
+            group,
+            name,
+            by_name.get(name),
+            current_user,
+            view_id,
+            defer_audits=defer_audits,
         )
         if zone is not None:
             out.append(zone)
+            if zone.agentless_create_due_at is not None:
+                # #6157 — an earlier create is still outstanding: the caller
+                # is told about it too, not only about a zone made just now.
+                from app.services.dns.record_ops import note_zone_provision  # noqa: PLC0415
+
+                note_zone_provision(db, zone.id)
+    if not may_create and len(out) < len(names):
+        # Missing, or another subnet's (#844): the answer does not say which.
+        from app.services.dns.record_ops import note_reverse_zone_withheld  # noqa: PLC0415
+
+        note_reverse_zone_withheld(db)
     if any(z.name not in by_name for z in out):
         # One wake for the whole set, however many zones it created (a /17
         # makes 128): the collector is a set, flushed once after the commit,
@@ -468,10 +562,16 @@ async def _forward_view_id(
     subnet: Subnet,
     dns_zone_id: uuid.UUID | None,
     group_id: uuid.UUID,
+    view_zone_id: uuid.UUID | None = None,
 ) -> uuid.UUID | None:
     """The view of the subnet's forward zone, when that zone is in ``group_id``
     (#4941): the view its reverse zone must be pinned to. ``None`` when the
-    subnet has no forward zone (own or inherited), or it is pinned to no view."""
+    subnet has no forward zone (own or inherited), or it is pinned to no view.
+    ``view_zone_id`` (an address's own zone, #5470) takes precedence."""
+    if view_zone_id is not None:
+        own = await db.get(DNSZone, view_zone_id)
+        if own is not None and own.deleted_at is None and own.group_id == group_id:
+            return own.view_id
     zone_id = getattr(subnet, "dns_zone_id", None) or dns_zone_id
     if zone_id is None:
         # #5145 — a subnet on "Inherit from parent" names no zone of its own:
@@ -516,6 +616,8 @@ async def _ensure_zone_named(
     existing: DNSZone | None,
     current_user: User | None,
     view_id: uuid.UUID | None = None,
+    *,
+    defer_audits: bool = False,
 ) -> DNSZone | None:
     """Idempotently ensure ONE reverse zone of ``subnet``'s set exists.
     ``existing`` is the zone of that name already in the group, if any."""
@@ -545,13 +647,16 @@ async def _ensure_zone_named(
         # aggregated /24 zone (even across spaces) keep working — their PTR
         # names are disjoint, so there is nothing to leak.
         if existing.linked_subnet_id is not None and existing.linked_subnet_id != subnet.id:
-            linked = (
-                await db.execute(
-                    select(Subnet.space_id, Subnet.network).where(
-                        Subnet.id == existing.linked_subnet_id
+            # Whose zone it is does not depend on who asks: through a tenant's
+            # filter another tenant's subnet would read as deleted.
+            with every_tenant(db):
+                linked = (
+                    await db.execute(
+                        select(Subnet.space_id, Subnet.network).where(
+                            Subnet.id == existing.linked_subnet_id
+                        )
                     )
-                )
-            ).first()
+                ).first()
             if linked is None:
                 # Dangling link — the owning subnet was deleted but its zone
                 # survived (linked_subnet_id is ondelete=SET NULL on hard
@@ -615,24 +720,28 @@ async def _ensure_zone_named(
 
     await provision_zone_at_agentless_servers(db, zone)
 
-    db.add(
-        AuditLog(
-            user_id=current_user.id if current_user else None,
-            user_display_name=(current_user.display_name if current_user else "system"),
-            auth_source=current_user.auth_source if current_user else "system",
-            action="create",
-            resource_type="dns_zone",
-            resource_id=str(zone.id),
-            resource_display=f"{reverse_name} (auto-reverse for {subnet.network})",
-            result="success",
-            new_value={
-                "auto_generated": True,
-                "linked_subnet_id": str(subnet.id),
-                "kind": "reverse",
-                "group_id": str(group.id),
-            },
-        )
+    audit = AuditLog(
+        user_id=current_user.id if current_user else None,
+        user_display_name=(current_user.display_name if current_user else "system"),
+        auth_source=current_user.auth_source if current_user else "system",
+        action="create",
+        resource_type="dns_zone",
+        resource_id=str(zone.id),
+        resource_display=f"{reverse_name} (auto-reverse for {subnet.network})",
+        result="success",
+        new_value={
+            "auto_generated": True,
+            "linked_subnet_id": str(subnet.id),
+            "kind": "reverse",
+            "group_id": str(group.id),
+        },
     )
+    if defer_audits:
+        from app.services.integration_ownership import defer_audit  # noqa: PLC0415
+
+        defer_audit(db, audit)
+    else:
+        db.add(audit)
     logger.info(
         "reverse_zone_auto_created",
         subnet_id=str(subnet.id),
@@ -691,7 +800,7 @@ async def auto_reverse_zones_in_view_of(
             await db.execute(
                 text(
                     "SELECT id FROM subnet WHERE deleted_at IS NULL "
-                    "AND network <<= CAST(:covered AS cidr) ORDER BY network, id"
+                    "AND network && CAST(:covered AS cidr) ORDER BY network, id"
                 ),
                 {"covered": str(covered)},
             )
@@ -772,8 +881,9 @@ async def surviving_sharer(
     *,
     exclude_ids: frozenset[uuid.UUID] = frozenset(),
 ) -> uuid.UUID | None:
-    """The id of another live subnet whose addresses fall inside the network
-    ``zone`` covers — a /25 beside the one being deleted in an aggregated /24
+    """The id of another live subnet whose network overlaps the one ``zone``
+    covers (inside it, or wider than it: a /23 under a /24 zone, #5669) — a
+    /25 beside the one being deleted in an aggregated /24
     zone and that the zone can be handed to (:func:`_would_resolve_to_zone`:
     same DNS group and view, never an overlapping subnet of another IP space)
     — or ``None``. Such a zone must outlive the subnet: it is re-linked
@@ -791,7 +901,7 @@ async def surviving_sharer(
             text(
                 "SELECT id FROM subnet WHERE id != CAST(:sid AS uuid) "
                 "AND id != ALL(CAST(:excl AS uuid[])) "
-                "AND deleted_at IS NULL AND network <<= CAST(:covered AS cidr) "
+                "AND deleted_at IS NULL AND network && CAST(:covered AS cidr) "
                 "ORDER BY (space_id = CAST(:space AS uuid)) DESC, network, id"
             ),
             {
@@ -802,10 +912,13 @@ async def surviving_sharer(
             },
         )
     ).all()
-    for (cand_id,) in rows:
-        cand = await db.get(Subnet, cand_id)
-        if cand is not None and await _would_resolve_to_zone(db, cand, zone, subnet):
-            return cand.id
+    # Every tenant's subnet counts: the zone must outlive one that lives in it,
+    # and that subnet's effective DNS is read from its own blocks and space.
+    with every_tenant(db):
+        for (cand_id,) in rows:
+            cand = await db.get(Subnet, cand_id)
+            if cand is not None and await _would_resolve_to_zone(db, cand, zone, subnet):
+                return cand.id
     return None
 
 
@@ -1021,7 +1134,8 @@ async def _trashed_sharer(
         .limit(1)
         .execution_options(include_deleted=True)
     )
-    return (await db.execute(stmt)).scalars().first()
+    with every_tenant(db):
+        return (await db.execute(stmt)).scalars().first()
 
 
 async def trashed_sharers(db: AsyncSession, zone: DNSZone) -> list[Subnet]:

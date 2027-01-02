@@ -236,6 +236,7 @@ class Seed:
     plan_id: uuid.UUID
     appliance_id: uuid.UUID
     schedule_id: uuid.UUID
+    address_ids: list[uuid.UUID]
     subnet_ids_for_wake: list[uuid.UUID] = field(default_factory=list)
 
 
@@ -293,17 +294,18 @@ async def _seed(db: AsyncSession) -> Seed:
     await db.flush()
     db.add(ERLBinding(erl_id=erl.id, rule_kind="subnet", subnet_id=subnet.id))
     await db.flush()
-    for i in (5, 6):
-        db.add(
-            IPAddress(
-                subnet_id=subnet.id,
-                address=f"10.20.0.{i}",
-                mac_address=f"aa:bb:cc:dd:ee:0{i}",
-                hostname=f"host{i}",
-                status="allocated",
-                tags={"wake": "nightly"},
-            )
+    hosts = [
+        IPAddress(
+            subnet_id=subnet.id,
+            address=f"10.20.0.{i}",
+            mac_address=f"aa:bb:cc:dd:ee:0{i}",
+            hostname=f"host{i}",
+            status="allocated",
+            tags={"wake": "nightly"},
         )
+        for i in (5, 6)
+    ]
+    db.add_all(hosts)
     for i in (10, 11):
         db.add(IPAddress(subnet_id=resize_subnet.id, address=f"10.50.0.{i}", status="allocated"))
 
@@ -368,6 +370,7 @@ async def _seed(db: AsyncSession) -> Seed:
         plan_id=plan.id,
         appliance_id=appliance.id,
         schedule_id=schedule.id,
+        address_ids=[h.id for h in hosts],
     )
     await db.commit()
     return seed
@@ -471,6 +474,16 @@ CASES: dict[str, Callable[[Seed], Req]] = {
         "files": {"file": ("bind.tar.gz", _bind_archive(), "application/gzip")},
         "data": {"target_group_id": str(s.dns_group_id)},
     },
+    "/api/v1/ipam/addresses/bulk-edit/preview": lambda s: _json(
+        "/api/v1/ipam/addresses/bulk-edit/preview",
+        {
+            "ip_ids": [str(i) for i in s.address_ids],
+            "changes": {"dns_zone_id": str(s.zone_id)},
+        },
+    ),
+    "/api/v1/ipam/import/dns/preview": lambda s: _json(
+        "/api/v1/ipam/import/dns/preview", {"space_id": str(s.space_id)}
+    ),
     "/api/v1/ipam/blocks/{block_id}/move/preview": lambda s: _json(
         f"/api/v1/ipam/blocks/{s.resize_block_id}/move/preview",
         {"target_space_id": str(s.other_space_id)},
@@ -539,6 +552,10 @@ CASES: dict[str, Callable[[Seed], Req]] = {
     "/api/v1/logs/dhcp-activity": lambda s: _json("/api/v1/logs/dhcp-activity"),
     "/api/v1/logs/dns-queries": lambda s: _json("/api/v1/logs/dns-queries"),
     "/api/v1/logs/dns-queries/analytics": lambda s: _json("/api/v1/logs/dns-queries/analytics"),
+    "/api/v1/lorawan/gateways/import/preview": lambda s: _json(
+        "/api/v1/lorawan/gateways/import/preview",
+        {"csv_text": "EUI\n00800000a0000001\n", "column_map": {"gateway_eui": "EUI"}},
+    ),
     "/api/v1/multicast/groups/bulk-allocate/preview": lambda s: _json(
         "/api/v1/multicast/groups/bulk-allocate/preview",
         {

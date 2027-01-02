@@ -127,6 +127,20 @@ describe("Clean Orphans (#4985)", () => {
   });
 });
 
+describe("Clean Orphans select-all (#5835)", () => {
+  it("names its select-all checkbox", async () => {
+    answer("ipamApi", "listAddresses", () =>
+      Promise.resolve([
+        { id: "a1", address: "10.0.0.5", hostname: "h", status: "orphan" },
+      ]),
+    );
+    open(
+      <OrphansModal subnetId="sub-1" subnetLabel="lab" onClose={() => {}} />,
+    );
+    expect(await screen.findByLabelText("Select all orphans")).toBeTruthy();
+  });
+});
+
 describe("Allocate IP Next available (#4985)", () => {
   const modal = () =>
     open(<AddAddressModal subnetId="sub-1" onClose={() => {}} />);

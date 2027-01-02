@@ -1,5 +1,6 @@
 import { copyOrAlert } from "@/lib/clipboard";
-import { pluralize } from "@/lib/count-noun";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
+import { countNoun, pluralize } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -57,6 +58,7 @@ import {
   type DNSRenderedConfigFile,
   type DNSServer,
   type DNSServerEventEntry,
+  type DNSZoneStats,
   type MetricsWindow,
 } from "@/lib/api";
 
@@ -71,7 +73,8 @@ import {
  * - **Zones** — per-zone serial drift (target vs. what this server reports)
  * - **Sync** — pending / in-flight / failed `DNSRecordOp` rows
  * - **Events** — recent audit-log rows scoped to this server
- * - **Logs** — last N parsed BIND9 query log lines (24 h retention)
+ * - **Logs** — last N parsed BIND9 query log lines (kept for the
+ *   configurable ``log_retention_hours``, 24 h by default)
  * - **Stats** — query rate timeseries + top qnames + qtype distribution
  * - **Config** — the rendered `named.conf` + zone files actually on disk
  */
@@ -128,7 +131,7 @@ export function ServerDetailModal({
           {server.driver === "technitium_api" && (
             <span
               className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400"
-              title="technitium_api is experimental in 1.0: one server per group, zones SpatiumDDI creates, no DNS pools, no group or zone options."
+              title="technitium_api is experimental in 1.0: one server per group, zones SpatiumDDI creates, no DNS pools, no group options, no zone transfer / notify / query ACLs."
             >
               Experimental
             </span>
@@ -191,7 +194,10 @@ export function ServerDetailModal({
             }}
           />
         )}
-        <div className="flex flex-wrap gap-1 border-b">
+        <div
+          className="flex flex-wrap gap-1 border-b"
+          {...tabListProps("Server sections")}
+        >
           <TabButton
             active={tab === "overview"}
             onClick={() => setTab("overview")}
@@ -276,6 +282,7 @@ function TabButton({
   return (
     <button
       type="button"
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={
         "flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
@@ -505,14 +512,15 @@ function StatusDot({ status }: { status: string }) {
 // ── Zones tab ─────────────────────────────────────────────────────────────
 
 function ZonesTab({ serverId }: { serverId: string }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dns-server-zone-state", serverId],
     queryFn: () => dnsApi.getServerZoneState(serverId),
-    refetchInterval: 30_000,
+    refetchInterval: pollUnlessRefused(30_000),
   });
 
   if (isLoading) return <LoadingBlock />;
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="this server's zone state" />;
 
   return (
     <div className="space-y-3">
@@ -559,6 +567,57 @@ function ZonesTab({ serverId }: { serverId: string }) {
           </table>
         </div>
       )}
+      <SecondaryHealth serverId={serverId} />
+    </div>
+  );
+}
+
+// #4732 — what this server's own daemon says about the zones it receives by
+// transfer. Renders nothing until the agent has reported a secondary zone.
+function SecondaryHealth({ serverId }: { serverId: string }) {
+  const { data } = useQuery({
+    queryKey: ["dns-server-secondary-health", serverId],
+    queryFn: () => dnsApi.getServerSecondaryHealth(serverId),
+    refetchInterval: 60_000,
+  });
+  if (!data || data.items.length === 0) return null;
+  const bad = (s: string) => s !== "in_sync" && s !== "lagging";
+  return (
+    <div className="space-y-1">
+      <h3 className="text-xs font-medium text-muted-foreground">
+        Secondary health
+      </h3>
+      <div className="overflow-hidden rounded-md border">
+        <table className="w-full text-sm">
+          <thead className="border-b bg-muted/30 text-xs">
+            <tr>
+              <th className="px-3 py-2 text-left font-medium">Zone</th>
+              <th className="px-3 py-2 text-left font-medium">State</th>
+              <th className="px-3 py-2 text-right font-medium">Serial</th>
+              <th className="px-3 py-2 text-right font-medium">Expires</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.items.map((h) => (
+              <tr key={h.zone_id} className="border-b last:border-0">
+                <td className="px-3 py-1.5 font-medium">{h.zone_name}</td>
+                <td
+                  className={`px-3 py-1.5 text-xs ${bad(h.state) ? "text-red-500" : "text-muted-foreground"}`}
+                  title={h.detail}
+                >
+                  {h.state.replace("_", " ")}
+                </td>
+                <td className="px-3 py-1.5 text-right font-mono text-xs">
+                  {h.serial ?? "—"}
+                </td>
+                <td className="px-3 py-1.5 text-right text-xs text-muted-foreground">
+                  {h.expires_at ? new Date(h.expires_at).toLocaleString() : "—"}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
@@ -605,14 +664,15 @@ function ZoneRow({ z }: { z: DNSPerServerZoneStateEntry }) {
 // ── Sync tab ──────────────────────────────────────────────────────────────
 
 function SyncTab({ serverId }: { serverId: string }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dns-server-pending-ops", serverId],
     queryFn: () => dnsApi.getServerPendingOps(serverId),
-    refetchInterval: 15_000,
+    refetchInterval: pollUnlessRefused(15_000),
   });
 
   if (isLoading) return <LoadingBlock />;
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="this server's pending changes" />;
 
   const states: Array<[string, "warning" | "good" | "bad" | undefined]> = [
     ["pending", "warning"],
@@ -710,14 +770,15 @@ function OpRow({ op }: { op: DNSPendingOpEntry }) {
 // ── Events tab ────────────────────────────────────────────────────────────
 
 function EventsTab({ serverId }: { serverId: string }) {
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error } = useQuery({
     queryKey: ["dns-server-recent-events", serverId],
     queryFn: () => dnsApi.getServerRecentEvents(serverId),
     refetchInterval: 60_000,
   });
 
   if (isLoading) return <LoadingBlock />;
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="this server's events" />;
 
   if (data.items.length === 0) {
     return (
@@ -847,7 +908,7 @@ function LogsTab({ serverId }: { serverId: string }) {
         <p className="rounded-md border bg-card p-4 text-center text-sm text-muted-foreground">
           No query log entries match — agents tail{" "}
           <code className="font-mono">/var/log/named/queries.log</code> and ship
-          parsed lines on a 24&nbsp;h retention window.
+          parsed lines, kept for the period set in Settings → Data Retention.
         </p>
       ) : (
         <div className="overflow-hidden rounded-md border">
@@ -904,6 +965,94 @@ function QueryLogRow({ entry }: { entry: DNSQueryLogRow }) {
 
 // ── Stats tab ─────────────────────────────────────────────────────────────
 
+/** #5974 — the busiest zones with per-zone statistics on, on this server. */
+function ZoneStatsCard({
+  serverId,
+  window: win,
+}: {
+  serverId: string;
+  window: MetricsWindow;
+}) {
+  const stats = useQuery({
+    queryKey: ["dns-server-zone-stats", serverId, win],
+    queryFn: () =>
+      metricsApi.dnsZoneStats({ server_id: serverId, window: win }),
+    refetchInterval: pollUnlessRefused(60_000),
+  });
+  const zones = stats.data?.zones ?? [];
+  // Queries a second over the newest bucket the agent has reported into.
+  const rate = (z: DNSZoneStats) => {
+    const last = z.points[z.points.length - 1];
+    return last ? round2(last.queries / last.covered_seconds) : 0;
+  };
+
+  return (
+    <div className="rounded-md border bg-card">
+      <div className="border-b px-3 py-2">
+        <h4 className="text-xs font-semibold uppercase tracking-wider">
+          Per-zone queries
+        </h4>
+      </div>
+      {stats.isLoading ? (
+        <LoadingBlock />
+      ) : stats.isError ? (
+        <p role="alert" className="p-3 text-xs text-destructive">
+          Could not load the per-zone statistics.
+        </p>
+      ) : zones.length === 0 ? (
+        <p className="p-3 text-xs text-muted-foreground">
+          No per-zone data. Switch on &ldquo;Per-zone query statistics&rdquo; in
+          a zone&apos;s settings; counts arrive a minute or two later.
+        </p>
+      ) : (
+        <div className="max-h-72 overflow-auto">
+          <table className="w-full text-xs">
+            <thead className="sticky top-0 bg-card text-left text-muted-foreground">
+              <tr>
+                <th className="px-3 py-1.5 font-medium">Zone</th>
+                <th className="px-3 py-1.5 text-right font-medium">QPS now</th>
+                <th className="px-3 py-1.5 text-right font-medium">Queries</th>
+                <th className="px-3 py-1.5 text-right font-medium">NXDOMAIN</th>
+                <th className="px-3 py-1.5 text-right font-medium">SERVFAIL</th>
+              </tr>
+            </thead>
+            <tbody>
+              {zones.map((z) => (
+                <tr key={z.zone_id} className="border-t">
+                  <td className="break-all px-3 py-1.5">
+                    {z.name.replace(/\.$/, "")}
+                    {z.view && (
+                      <span className="text-muted-foreground"> ({z.view})</span>
+                    )}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {rate(z)}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {z.queries.toLocaleString()}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {z.nxdomain.toLocaleString()}
+                  </td>
+                  <td className="px-3 py-1.5 text-right tabular-nums">
+                    {z.servfail.toLocaleString()}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {stats.data && stats.data.zone_total > zones.length && (
+            <p className="border-t px-3 py-1.5 text-xs text-muted-foreground">
+              The busiest {zones.length} of{" "}
+              {countNoun(stats.data.zone_total, "zone")}.
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function StatsTab({ serverId }: { serverId: string }) {
   const [win, setWin] = useState<MetricsWindow>("24h");
 
@@ -921,20 +1070,25 @@ function StatsTab({ serverId }: { serverId: string }) {
     refetchInterval: pollUnlessRefused(60_000),
   });
 
-  // Convert per-bucket counters to per-second rates so the chart axis
-  // is stable across windows (60 s buckets at 1h/6h, 300 s at 7d).
+  // Convert per-bucket counters to per-second rates so the chart axis is
+  // stable across windows (60 s buckets at 1h/6h, 300 s at 24h/7d). Divide by
+  // the seconds a point covers, not the bucket width: the newest bucket is
+  // still filling (#942, #6213).
   const points = useMemo(() => {
     if (!ts.data) return [];
     const bs = ts.data.bucket_seconds || 60;
-    return ts.data.points.map((p) => ({
-      t: formatBucket(p.t, bs >= 3600),
-      qps: round2(p.queries_total / bs),
-      noerror: round2(p.noerror / bs),
-      nxdomain: round2(p.nxdomain / bs),
-      servfail: round2(p.servfail / bs),
-      rrl_dropped: round2(p.rate_dropped / bs),
-      rrl_slipped: round2(p.rate_slipped / bs),
-    }));
+    return ts.data.points.map((p) => {
+      const secs = p.covered_seconds || bs;
+      return {
+        t: formatBucket(p.t, bs >= 3600),
+        qps: round2(p.queries_total / secs),
+        noerror: round2(p.noerror / secs),
+        nxdomain: round2(p.nxdomain / secs),
+        servfail: round2(p.servfail / secs),
+        rrl_dropped: round2(p.rate_dropped / secs),
+        rrl_slipped: round2(p.rate_slipped / secs),
+      };
+    });
   }, [ts.data]);
 
   // Only surface the RRL lines once the server has actually dropped/slipped
@@ -1059,6 +1213,8 @@ function StatsTab({ serverId }: { serverId: string }) {
           />
         </p>
       )}
+      <ZoneStatsCard serverId={serverId} window={win} />
+
       {/* The cards would read "No data in window." over a read that was
           refused or failed (#3148): withhold them, the sentence above says
           why. */}
@@ -1084,10 +1240,11 @@ function StatsTab({ serverId }: { serverId: string }) {
       )}
       {analytics.data && (
         <p className="text-[11px] text-muted-foreground">
-          Top-N rollups computed against the parsed BIND9 query log (24&nbsp;h
-          retention) — {analytics.data.total_queries.toLocaleString()}{" "}
-          {pluralize(analytics.data.total_queries, "query", "queries")}
-          in window.
+          Top-N rollups computed against the parsed BIND9 query log (kept for
+          the period set in Settings → Data Retention) —{" "}
+          {analytics.data.total_queries.toLocaleString()}{" "}
+          {pluralize(analytics.data.total_queries, "query", "queries")} in
+          window.
         </p>
       )}
     </div>
@@ -1174,7 +1331,8 @@ function ConfigTab({ serverId }: { serverId: string }) {
       </p>
     );
   }
-  if (isError || !data) return <ErrorBlock />;
+  if (isError || !data)
+    return <ErrorBlock error={error} what="the rendered configuration" />;
 
   if (data.files.length === 0) {
     return (
@@ -1311,9 +1469,9 @@ function LoadingBlock() {
   );
 }
 
-function ErrorBlock({ error, what }: { error?: unknown; what?: string }) {
+function ErrorBlock({ error, what }: { error: unknown; what: string }) {
   // A refusal is the reader's permissions, not a fault (#2700).
-  if (error && what && isRefused(error)) {
+  if (isRefused(error)) {
     return (
       <p
         role="alert"
@@ -1329,7 +1487,11 @@ function ErrorBlock({ error, what }: { error?: unknown; what?: string }) {
       className="flex items-center justify-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 py-8 text-sm text-destructive"
     >
       <Activity className="h-4 w-4" />
-      Failed to load — try again
+      {error ? (
+        <ListReadError error={error} what={what} />
+      ) : (
+        "Failed to load — try again"
+      )}
     </div>
   );
 }

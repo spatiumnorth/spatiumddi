@@ -109,7 +109,18 @@ export function plainAmberBlockingBoxes(source: string): string[] {
     // Up to the box's own end: the next amber box or the function's close.
     const end = rest.search(/\n\}\n|border-amber-\d+/);
     const inner = end < 0 ? rest : rest.slice(0, end);
-    if (!/\bblockedBy\w*\s*&&/.test(inner)) continue;
+    // A box drawn under a `{...Conflict && (` condition, or the root of a
+    // `...Warning|Conflict...` component, answers a press and changes
+    // what the next press does (#5646): "Adopt existing & save", "Allocate
+    // anyway", "Reload".
+    const before = source.slice(0, m.index);
+    const fn = before.slice(before.lastIndexOf("\nfunction"));
+    const armsNextPress =
+      /\{\s*\w*[cC]onflict\s*&&\s*\(?\s*$/.test(before) ||
+      /^\nfunction\s+\w*(?:Warning|Conflict)\w*\s*\([^]*?\{\s*return\s*\(\s*$/.test(
+        fn,
+      );
+    if (!armsNextPress && !/\bblockedBy\w*\s*&&/.test(inner)) continue;
     out.push(`line ${source.slice(0, m.index).split("\n").length}`);
   }
   return out;
@@ -166,6 +177,36 @@ export function plainResultLines(source: string): string[] {
   return out;
 }
 
+// A passing Test chip keyed on its status in the condition, outside the tag:
+// `{ts && ts.status === "ok" && (<span className="...">{ts.msg}</span>)}`. The
+// scans above read only a class that carries the colour, so a green or muted
+// chip passed them and a screen reader never heard the pass, nor the UDP
+// "delivery cannot be confirmed" (#5358). It is a polite role="status".
+const PASS_CHIP_OPENING =
+  /\{\s*[\w.]+\s*&&\s*[\w.]+\.status\s*===\s*"(?:ok|sent)"\s*&&\s*\(?\s*<(?<tag>span|p|div)\b(?<attrs>[^<>]*)>/g;
+
+// The same pass drawn as a box keyed on `.ok`, its tint chosen by `.warning ?`
+// (the backup destination Test, #5358).
+const PASS_BOX_OPENING =
+  /\{\s*[\w.?]+\.ok\s*&&\s*\(?\s*<(?:div|p|span)\b(?<attrs>[^<>]*?\.warning\s*\?[^<>]*)>/g;
+
+export function plainPassingChips(source: string): string[] {
+  const out: string[] = [];
+  for (const m of source.matchAll(PASS_BOX_OPENING)) {
+    if (/role=/.test((m.groups as { attrs: string }).attrs)) continue;
+    out.push(`line ${source.slice(0, m.index).split("\n").length}`);
+  }
+  for (const m of source.matchAll(PASS_CHIP_OPENING)) {
+    if (/role=/.test((m.groups as { attrs: string }).attrs)) continue;
+    const inner = source.slice(m.index + m[0].length, m.index + 600);
+    const end = inner.indexOf(`</${m.groups!.tag}>`);
+    if (!/\{[\w.]*\.msg\}/.test(end < 0 ? inner : inner.slice(0, end)))
+      continue;
+    out.push(`line ${source.slice(0, m.index).split("\n").length}`);
+  }
+  return out;
+}
+
 // A red box that holds a button or a nested block, on a page with no dialog:
 // the sign-in refusal, the import tabs' errors, Features' toggle refusal. The
 // scans above skip a box with a nested element (PLAIN_BOX) or a file without a
@@ -173,7 +214,7 @@ export function plainResultLines(source: string): string[] {
 // tinted red (`border-X/n bg-X/n`) opened right after an error-ish `cond &&`
 // needs a role, in any file; so does a red `<ul>` list of refusals.
 const RED_BOX_OPENING =
-  /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus)[^{}\n]*?)\s*&&\s*\(?\s*<(?<tag>div|p|section|aside)\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
+  /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus|!\w[\w.]*\.ok\b)[^{}\n]*?)\s*(?:&&|\?)\s*\(?\s*<(?<tag>div|p|section|aside)\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
 const RED_LIST_OPENING =
   /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus)[^{}\n]*?)\s*&&\s*\(?\s*<ul\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
 
@@ -214,6 +255,10 @@ const STANDING_STATE: Record<string, { names: string[]; why: string }> = {
   "components/ServicesPanel.tsx": {
     names: ["query.data?.error"],
     why: "the inventory fetch's own failure, drawn on load rather than after an action",
+  },
+  "pages/admin/ChangeRequestsPage.tsx": {
+    names: ["isPending && otherRefusal && !scopeChanged"],
+    why: "a pending row's own re-read finding its change can no longer run (#5657), one per table row, read on load; the Approve dialog announces it with role=alert",
   },
   "pages/RequestsPage.tsx": {
     names: ["r.error"],
@@ -256,6 +301,7 @@ for (const f of files(SRC)) {
     ...plainAmberBlockingBoxes(text),
     ...plainRedChips(text),
     ...plainResultLines(text),
+    ...plainPassingChips(text),
   ];
   // The #5212 scan overlaps the ones above for a box they already read.
   for (const h of plainRedTintedBoxes(text)) if (!all.includes(h)) all.push(h);
@@ -333,6 +379,24 @@ describe("dialog refusals are announced (#3821)", () => {
     expect(plainAmberBlockingBoxes(note)).toEqual([]);
   });
 
+  it("detects an amber box that arms the next press, and a rose box under an `.ok` check (#5646)", () => {
+    const conflict = `function XModal(){ return <Modal>{conflict && (<div className="rounded border border-amber-300 bg-amber-50 p-3">Reload</div>)}</Modal>; }`;
+    expect(plainAmberBlockingBoxes(conflict)).toEqual(["line 1"]);
+    expect(
+      plainAmberBlockingBoxes(conflict.replace("<div ", '<div role="alert" ')),
+    ).toEqual([]);
+    const banner = `\nfunction CollisionWarningBanner({ w }) {\n  return (\n    <div className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2">{w}</div>\n  );\n}\n`;
+    expect(plainAmberBlockingBoxes(banner + "Modal")).toEqual(["line 4"]);
+    expect(
+      plainAmberBlockingBoxes(banner.replace("<div ", '<div role="alert" ')),
+    ).toEqual([]);
+    const rose = `function XModal(){ return <Modal>{answered && !answered.ok ? (<p className="rounded border border-rose-500/30 bg-rose-500/10 text-rose-600">x</p>) : null}</Modal>; }`;
+    expect(plainRedTintedBoxes(rose)).toEqual(["answered && !answered.ok"]);
+    expect(
+      plainRedTintedBoxes(rose.replace("<p ", '<p role="alert" ')),
+    ).toEqual([]);
+  });
+
   it("detects a red chip without a role (#4966)", () => {
     const chip = `function XModal(){ return <Modal><span className="ml-2 rounded bg-red-500/15 px-1 text-red-600">{ts.msg}</span></Modal>; }`;
     expect(plainRedChips(chip)).toEqual(["line 1"]);
@@ -360,6 +424,25 @@ describe("dialog refusals are announced (#3821)", () => {
     expect(plainResultLines(concat)).toEqual(["line 1"]);
     expect(
       plainResultLines(concat.replace("<div ", '<div role="alert" ')),
+    ).toEqual([]);
+  });
+
+  it("detects a passing Test chip without a role (#5358)", () => {
+    const chip = `{ts && ts.status === "ok" && (<span className="ml-2 text-emerald-600">{ts.msg}</span>)}`;
+    expect(plainPassingChips(chip)).toEqual(["line 1"]);
+    expect(
+      plainPassingChips(chip.replace("<span ", '<span role="status" ')),
+    ).toEqual([]);
+    expect(plainPassingChips(chip.replace('"ok"', '"sent"'))).toEqual([
+      "line 1",
+    ]);
+  });
+
+  it("detects a passing box tinted by its warning, without a role (#5358)", () => {
+    const box = `{t.data?.ok && (<div className={\`px-3 \${t.data.warning ? "a" : "b"}\`}>x</div>)}`;
+    expect(plainPassingChips(box)).toEqual(["line 1"]);
+    expect(
+      plainPassingChips(box.replace("<div ", '<div role="status" ')),
     ).toEqual([]);
   });
 

@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from "react";
+import { assertBoxesComplete } from "@/lib/incompleteBoxes";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -24,6 +25,7 @@ import { useFeatureModules } from "@/hooks/useFeatureModules";
 import {
   TLS_CERT_STATES,
   fmtDateTime,
+  nextRunLabel,
   tlsStateCls,
 } from "@/lib/tls-cert-state";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
@@ -243,13 +245,16 @@ function CertTargetEditorModal({
 
   const mut = useMutation({
     mutationFn: async () => {
+      assertBoxesComplete();
       if (!host.trim()) throw new Error("Host is required");
+      // An emptied box must not move the check to 443 unasked (#6762).
+      if (!port.trim()) throw new Error("Port is required");
       const parsedInterval = intervalHours.trim()
         ? Number(intervalHours)
         : null;
       const body: TLSCertTargetCreate | TLSCertTargetUpdate = {
         host: host.trim(),
-        port: Number(port) || 443,
+        port: Number(port),
         server_name: serverName.trim() || null,
         display_name: displayName.trim() || null,
         interval_hours: parsedInterval,
@@ -267,11 +272,14 @@ function CertTargetEditorModal({
     onSuccess: (saved) => {
       qc.invalidateQueries({ queryKey: ["tls-certs"] });
       onClose();
-      // A freshly-added target probes immediately so the row shows a real
-      // state within seconds instead of sitting at "unknown" until the next
-      // sweep. Detached — the modal closes right away; the synchronous probe
-      // refreshes the list when it lands (~a few seconds).
-      if (!existing && saved?.id) {
+      // A freshly-added target, or one that was moved to another endpoint,
+      // probes immediately so the row shows a real state within seconds
+      // instead of sitting at "unknown" until the next sweep. Detached — the
+      // modal closes right away; the synchronous probe refreshes the list
+      // when it lands (~a few seconds).
+      const moved =
+        saved !== existing && saved?.enabled && saved.state === "unknown";
+      if (saved?.id && (!existing || moved)) {
         tlsCertsApi
           .probeNow(saved.id)
           .catch(() => {})
@@ -539,7 +547,7 @@ function CertDetailModal({
             {fmtDateTime(t.last_checked_at)}
           </DetailRow>
           <DetailRow label="Next check">
-            {fmtDateTime(t.next_check_at)}
+            {nextRunLabel(t.enabled, fmtDateTime, t.next_check_at)}
           </DetailRow>
           {t.last_error && (
             <DetailRow label="Last error">
@@ -1062,7 +1070,7 @@ export function CertificatesPage() {
                   >
                     <button
                       type="button"
-                      title="Probe now"
+                      title="Connects to this target over TLS now and reads its certificate, instead of waiting for the next scheduled check."
                       aria-label="Probe now"
                       disabled={probeNow.isPending}
                       onClick={() => probeNow.mutate(t.id)}

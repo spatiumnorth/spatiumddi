@@ -15,6 +15,7 @@ and the FortiGate in sync.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 import structlog
@@ -133,6 +134,7 @@ async def build_scope_def(
             options_override=canonical_domain_options(s.options_override) or None,
         )
         for s in static_rows
+        if s.mac_address is not None  # DUID-only DHCPv6 rows (#3900): no MAC-keyed form
     )
     return ScopeDef(
         subnet_cidr=subnet_cidr,
@@ -176,6 +178,8 @@ async def push_cloud_scope_upsert(
     exclude_pool_ids: set[Any] | None = None,
     exclude_static_ids: set[Any] | None = None,
     adopt_existing: bool = False,
+    active: bool | None = None,
+    keep_state: bool = False,
 ) -> None:
     """Re-push the whole scope object to every cloud member of its group.
 
@@ -188,6 +192,9 @@ async def push_cloud_scope_upsert(
     / 409). The provider-assigned ownership marker each push returns is
     persisted onto ``scope.provider_refs`` so later edits target the same
     object without re-adopting.
+
+    ``active`` writes the object switched on or off whatever the scope says;
+    ``keep_state`` leaves each member's as it is, and off where there is none.
     """
     servers = await cloud_servers_for_group(db, scope.group_id)
     if not servers:
@@ -201,9 +208,14 @@ async def push_cloud_scope_upsert(
     for server in servers:
         driver = get_driver(server.driver)
         try:
+            wanted = active
+            if keep_state:
+                wanted = await driver.scope_is_enabled(  # type: ignore[attr-defined]
+                    server, scope_def.subnet_cidr
+                )
             new_ref = await driver.apply_scope_full(  # type: ignore[attr-defined]
                 server,
-                scope_def,
+                scope_def if wanted is None else replace(scope_def, is_active=wanted),
                 provider_ref=_provider_ref_for(scope, server),
                 adopt_existing=adopt_existing,
             )

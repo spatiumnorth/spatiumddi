@@ -32,7 +32,7 @@ from app.models.auth import APIToken, Group, Role, User
 from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSView, DNSZone
 from tests.test_builtin_roles_match_routes import _dependency_calls, _iter_routes
 
-_DNS_TYPES = {"dns_group", "dns_zone", "dns_record"}
+_DNS_TYPES = {"dns_group", "dns_zone", "dns_record", "dns_blocklist"}
 _MAPS = (
     (_DNS_GATE, _DNS_ROUTE_TYPES),
     (dns_tools._DNS_TOOLS_GATE, dns_tools._DNS_TOOLS_ROUTE_TYPES),

@@ -22,6 +22,9 @@ import {
   X,
 } from "lucide-react";
 import { copyToClipboard } from "@/lib/clipboard";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { Modal } from "@/components/ui/modal";
+import { useConfirmAction } from "@/components/ui/use-confirm-action";
 import { PERMISSIONS_UNREADABLE, usePermissions } from "@/hooks/usePermissions";
 import {
   APPROVAL_QUEUED_MESSAGE,
@@ -604,6 +607,12 @@ export function CopilotDrawer({
     onSuccess: () => qc.invalidateQueries({ queryKey: ["ai-sessions"] }),
   });
 
+  // The chat history's dialogs live here, not in its rows: the effect below
+  // that hands focus on has to wait while one is open.
+  const confirmDelete = useConfirmAction<AIChatSessionSummary>();
+  const confirmBulk = useConfirmAction<{ ids: string[]; all: boolean }>();
+  const rename = useConfirmAction<AIChatSessionSummary>();
+
   const archiveMut = useMutation({
     mutationFn: (id: string) => aiApi.updateSession(id, { archived: true }),
     onError: () => {
@@ -623,7 +632,9 @@ export function CopilotDrawer({
       rescueFocusRef.current = false;
     },
     onSuccess: (_, id) => {
-      qc.invalidateQueries({ queryKey: ["ai-sessions"] });
+      // Returned at the end, so the row has gone before the dialog closes
+      // and the focus hand-off below sees where focus ended up.
+      const read = qc.invalidateQueries({ queryKey: ["ai-sessions"] });
       // Cascade-delete on ai_chat_message drops the row's tokens
       // from the today-so-far rollup; refresh the usage chip so
       // the operator doesn't see a stale tally.
@@ -631,6 +642,7 @@ export function CopilotDrawer({
       if (id === activeSessionId) {
         setActiveSessionId(null);
       }
+      return read;
     },
   });
 
@@ -648,10 +660,17 @@ export function CopilotDrawer({
     }
   }, [selectedIds]);
   useEffect(() => {
+    // While a dialog asks, focus is in it, outside the drawer: stay armed.
+    if (confirmDelete.open || confirmBulk.open) return;
     if (!rescueFocusRef.current) return;
     const el = document.activeElement;
+    // The drawer's own card counts as lost: a closing dialog falls back to it
+    // when the control that opened it has gone.
     const lost =
-      !el || el === document.body || !drawerRef.current?.contains(el);
+      !el ||
+      el === document.body ||
+      el === drawerRef.current ||
+      !drawerRef.current?.contains(el);
     if (lost) {
       (
         selectAllRef.current ??
@@ -662,7 +681,13 @@ export function CopilotDrawer({
     // Stay armed until the list refetch lands: a bulk delete empties the
     // selection before the rows go, and the successor may leave with them.
     if (!sessionsQ.isFetching) rescueFocusRef.current = false;
-  }, [sessionsQ.data, sessionsQ.isFetching, selectedIds]);
+  }, [
+    sessionsQ.data,
+    sessionsQ.isFetching,
+    selectedIds,
+    confirmDelete.open,
+    confirmBulk.open,
+  ]);
   const bulkDeleteMut = useMutation({
     // No dedicated bulk-delete endpoint — fan out per-id deletes in
     // parallel. Practical chat-history sizes (single-digit to low-100s)
@@ -674,12 +699,13 @@ export function CopilotDrawer({
       rescueFocusRef.current = false;
     },
     onSuccess: (_, ids) => {
-      qc.invalidateQueries({ queryKey: ["ai-sessions"] });
+      const read = qc.invalidateQueries({ queryKey: ["ai-sessions"] });
       qc.invalidateQueries({ queryKey: ["ai-usage-me"] });
       if (activeSessionId && ids.includes(activeSessionId)) {
         setActiveSessionId(null);
       }
       setSelectedIds(new Set());
+      return read;
     },
   });
   function toggleSelected(id: string) {
@@ -833,23 +859,15 @@ export function CopilotDrawer({
                     </button>
                     <button
                       type="button"
-                      disabled={bulkDeleteMut.isPending}
-                      onClick={() => {
-                        const ids = Array.from(selectedIds);
-                        if (
-                          confirm(
-                            `Delete ${ids.length} chat${ids.length === 1 ? "" : "s"}? This cannot be undone.`,
-                          )
-                        ) {
-                          rescueFocusRef.current = true;
-                          bulkDeleteMut.mutate(ids);
-                        }
-                      }}
-                      className="rounded border border-destructive/40 bg-destructive/10 px-2 py-0.5 text-destructive hover:bg-destructive/20 disabled:opacity-50"
+                      onClick={() =>
+                        confirmBulk.ask({
+                          ids: Array.from(selectedIds),
+                          all: false,
+                        })
+                      }
+                      className="rounded border border-destructive/40 bg-destructive/10 px-2 py-0.5 text-destructive hover:bg-destructive/20"
                     >
-                      {bulkDeleteMut.isPending
-                        ? "Deleting…"
-                        : `Delete ${selectedIds.size}`}
+                      {`Delete ${selectedIds.size}`}
                     </button>
                   </div>
                 </>
@@ -873,20 +891,11 @@ export function CopilotDrawer({
                   </button>
                   <button
                     type="button"
-                    disabled={bulkDeleteMut.isPending}
                     onClick={() => {
                       const ids = (sessionsQ.data ?? []).map((s) => s.id);
-                      if (
-                        ids.length > 0 &&
-                        confirm(
-                          `Delete ${ids.length === 1 ? "" : "all "}${countNoun(ids.length, "chat")}? This cannot be undone.`,
-                        )
-                      ) {
-                        rescueFocusRef.current = true;
-                        bulkDeleteMut.mutate(ids);
-                      }
+                      if (ids.length > 0) confirmBulk.ask({ ids, all: true });
                     }}
-                    className="rounded border border-destructive/30 px-2 py-0.5 text-destructive hover:bg-destructive/10 disabled:opacity-50"
+                    className="rounded border border-destructive/30 px-2 py-0.5 text-destructive hover:bg-destructive/10"
                   >
                     Delete all
                   </button>
@@ -905,15 +914,12 @@ export function CopilotDrawer({
                 setActiveSessionId(s.id);
                 setShowHistory(false);
               }}
-              onRename={(name) => renameMut.mutate({ id: s.id, name })}
+              onRename={() => rename.ask(s)}
               onArchive={() => {
                 rescueFocusRef.current = true;
                 archiveMut.mutate(s.id);
               }}
-              onDelete={() => {
-                rescueFocusRef.current = true;
-                deleteMut.mutate(s.id);
-              }}
+              onDelete={() => confirmDelete.ask(s)}
             />
           ))}
         </div>
@@ -1019,7 +1025,7 @@ export function CopilotDrawer({
               // focus to the question box rather than the page body (#4355).
               drawerRef.current?.querySelector("textarea")?.focus();
             }}
-            title="Clear context"
+            title="Drop the attached context so your question is sent without it."
             aria-label="Clear context"
             className="ml-auto inline-flex shrink-0 rounded p-0.5 hover:bg-amber-500/20"
           >
@@ -1038,6 +1044,69 @@ export function CopilotDrawer({
         onPromptConsumed={onPromptConsumed}
         userMessages={userMessages}
       />
+      <ConfirmModal
+        open={confirmDelete.open}
+        title="Delete chat"
+        message={
+          <span className="break-words">
+            Delete chat "{confirmDelete.target?.name}"?
+          </span>
+        }
+        confirmLabel="Delete chat"
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmDelete.loading}
+        error={
+          confirmDelete.error
+            ? formatApiError(confirmDelete.error, "Delete failed")
+            : null
+        }
+        onConfirm={() =>
+          confirmDelete.run((s) => {
+            rescueFocusRef.current = true;
+            return deleteMut.mutateAsync(s.id);
+          })
+        }
+        onClose={confirmDelete.close}
+      />
+      <ConfirmModal
+        open={confirmBulk.open}
+        title={confirmBulk.target?.all ? "Delete all chats" : "Delete chats"}
+        message={`Delete ${
+          confirmBulk.target?.all && confirmBulk.target.ids.length > 1
+            ? "all "
+            : ""
+        }${countNoun(confirmBulk.target?.ids.length ?? 0, "chat")}? This cannot be undone.`}
+        confirmLabel={`Delete ${countNoun(confirmBulk.target?.ids.length ?? 0, "chat")}`}
+        tone="destructive"
+        autoFocusCancel
+        loading={confirmBulk.loading}
+        error={
+          confirmBulk.error
+            ? formatApiError(confirmBulk.error, "Delete failed")
+            : null
+        }
+        onConfirm={() =>
+          confirmBulk.run(({ ids }) => {
+            rescueFocusRef.current = true;
+            return bulkDeleteMut.mutateAsync(ids);
+          })
+        }
+        onClose={confirmBulk.close}
+      />
+      {rename.target && (
+        <RenameChatModal
+          session={rename.target}
+          loading={rename.loading}
+          error={
+            rename.error ? formatApiError(rename.error, "Rename failed") : null
+          }
+          onRename={(name) =>
+            rename.run((s) => renameMut.mutateAsync({ id: s.id, name }))
+          }
+          onClose={rename.close}
+        />
+      )}
     </div>
   );
 }
@@ -1506,12 +1575,25 @@ export function ProposalCard({
   // An approve whose execution failed (#5280): the change request ended
   // ``failed`` and the server recorded the reason in ``error``.
   const execFailed = applied && proposal?.result?.state === "failed";
+  // An approve that ran nothing: the request ended "executed" but its change
+  // was not made (#7424).
+  const outcome = proposal?.result?.result as
+    | { not_made?: unknown }
+    | null
+    | undefined;
+  const notMade =
+    applied && typeof outcome?.not_made === "string" ? outcome.not_made : null;
 
   let badge: { text: string; cls: string };
   if (execFailed) {
     badge = {
       text: "failed",
       cls: "bg-destructive/10 text-destructive border-destructive/30",
+    };
+  } else if (notMade) {
+    badge = {
+      text: "not carried out",
+      cls: "bg-amber-500/10 text-amber-600 border-amber-500/30",
     };
   } else if (queued) {
     badge = {
@@ -1561,6 +1643,22 @@ export function ProposalCard({
             className="mt-2 rounded border border-blue-500/30 bg-blue-500/5 p-2 text-xs text-blue-600 dark:text-blue-400"
           >
             {APPROVAL_QUEUED_MESSAGE}
+          </div>
+        )}
+        {notMade && (
+          <div
+            role="alert"
+            className="mt-2 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-400"
+          >
+            Approved, but the change was not made: {notMade}.
+          </div>
+        )}
+        {applied && typeof proposal?.result?.warning === "string" && (
+          <div
+            role="alert"
+            className="mt-2 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-400"
+          >
+            {proposal.result.warning}
           </div>
         )}
         {applied && proposal?.result && (
@@ -1966,6 +2064,66 @@ function StreamingBubble({
   );
 }
 
+function RenameChatModal({
+  session,
+  loading,
+  error,
+  onRename,
+  onClose,
+}: {
+  session: AIChatSessionSummary;
+  loading: boolean;
+  error: string | null;
+  onRename: (name: string) => void;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState(session.name);
+  return (
+    <Modal title="Rename chat" onClose={onClose}>
+      <form
+        className="space-y-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (name.trim()) onRename(name.trim());
+        }}
+      >
+        <label className="block space-y-1 text-sm">
+          <span className="break-words">New name for "{session.name}"</span>
+          <input
+            autoFocus
+            onFocus={(e) => e.currentTarget.select()}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
+          />
+        </label>
+        {error && (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        )}
+        <div className="flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={loading}
+            className="rounded-md border px-3 py-1.5 text-sm hover:bg-muted disabled:opacity-50"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={loading || !name.trim()}
+            className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+          >
+            {loading ? "Working…" : "Rename chat"}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
 function SessionRow({
   session,
   active,
@@ -1981,7 +2139,7 @@ function SessionRow({
   selected: boolean;
   onToggleSelect: () => void;
   onPick: () => void;
-  onRename: (name: string) => void;
+  onRename: () => void;
   onArchive: () => void;
   onDelete: () => void;
 }) {
@@ -2013,10 +2171,7 @@ function SessionRow({
       </button>
       <button
         type="button"
-        onClick={() => {
-          const next = prompt("Rename session", session.name);
-          if (next && next.trim()) onRename(next.trim());
-        }}
+        onClick={onRename}
         title="Rename"
         className="opacity-0 group-hover:opacity-100"
       >
@@ -2025,16 +2180,15 @@ function SessionRow({
       <button
         type="button"
         onClick={onArchive}
-        title="Archive"
+        title="Hide this chat from the list. It is archived, not deleted."
+        aria-label="Archive"
         className="opacity-0 group-hover:opacity-100"
       >
         <Archive className="h-3 w-3 text-muted-foreground hover:text-foreground" />
       </button>
       <button
         type="button"
-        onClick={() => {
-          if (confirm(`Delete chat "${session.name}"?`)) onDelete();
-        }}
+        onClick={onDelete}
         title="Delete"
         className="opacity-0 group-hover:opacity-100"
       >

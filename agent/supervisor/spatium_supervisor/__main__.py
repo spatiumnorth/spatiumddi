@@ -30,20 +30,21 @@ import structlog
 
 import dataclasses
 
-from . import appliance_state, approval_state, cp_tls, self_bootstrap_token
+from . import appliance_state, approval_state, cp_tls, redis_order, self_bootstrap_token
 from .cert_auth import clear_cert
 from .config import SupervisorConfig
 from .heartbeat import (
     ROLE_ENV_FILENAME,
     _effective_control_plane_url,
+    delete_claimless_replica_job,
     drain_housekeeping,
     heartbeat_once,
     next_heartbeat_delay,
     read_lifecycle_state,
+    repair_join_blocked_primary,
 )
 from .k8s_proxy import start_proxy_thread
 from .identity import (
-    clear_appliance_id,
     clear_session_token,
     load_appliance_id,
     load_or_generate,
@@ -51,13 +52,17 @@ from .identity import (
     save_appliance_id,
     save_session_token,
 )
+from .left_behind_supervisor import start_left_behind_supervisors
 from .log import configure_logging
+from .lost_agent_pods import remove_lost_agent_pods
 from .nettools_proxy import start_nettool_thread
+from .postgres_lost_copy import let_the_live_copies_start
 from .register import (
     RegisterCodeRejected,
     RegisterDisabled,
     RegisterFatal,
     RegisterProofRefused,
+    RegisterRevoked,
     RegisterThrottled,
     register,
 )
@@ -191,6 +196,10 @@ class RevokedReregisterRetry:
         self._clock = clock or _monotonic
         self._wait = 0.0
         self._next_at: float | None = None
+        # #6738: this process tried the pairing code it holds to recover (or had
+        # it refused as revoked) and no registration has accepted it. Not part
+        # of ``reset()``: only an accepted registration clears it.
+        self.code_unaccepted = False
 
     def due(self) -> bool:
         return self._next_at is None or self._clock() >= self._next_at
@@ -248,16 +257,18 @@ def _maybe_register(
 
     cached_appliance_id = load_appliance_id(cfg.state_dir)
     restore_roles: dict[str, object] | None = None
+    recovering = False  # the revoke recovery: replacing a kept identity
     if cached_appliance_id is not None:
         # Issue #170 Wave E follow-up + #272 Phase 1 audit — revoke
         # recovery. If the supervisor flipped to
-        # ``approval-state=revoked`` (control plane returning 403/404
-        # for our cached identity) we need to clear the stale soft
-        # state (appliance_id / session_token / cert.pem / approval-
-        # state / strikes) so the register call below mints a fresh
-        # identity. The Ed25519 keypair stays — it's stable across
-        # re-pairs and the control plane creates a new appliance row
-        # + cert against it on the next approve.
+        # ``approval-state=revoked`` (control plane refusing our cached
+        # identity) it registers again, and only an accepted registration
+        # replaces the stale soft state (appliance_id / session_token /
+        # cert.pem / approval-state / strikes). A refused one keeps it
+        # (#6738): a re-authorized row is then accepted on the next
+        # heartbeat. The Ed25519 keypair stays — it's stable across
+        # re-pairs, and once the row is deleted for good the control plane
+        # creates a new appliance row + cert against it.
         #
         # Re-pair sources, in order of precedence:
         #   1. ``cfg.bootstrap_pairing_code`` — operator handed us a
@@ -277,13 +288,11 @@ def _maybe_register(
         ):
             via_self_bootstrap = can_self_bootstrap and not cfg.bootstrap_pairing_code
             if via_self_bootstrap:
-                # #2696: mint the new code BEFORE clearing anything. The
-                # self-bootstrap mints only while no live appliance row
-                # exists (409 otherwise). This node's own row can still be
-                # there: a revoked row stays until it is deleted. Clearing
-                # first would then leave the node with no identity and no
-                # code, and nothing could bring it back. Kept, it is approved
-                # again on its own row as soon as its heartbeats are accepted.
+                # #2696: the self-bootstrap mints only while no live appliance
+                # row exists (409 otherwise). This node's own row can still be
+                # there: a revoked row stays until it is deleted. Without a
+                # code the identity is kept, and the node is approved again on
+                # its own row as soon as its heartbeats are accepted.
                 minted = _self_bootstrap_or_skip(cfg, "control-plane", log)
                 if not minted.bootstrap_pairing_code:
                     log.info(
@@ -309,10 +318,7 @@ def _maybe_register(
                 via_self_bootstrap=via_self_bootstrap,
                 restore_roles=(restore_roles or {}).get("roles", []),
             )
-            clear_appliance_id(cfg.state_dir)
-            clear_session_token(cfg.state_dir)
-            clear_cert(cfg.state_dir)
-            approval_state.clear(cfg.state_dir)
+            recovering = True
             # Fall through to the register call below.
         else:
             log.info(
@@ -340,6 +346,10 @@ def _maybe_register(
         log.warning("supervisor.register.skipped", reason="no bootstrap_pairing_code")
         return cfg
 
+    if recovering and retry is not None:
+        retry.defer()  # reset below if the registration is accepted
+        # Whatever stops this attempt, the loop may present the code again.
+        retry.code_unaccepted = True
     try:
         # #1219 — verified against the control plane's pinned certificate;
         # on first contact this is where the pin is taken.
@@ -357,7 +367,19 @@ def _maybe_register(
                 # supervisors (no role-config bind mount).
                 appliance_variant=appliance_state.detect_appliance_variant(),
                 restore_roles=restore_roles,
+                # One try: the loop paces the next, and heartbeats go on.
+                **({"max_attempts": 1} if recovering else {}),
             )
+    except RegisterRevoked as exc:
+        # #6738 — the code is kept: once the row is deleted for good it
+        # registers this node, if it is still valid then.
+        log.error("supervisor.register.revoked", reason=str(exc))
+        approval_state.mark_revoked(cfg.state_dir, "revoked")
+        if retry is not None:
+            retry.code_unaccepted = True
+        if not recovering and proof_retry is not None:
+            proof_retry.defer()
+        return cfg
     except RegisterDisabled as exc:
         log.warning("supervisor.register.disabled", reason=str(exc))
         return cfg
@@ -412,6 +434,14 @@ def _maybe_register(
 
     import uuid
 
+    if retry is not None:
+        retry.code_unaccepted = False
+    if recovering:
+        clear_session_token(cfg.state_dir)
+        clear_cert(cfg.state_dir)
+        if retry is not None:
+            retry.reset()
+    approval_state.clear(cfg.state_dir)
     save_appliance_id(cfg.state_dir, uuid.UUID(result.appliance_id))
     # Stash the cleartext session token alongside the appliance_id
     # so the heartbeat loop can authenticate without a fresh register
@@ -552,7 +582,29 @@ def main() -> int:
             liveness_path.touch()
         except OSError as exc:
             log.warning("supervisor.liveness.touch_failed", error=str(exc))
+        # #6516 — not from a heartbeat's answer either: without Redis the
+        # control plane may give none.
+        try:
+            redis_order.give_waiting_copies_a_node(log)
+        except Exception as exc:  # noqa: BLE001 — never fatal to the loop
+            log.warning("supervisor.redis.copy_order_crashed", error=str(exc))
+        # #6325 — before, and whatever becomes of, the heartbeat: when this is
+        # needed the database is down and no heartbeat is answered.
+        try:
+            repair_join_blocked_primary(log)
+        except Exception as exc:  # noqa: BLE001 — never fatal to the loop
+            log.warning("supervisor.postgres_primary_repair_crashed", error=str(exc))
+        # #6439: its counterpart while the primary is well.
+        try:
+            delete_claimless_replica_job(log)
+        except Exception as exc:  # noqa: BLE001 (never fatal to the loop)
+            log.warning("supervisor.postgres_claimless_job_crashed", error=str(exc))
         appliance_id = load_appliance_id(cfg.state_dir)
+        # #6562: ahead of the heartbeat too, for the same reason.
+        try:
+            let_the_live_copies_start(log)
+        except Exception as exc:  # noqa: BLE001 (never fatal to the loop)
+            log.warning("supervisor.postgres_lost_copy_crashed", error=str(exc))
         # #272 Phase 1 — retry the register path each loop iteration
         # while we haven't successfully registered. Catches the
         # control-plane self-bootstrap case where the
@@ -563,36 +615,52 @@ def main() -> int:
         if appliance_id is None:
             # #4433: not on every tick while the control plane refuses our proof.
             if proof_retry.due():
-                cfg = _maybe_register(cfg, log, proof_retry=proof_retry)
+                cfg = _maybe_register(
+                    cfg, log, retry=reregister_retry, proof_retry=proof_retry
+                )
                 appliance_id = load_appliance_id(cfg.state_dir)
-        elif (
-            approval_state.read_state(cfg.state_dir) == "revoked"
-            and appliance_state.detect_appliance_variant() == "control-plane"
-        ):
+        elif approval_state.read_state(cfg.state_dir) == "revoked":
             # #2696: the revoke recovery runs while the supervisor runs, not
             # only at start-up. A Fleet row that went away leaves the cached
             # appliance id in place, so the branch above never ran it, and
             # the node stayed revoked (role services torn down) until its pod
-            # restarted. Control-plane nodes only: they re-register through
-            # the self-bootstrap, which mints a code only once no live row is
-            # left. A data-plane appliance keeps its identity, so Re-authorize
-            # on the Fleet page restores it on the same row. A code this
-            # process registered with earlier is spent, so the recovery asks
-            # for a fresh one instead of presenting it again.
+            # restarted. Control-plane nodes re-register through the
+            # self-bootstrap, which mints a code only once no live row is
+            # left. A code this process registered with earlier is spent, so
+            # the recovery asks for a fresh one instead of presenting it again.
+            # A data-plane appliance keeps its identity while the control plane
+            # says ``revoked``, so Re-authorize restores it on the same row;
+            # once it says ``unknown`` (deleted for good) it presents a code
+            # it has tried to recover with and that is not accepted yet
+            # (#6738). A code an accepted registration used is not presented
+            # again: with a persistent one, a rejected or deleted node would be
+            # back in the waiting list each time.
+            control_plane = (
+                appliance_state.detect_appliance_variant() == "control-plane"
+            )
+            held_code = (
+                cfg.bootstrap_pairing_code
+                and reregister_retry.code_unaccepted
+                and approval_state.read_reason(cfg.state_dir) == "unknown"
+            )
             # #2789: not on every tick. While a live row is left (this node's own,
             # revoked but not deleted, or a cluster peer's) the
             # self-bootstrap refuses, so an attempt that brought no code back
             # waits a minute, doubling to four, before the next.
-            if reregister_retry.due():
+            if (control_plane or held_code) and reregister_retry.due():
                 cfg = _maybe_register(
-                    dataclasses.replace(cfg, bootstrap_pairing_code=""),
+                    (
+                        dataclasses.replace(cfg, bootstrap_pairing_code="")
+                        if control_plane
+                        else cfg
+                    ),
                     log,
                     retry=reregister_retry,
                 )
                 appliance_id = load_appliance_id(cfg.state_dir)
         else:
-            # #2789: not revoked (or not a node that runs the recovery), so a later
-            # revocation is handled at once and its waits start from the first again.
+            # #2789: not revoked, so a later revocation is handled at once and
+            # its waits start from the first again.
             reregister_retry.reset()
         # #272 — cluster members heartbeat the in-cluster api Service
         # (resolved here so the skip-gate matches what heartbeat_once
@@ -609,7 +677,11 @@ def main() -> int:
             session_token = load_session_token(cfg.state_dir)
             identity, _ = load_or_generate(cfg.state_dir)
             try:
-                with cp_tls.client(cfg.state_dir, effective_url) as client:
+                with cp_tls.client(
+                    cfg.state_dir,
+                    effective_url,
+                    first_contact=not cp_tls.in_cluster_tls(effective_url),
+                ) as client:
                     held = heartbeat_once(
                         cfg=cfg,
                         appliance_id=appliance_id,
@@ -646,6 +718,12 @@ def main() -> int:
                 # effective_url is empty here only when this is a
                 # remote agent with no configured CONTROL_PLANE_URL.
             )
+        # #6563: whatever became of the heartbeat. While a lost node's agent is
+        # still listed, Kubernetes replaces no agent on the others.
+        try:
+            remove_lost_agent_pods(log)
+        except Exception as exc:  # noqa: BLE001 (never fatal to the loop)
+            log.warning("supervisor.agents.lost_pod_check_crashed", error=str(exc))
         # #358 Phase 1b — when the control plane long-poll-held this
         # heartbeat it already blocked ~heartbeat_interval server-side, so
         # re-arm the hold after a short floor instead of sleeping the full
@@ -663,6 +741,11 @@ def main() -> int:
             float(cfg.heartbeat_interval_seconds),
             held_rearm_floor_s,
         )
+        # #6607: a node that was off during an upgrade cannot start its supervisor.
+        try:
+            start_left_behind_supervisors(log)
+        except Exception as exc:  # noqa: BLE001 (never fatal to the loop)
+            log.warning("supervisor.left_behind.check_crashed", error=str(exc))
         waited = 0.0
         while waited < sleep_budget:
             if stop:

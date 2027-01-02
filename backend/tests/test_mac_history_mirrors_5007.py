@@ -88,6 +88,7 @@ async def test_lease_pull_records_mac_history(
     await pull()
     rows = await _history(db_session, subnet.id, "10.50.0.20")
     assert [str(r.mac_address) for r in rows] == [MAC_A]
+    assert rows[0].source == "dhcp_lease"  # #5966
 
     # Same MAC again: no new row, last_seen untouched.
     seen = rows[0].last_seen
@@ -167,6 +168,7 @@ async def test_proxmox_reconcile_records_mac_history(db_session: AsyncSession) -
     )
     rows = await _history(db_session, sid, "10.50.0.50")
     assert [str(r.mac_address) for r in rows] == [MAC_A]
+    assert rows[0].source == "proxmox"  # #5966
     seen = rows[0].last_seen
 
     await run(MAC_A.upper())
@@ -207,6 +209,7 @@ async def test_unifi_apply_addresses_records_mac_history(db_session: AsyncSessio
     await run(MAC_A.upper())
     rows = await _history(db_session, subnet.id, "10.50.0.60")
     assert [str(r.mac_address) for r in rows] == [MAC_A]
+    assert rows[0].source == "unifi"  # #5966
     seen = rows[0].last_seen
 
     await run(MAC_A.upper())
@@ -381,7 +384,7 @@ async def test_snapshot_restore_round_trips_with_new_writers(
     await _reservation(db_session, scope)
     row = await _row(db_session, subnet, OLD)
     assert row is not None
-    await record_mac_history(db_session, row.id, MAC_A)
+    await record_mac_history(db_session, row.id, MAC_A, source="ipam")
     await db_session.commit()
     subnet_id, scope_id = subnet.id, scope.id
     before = sorted(str(x.mac_address) for x in await _all_history(db_session))

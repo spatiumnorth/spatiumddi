@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { Plus, Trash2, Wand2 } from "lucide-react";
 
 import { dhcpApi, formatApiError } from "@/lib/api";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { inputCls } from "./_shared";
 
 /**
@@ -24,12 +25,17 @@ export function VendorPresetPicker({
   const [presetId, setPresetId] = useState("");
   const [ips, setIps] = useState<string[]>([""]);
 
-  const { data: presets = [] } = useQuery({
+  const {
+    data: presetData,
+    error: presetsError,
+    refetch: refetchPresets,
+  } = useQuery({
     queryKey: ["dhcp-vendor-presets"],
     queryFn: () => dhcpApi.listVendorPresets(),
     staleTime: 5 * 60 * 1000,
     enabled: open,
   });
+  const presets = presetData ?? [];
   const preset = presets.find((p) => p.id === presetId);
   const filled = ips.map((i) => i.trim()).filter(Boolean);
 
@@ -39,6 +45,20 @@ export function VendorPresetPicker({
     enabled: !!preset && filled.length >= preset.min_controllers,
     retry: false,
   });
+
+  // "Use this value". Nothing to take until the server has encoded what is in
+  // the boxes now.
+  function apply() {
+    if (!preset || !preview.data) return;
+    onApply({
+      value: preview.data.value,
+      vendor: preset.vendor,
+      vendorClassMatch: preview.data.vendor_class_match,
+    });
+    setOpen(false);
+    setPresetId("");
+    setIps([""]);
+  }
 
   if (!open) {
     return (
@@ -66,24 +86,38 @@ export function VendorPresetPicker({
           Close
         </button>
       </div>
-      <label className="block">
-        <span className="mb-1 block text-muted-foreground">Vendor</span>
-        <select
-          className={inputCls}
-          value={presetId}
-          onChange={(e) => {
-            setPresetId(e.target.value);
-            setIps([""]);
-          }}
-        >
-          <option value="">Select a vendor…</option>
-          {presets.map((p) => (
-            <option key={p.id} value={p.id}>
-              {p.vendor} — {p.product}
+      {/* #6433 — a list that could not be read is said, not offered as a
+          Vendor list with no vendor in it. */}
+      {!presetData && presetsError ? (
+        <p role="alert">
+          <ListReadError
+            error={presetsError}
+            what="the vendor presets"
+            onRetry={() => void refetchPresets()}
+          />
+        </p>
+      ) : (
+        <label className="block">
+          <span className="mb-1 block text-muted-foreground">Vendor</span>
+          <select
+            className={inputCls}
+            value={presetId}
+            onChange={(e) => {
+              setPresetId(e.target.value);
+              setIps([""]);
+            }}
+          >
+            <option value="">
+              {presetData ? "Select a vendor…" : "Loading…"}
             </option>
-          ))}
-        </select>
-      </label>
+            {presets.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.vendor} — {p.product}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       {preset && (
         <>
           <p className="text-muted-foreground">{preset.description}</p>
@@ -99,6 +133,19 @@ export function VendorPresetPicker({
                     prev.map((x, k) => (k === i ? e.target.value : x)),
                   )
                 }
+                // #6429 — the panel sits inside the dialog's form, so Enter
+                // here would save the profile without the option 43 shown.
+                // Take the value instead, as the button does.
+                onKeyDown={(e) => {
+                  if (
+                    e.key === "Enter" &&
+                    !e.nativeEvent.isComposing &&
+                    e.keyCode !== 229
+                  ) {
+                    e.preventDefault();
+                    apply();
+                  }
+                }}
               />
               {ips.length > 1 && (
                 <button
@@ -148,17 +195,7 @@ export function VendorPresetPicker({
           <button
             type="button"
             disabled={!preview.data}
-            onClick={() => {
-              if (!preview.data) return;
-              onApply({
-                value: preview.data.value,
-                vendor: preset.vendor,
-                vendorClassMatch: preview.data.vendor_class_match,
-              });
-              setOpen(false);
-              setPresetId("");
-              setIps([""]);
-            }}
+            onClick={apply}
             className="rounded-md bg-primary px-2 py-1 text-[11px] text-primary-foreground disabled:opacity-50"
           >
             Use this value

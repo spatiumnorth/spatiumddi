@@ -129,7 +129,10 @@ async def finalize_capture(
     flushes the savefile on SIGTERM, so a partial ``.pcap`` is valid and
     stays downloadable (#59 follow-up). Only a failed/empty upload leaves
     the row without an artifact."""
-    row = await db.get(PacketCapture, capture_id)
+    # As the database has it now, and locked until the commit: the caller's
+    # session still holds the row as it was before the upload, and a Stop
+    # since then must not be written over.
+    row = await db.get(PacketCapture, capture_id, populate_existing=True, with_for_update=True)
     if row is None:
         return "missing"
     # Preserve an existing finished_at — the cancel endpoint stamps it at

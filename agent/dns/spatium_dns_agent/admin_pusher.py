@@ -211,7 +211,14 @@ def trim_rendered_files(
         total_chars += len(content)
         kept.append(entry)
         if cut:
-            log.warning("rendered_config_file_truncated", path=rel)
+            # The copy uploaded for the console view is cut; the file on disk
+            # (what the daemon loads) is untouched.
+            log.info(
+                "console_snapshot_file_truncated",
+                path=rel,
+                limit_bytes=RENDERED_FILE_SIZE_MAX,
+                note="the file on disk is not affected",
+            )
     if omitted:
         log.warning("rendered_config_files_omitted", count=len(omitted), paths=omitted[:50])
         note = (

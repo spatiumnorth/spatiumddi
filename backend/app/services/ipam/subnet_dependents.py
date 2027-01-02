@@ -27,6 +27,10 @@ Policy:
   by id with no FK. A split copies it onto every child (the row itself goes to
   the first); a merge keeps one per service on the merged subnet.
 
+* Wake-on-LAN schedules (#5374): the target selector names subnets by id in a
+  JSONB list with no FK. A split replaces the parent's id with every child's;
+  a merge replaces the sources' ids with the merged subnet's.
+
 * E911 location bindings keyed to the subnet (#3899): a split keeps the binding
   on the first child and copies it onto every other, since every device in the
   parent keeps its location; a merge keeps one binding when the sources agree
@@ -47,28 +51,34 @@ from typing import Any
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.permissions import user_has_permission
 from app.models.address_set import AddressSet
-from app.models.auth import APIToken, Role
+from app.models.auth import APIToken, Role, User
 from app.models.bacnet import BACnetDevice
 from app.models.circuit import Circuit
 from app.models.dicom import DICOMApplicationEntity
 from app.models.dns import DNSZone
 from app.models.e911 import ERLBinding
 from app.models.ipam import NATMapping
+from app.models.lorawan import LoRaWANGateway
 from app.models.network_service import NetworkServiceResource
 from app.models.ot import OTZone
 from app.models.overlay import OverlaySite
 from app.models.time_bound_grant import TimeBoundGrant
+from app.models.wol_schedule import WolSchedule
+from app.services.dns.sync_check import reverse_zone_network
+from app.services.feature_modules import is_module_enabled
 
-# (label, model, column) for every SET NULL link we re-point.
-LINKS: tuple[tuple[str, Any, str], ...] = (
-    ("circuit A-end", Circuit, "a_end_subnet_id"),
-    ("circuit Z-end", Circuit, "z_end_subnet_id"),
-    ("NAT mapping", NATMapping, "internal_subnet_id"),
-    ("BACnet device", BACnetDevice, "subnet_id"),
-    ("DICOM application entity", DICOMApplicationEntity, "subnet_id"),
-    ("overlay site loopback", OverlaySite, "loopback_subnet_id"),
-    ("auto reverse zone link", DNSZone, "linked_subnet_id"),
+# (label, plural label, model, column) for every SET NULL link we re-point.
+LINKS: tuple[tuple[str, str, Any, str], ...] = (
+    ("circuit A-end", "circuit A-ends", Circuit, "a_end_subnet_id"),
+    ("circuit Z-end", "circuit Z-ends", Circuit, "z_end_subnet_id"),
+    ("NAT mapping", "NAT mappings", NATMapping, "internal_subnet_id"),
+    ("BACnet device", "BACnet devices", BACnetDevice, "subnet_id"),
+    ("DICOM application entity", "DICOM application entities", DICOMApplicationEntity, "subnet_id"),
+    ("LoRaWAN gateway", "LoRaWAN gateways", LoRaWANGateway, "subnet_id"),
+    ("overlay site loopback", "overlay site loopbacks", OverlaySite, "loopback_subnet_id"),
+    ("auto reverse zone link", "auto reverse zone links", DNSZone, "linked_subnet_id"),
 )
 
 
@@ -79,10 +89,18 @@ class Dependents:
     e911_bindings: list[ERLBinding] = field(default_factory=list)
     # Network-service attachments (#5158): no FK, so nothing cut them for us.
     service_attachments: list[NetworkServiceResource] = field(default_factory=list)
+    # Wake-on-LAN schedules (#5374) whose subnet-mode selector names the subnet.
+    wol_schedules: list[WolSchedule] = field(default_factory=list)
     links: dict[str, int] = field(default_factory=dict)
     # Grants (role permissions, API-token grants, live time-bound grants) that
     # name the subnet(s) by id, keyed by resource_type.
     subnet_grants: int = 0
+
+
+def _count_links(dep: Dependents) -> str:
+    """The counted links as the split and merge warnings list them, plural and all."""
+    plurals = {label: plural for label, plural, _model, _col in LINKS}
+    return ", ".join(f"{n} {k if n == 1 else plurals[k]}" for k, n in sorted(dep.links.items()))
 
 
 async def load_dependents(db: AsyncSession, subnet_ids: list[uuid.UUID]) -> Dependents:
@@ -111,8 +129,14 @@ async def load_dependents(db: AsyncSession, subnet_ids: list[uuid.UUID]) -> Depe
         .scalars()
         .all()
     )
+    wanted = {str(i) for i in subnet_ids}
+    out.wol_schedules = [
+        sch
+        for sch in (await db.execute(select(WolSchedule))).scalars().all()
+        if wanted & set(_selector_subnet_ids(sch))
+    ]
     out.subnet_grants = await count_grants(db, "subnet", [str(i) for i in subnet_ids])
-    for label, model, col in LINKS:
+    for label, _plural, model, col in LINKS:
         n = (
             await db.scalar(
                 select(func.count()).select_from(model).where(getattr(model, col).in_(subnet_ids))
@@ -121,6 +145,47 @@ async def load_dependents(db: AsyncSession, subnet_ids: list[uuid.UUID]) -> Depe
         if n:
             out.links[label] = out.links.get(label, 0) + int(n)
     return out
+
+
+def _selector_subnet_ids(sch: WolSchedule) -> list[str]:
+    raw = (sch.target_selector or {}).get("subnet_ids")
+    return [str(x) for x in raw] if isinstance(raw, list) else []
+
+
+async def may_name_wake_schedules(db: AsyncSession, user: User) -> bool:
+    """Whether a preview may name the Wake-on-LAN schedules it counts: the
+    Wake Scheduler is on, and its own read routes would admit the caller."""
+    if not any(user_has_permission(user, "read", t) for t in ("wol_schedule", "use_network_tools")):
+        return False
+    return await is_module_enabled(db, "tools.wake_scheduler")
+
+
+def _wol_subject(dep: Dependents, named: bool) -> str:
+    """How a preview warning refers to the schedules: the count, with their
+    names for a caller who may read them."""
+    names = f" ({_wol_names(dep)})" if named else ""
+    return f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s){names}"
+
+
+def _wol_names(dep: Dependents, limit: int = 10) -> str:
+    """Quoted schedule names for the preview warnings (#5615), capped."""
+    names = sorted(f'"{sch.name}"' for sch in dep.wol_schedules)
+    shown = ", ".join(names[:limit])
+    if len(names) > limit:
+        shown += f", and {len(names) - limit} more"
+    return shown
+
+
+def _retarget_wol(dep: Dependents, mapping: dict[str, list[str]]) -> None:
+    """Swap each old subnet id in the schedules' selectors for its new ids."""
+    for sch in dep.wol_schedules:
+        new: list[str] = []
+        for sid in _selector_subnet_ids(sch):
+            for n in mapping.get(sid, [sid]):
+                if n not in new:
+                    new.append(n)
+        # A fresh dict: the JSONB column does not track in-place mutation.
+        sch.target_selector = {**(sch.target_selector or {}), "subnet_ids": new}
 
 
 def _entry_matches(entry: Any, rtype: str, ids: Any) -> bool:
@@ -220,9 +285,17 @@ def _ip(value: Any) -> Any:
     return ipaddress.ip_address(str(value))
 
 
+def _child_at(value: Any, child_nets: list[Any]) -> int:
+    """The position of an address among a split's children, which are all one
+    size, adjacent and in address order. Out of range for an address outside."""
+    first = child_nets[0]
+    return (int(value) - int(first.network_address)) // int(first.num_addresses)
+
+
 def _set_pieces(aset: AddressSet, child_nets: list[Any]) -> list[tuple[int, dict[str, Any]]]:
     """Per child index, the range fields of this set clipped to that child."""
     pieces: list[tuple[int, dict[str, Any]]] = []
+    version = child_nets[0].version
     if aset.range_kind == "explicit":
         buckets: dict[int, list[str]] = {}
         for raw in aset.explicit_addresses or []:
@@ -230,26 +303,30 @@ def _set_pieces(aset: AddressSet, child_nets: list[Any]) -> list[tuple[int, dict
                 addr = _ip(raw)
             except ValueError:
                 continue
-            for i, net in enumerate(child_nets):
-                if addr.version == net.version and addr in net:
-                    buckets.setdefault(i, []).append(str(raw))
-                    break
+            i = _child_at(addr, child_nets)
+            if addr.version == version and 0 <= i < len(child_nets):
+                buckets.setdefault(i, []).append(str(raw))
         for i in sorted(buckets):
             pieces.append((i, {"explicit_addresses": buckets[i]}))
         return pieces
     if aset.start_address is None or aset.end_address is None:
         return [(0, {})]
     start, end = _ip(aset.start_address), _ip(aset.end_address)
-    for i, net in enumerate(child_nets):
-        if start.version != net.version:
-            continue
+    if start.version != version:
+        return pieces
+    lo_i = max(0, _child_at(start, child_nets))
+    hi_i = min(len(child_nets) - 1, _child_at(end, child_nets))
+    for i in range(lo_i, hi_i + 1):
+        net = child_nets[i]
         lo, hi = max(start, net[0]), min(end, net[-1])
         if lo <= hi:
             pieces.append((i, {"start_address": str(lo), "end_address": str(hi)}))
     return pieces
 
 
-def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
+def split_warnings(
+    dep: Dependents, child_nets: list[Any], *, name_schedules: bool = False
+) -> list[str]:
     out: list[str] = []
     if dep.address_sets:
         multi = sum(1 for a in dep.address_sets if len(_set_pieces(a, child_nets)) > 1)
@@ -279,27 +356,33 @@ def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
             f"{len(dep.service_attachments)} network service attachment(s) on the parent "
             "are moved onto every child, so each service keeps the address space."
         )
+    if dep.wol_schedules:
+        out.append(
+            f"{_wol_subject(dep, name_schedules)} target "
+            "the parent subnet; "
+            "they are re-pointed to every child so they keep waking the same hosts."
+        )
     if dep.subnet_grants:
         out.append(
             f"{dep.subnet_grants} permission grant(s) name the parent subnet; they are "
             "copied onto every child so the holders keep their access."
         )
     if dep.links:
-        what = ", ".join(f"{n} {k}" for k, n in sorted(dep.links.items()))
+        what = _count_links(dep)
         out.append(
-            f"Links to the parent ({what}) are re-pointed to the first child; "
-            "review them afterwards."
+            f"Links to the parent ({what}) are re-pointed to the first child "
+            "(an auto reverse zone goes to the child it covers); review them afterwards."
         )
     return out
 
 
 async def carry_for_split(
     db: AsyncSession, parent_id: uuid.UUID, child_nets: list[Any], children: list[Any]
-) -> int:
+) -> tuple[int, int]:
     """Carry the parent's dependents onto the children.
 
-    Returns how many network-service attachments were carried, for the
-    split's summary (and so its audit row).
+    Returns how many network-service attachments and Wake-on-LAN schedules
+    were carried, for the split's summary (and so its audit row).
     """
     dep = await load_dependents(db, [parent_id])
     set_copies: dict[str, list[str]] = {}
@@ -366,17 +449,55 @@ async def carry_for_split(
                 )
             )
         att.resource_id = children[0].id
+    _retarget_wol(dep, {str(parent_id): [str(c.id) for c in children]})
     await db.flush()
+    await _split_reverse_zone_links(db, parent_id, child_nets, children)
     await _repoint_links(db, [parent_id], children[0].id)
     # Delegations follow: a copy covers part of the original's range, and each
     # child part of the parent's, so the holder keeps what they had.
     await grant_also_to(db, "address_set", set_copies)
     await grant_also_to(db, "subnet", {str(parent_id): [str(c.id) for c in children]})
-    return len(dep.service_attachments)
+    return len(dep.service_attachments), len(dep.wol_schedules)
+
+
+async def _split_reverse_zone_links(
+    db: AsyncSession, parent_id: uuid.UUID, child_nets: list[Any], children: list[Any]
+) -> None:
+    """Hand each reverse zone linked to the parent to the child whose network
+    overlaps the zone (its name says which), not all to the first child: a
+    child delete retires the zones linked to it, and a zone a live sibling
+    still lives in must stay linked to that sibling (#5669). A zone no child
+    overlaps stays with the generic rule (the first child)."""
+    zones = (
+        await db.execute(
+            select(DNSZone.id, DNSZone.name)
+            .where(DNSZone.linked_subnet_id == parent_id)
+            .execution_options(include_deleted=True)
+        )
+    ).all()
+    for zone_id, zone_name in zones:
+        covered = reverse_zone_network(zone_name)
+        if covered is None:
+            continue
+        # The first child the zone overlaps: the one holding its first
+        # address, or the first of all when the zone starts below the parent.
+        i = max(0, _child_at(covered.network_address, child_nets))
+        if i < len(children) and child_nets[i].version == covered.version:
+            if child_nets[i].overlaps(covered):
+                child = children[i]
+                # A set-based UPDATE like _repoint_links, not an ORM write: the
+                # audit-chain lock is already held here, and a zone row flushed
+                # after it is the #3503 lock-order violation.
+                await db.execute(
+                    update(DNSZone)
+                    .where(DNSZone.id == zone_id)
+                    .values(linked_subnet_id=child.id)
+                    .execution_options(synchronize_session=False, include_deleted=True)
+                )
 
 
 async def _repoint_links(db: AsyncSession, old_ids: list[uuid.UUID], new_id: uuid.UUID) -> None:
-    for _label, model, col in LINKS:
+    for _label, _plural, model, col in LINKS:
         await db.execute(
             update(model)
             .where(getattr(model, col).in_(old_ids))
@@ -423,7 +544,7 @@ def merge_conflicts(dep: Dependents) -> list[tuple[str, str]]:
     return out
 
 
-def merge_warnings(dep: Dependents) -> list[str]:
+def merge_warnings(dep: Dependents, *, name_schedules: bool = False) -> list[str]:
     out: list[str] = []
     if dep.address_sets:
         out.append(
@@ -448,6 +569,12 @@ def merge_warnings(dep: Dependents) -> list[str]:
             "Network service attachments on the sources move onto the merged subnet "
             "(a service attached to several sources keeps one attachment)."
         )
+    if dep.wol_schedules:
+        out.append(
+            f"{_wol_subject(dep, name_schedules)} target "
+            "a source subnet; "
+            "they are re-pointed to the merged subnet."
+        )
     if dep.subnet_grants:
         out.append(
             f"{dep.subnet_grants} permission grant(s) (role, API token or time-bound) name a "
@@ -456,18 +583,19 @@ def merge_warnings(dep: Dependents) -> list[str]:
             "to it; re-grant on the merged subnet afterwards if intended."
         )
     if dep.links:
-        what = ", ".join(f"{n} {k}" for k, n in sorted(dep.links.items()))
+        what = _count_links(dep)
         out.append(f"Links to the sources ({what}) are re-pointed to the merged subnet.")
     return out
 
 
 async def carry_for_merge(
     db: AsyncSession, source_ids: list[uuid.UUID], target_id: uuid.UUID, merged_id: uuid.UUID
-) -> int:
+) -> tuple[int, int]:
     """Carry the sources' dependents onto the merged subnet.
 
-    Returns how many services keep an attachment on the merged subnet, for
-    the merge's summary (and so its audit row).
+    Returns how many services keep an attachment on the merged subnet and how
+    many Wake-on-LAN schedules were re-pointed, for the merge's summary (and
+    so its audit row).
     """
     dep = await load_dependents(db, source_ids)
     for aset in dep.address_sets:
@@ -505,6 +633,7 @@ async def carry_for_merge(
     await db.flush()
     for att in kept_att.values():
         att.resource_id = merged_id
+    _retarget_wol(dep, {str(i): [str(merged_id)] for i in source_ids})
     await db.flush()
     await _repoint_links(db, source_ids, merged_id)
-    return len(kept_att)
+    return len(kept_att), len(dep.wol_schedules)

@@ -290,11 +290,12 @@ async def test_version_reveals_appliance_fields_when_authenticated(
     assert body["appliance_version"] == "2026.06.12-1"
 
 
-async def test_version_invalid_token_treated_as_anonymous(
+async def test_version_invalid_token_is_401(
     client: AsyncClient, db_session: AsyncSession, monkeypatch
 ) -> None:
-    """A garbage Bearer must not 401 the public endpoint — it falls back to
-    anonymous (appliance fields withheld), keeping the login-screen flow."""
+    """A garbage Bearer is a 401, not the anonymous answer (#5352): the
+    console's refresh-and-retry runs only on a 401. No header at all is
+    still the anonymous caller (``test_version_hides_appliance_fields_when_anonymous``)."""
     from app.config import settings
 
     await _ensure_settings(db_session)
@@ -303,6 +304,5 @@ async def test_version_invalid_token_treated_as_anonymous(
     monkeypatch.setattr(settings, "appliance_hostname", "ddi-prod-01")
 
     r = await client.get("/api/v1/version", headers={"Authorization": "Bearer not-a-real-token"})
-    assert r.status_code == 200, r.text
-    assert r.json()["appliance_hostname"] is None
-    assert r.json()["restricted"] is True
+    assert r.status_code == 401, r.text
+    assert "ddi-prod-01" not in r.text

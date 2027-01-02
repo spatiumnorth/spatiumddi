@@ -6,11 +6,16 @@ Drift buckets:
 - **missing**:    IPAM expects an A or PTR record (allocated IP with hostname
                   + an effective forward/reverse zone), but no record exists
                   (either ``ip.dns_record_id`` is NULL, or it points to a row
-                  that was deleted out-of-band).
+                  that was deleted out-of-band). Not an ``available`` address
+                  still carrying a released client's MAC or DUID, which is
+                  listed in ``held_back`` instead (#6134); the commit creates no
+                  record for it either (#6306).
 - **mismatched**: A record exists for the IP but its name/value differs from
                   what IPAM would create today (e.g. hostname was renamed but
                   the record didn't update, or someone edited the record
-                  manually in BIND).
+                  manually in BIND). Also a CNAME alias whose target is a
+                  name the address no longer has (#6028), unless an operator
+                  pointed it elsewhere.
 - **stale**:      A DNSRecord exists with ``auto_generated=True`` and an
                   ``ip_address_id`` that no longer points at a live address in
                   this subnet. Most commonly: the IPAddress was deleted but
@@ -36,11 +41,22 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dns_names import host_in_zone_error, publishable_host_owner_error
-from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
+from app.models.dns import DNSRecord, DNSServerGroup, DNSView, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
-from app.services.dns.record_identity import ptr_target_key, zone_target_readings
+from app.services.dns.alias_targets import (
+    cname_alias_target,
+    fqdn_key,
+    hand_edited_values,
+    host_names,
+)
+from app.services.dns.record_identity import (
+    address_value_key,
+    ptr_target_key,
+    zone_target_readings,
+)
 from app.services.integration_ownership import dns_record_owned_elsewhere
 from app.services.ipam.zone_binding import stored_uuid_list, stored_zone_uuid
+from app.services.tenancy import every_tenant
 
 logger = structlog.get_logger(__name__)
 
@@ -57,6 +73,9 @@ class MissingItem:
     expected_value: str
     zone_id: uuid.UUID
     zone_name: str
+    # #6229 — another address has this name too. Set for the preview only
+    # (``name_collisions.taken_record_keys``); applying is still allowed.
+    name_taken: bool = False
 
 
 @dataclass
@@ -64,7 +83,7 @@ class MismatchItem:
     record_id: uuid.UUID
     ip_id: uuid.UUID
     ip_address: str
-    record_type: Literal["A", "AAAA", "PTR"]
+    record_type: Literal["A", "AAAA", "PTR", "CNAME"]
     zone_id: uuid.UUID
     zone_name: str
     current_name: str
@@ -94,6 +113,32 @@ class StaleItem:
 
 
 @dataclass
+class BlockedItem:
+    """An address whose name a CNAME holds (#6090): no record can be written
+    there, so the sync offers nothing for it and removes nothing."""
+
+    ip_id: uuid.UUID
+    ip_address: str
+    hostname: str
+    zone_id: uuid.UUID
+    zone_name: str
+    reason: str
+    # The name the address is still published under, when there is one.
+    published_name: str | None = None
+
+
+@dataclass
+class HeldBackItem:
+    """A released address whose name is not published automatically (#6134)."""
+
+    ip_id: uuid.UUID
+    ip_address: str
+    hostname: str
+    # Its host records exist and keep answering; False means they are not there.
+    published: bool
+
+
+@dataclass
 class DriftReport:
     subnet_id: uuid.UUID
     forward_zone_id: uuid.UUID | None
@@ -103,6 +148,7 @@ class DriftReport:
     missing: list[MissingItem] = field(default_factory=list)
     mismatched: list[MismatchItem] = field(default_factory=list)
     stale: list[StaleItem] = field(default_factory=list)
+    blocked: list[BlockedItem] = field(default_factory=list)
     # Every reverse zone the subnet's addresses resolve to, in address order
     # (spatiumddi#1840: a /23 spans two, a /17 128). ``reverse_zone_id`` /
     # ``reverse_zone_name`` are the first of them, kept for older clients.
@@ -111,6 +157,23 @@ class DriftReport:
     # runs a cloud driver that has not opted in to auto-created reverse
     # zones: its PTRs are skipped, and this says why. None otherwise.
     reverse_zone_skipped_reason: str | None = None
+    # #5661 — set when addresses sit in a forward zone served in every view
+    # while their reverse zone is pinned to one view: the PTR answers there
+    # only, and the other views get none. None otherwise.
+    reverse_view_gap: str | None = None
+    # #6882 — the reverse zones Sync DNS will create when it is applied.
+    reverse_zones_to_create: list[str] = field(default_factory=list)
+    # #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
+    # nothing is created or deleted for them, and the operator is told.
+    held_back: list[HeldBackItem] = field(default_factory=list)
+    # #6157 — the zones of the subnet still waiting to be created on their
+    # agentless DNS server. Not drift: the records are right here and cannot be
+    # published there. The router words them for its reader.
+    pending_zones: list[DNSZone] = field(default_factory=list)
+    # #6306 — the records of those addresses taken out of ``missing``, as
+    # (ip_id, record_type, zone_id): the commit writes none of them. Not part
+    # of any API response.
+    held_back_records: list[tuple[uuid.UUID, str, uuid.UUID]] = field(default_factory=list)
 
 
 # ── Effective DNS resolution (duplicated minimally to avoid a router import) ─
@@ -172,6 +235,28 @@ async def bound_dns_groups(
         if stored_group is not None:
             groups.add(stored_group)
     return groups, forward_zone
+
+
+async def _reverse_zone_groups_elsewhere(
+    db: AsyncSession, subnet: Subnet, bound_groups: set[uuid.UUID]
+) -> list[str]:
+    """Names of the DNS groups NOT bound to ``subnet`` that hold a zone named as
+    one of its reverse zones (#5692)."""
+    # Local import: reverse_zone imports this module.
+    from app.services.dns.reverse_zone import compute_reverse_zone_names
+
+    try:
+        names = compute_reverse_zone_names(str(subnet.network))
+    except ValueError:
+        return []
+    rows = await db.execute(
+        select(DNSServerGroup.name)
+        .join(DNSZone, DNSZone.group_id == DNSServerGroup.id)
+        .where(DNSZone.name.in_(names), DNSZone.group_id.notin_(bound_groups))
+        .distinct()
+        .order_by(DNSServerGroup.name)
+    )
+    return list(rows.scalars().all())
 
 
 async def _effective_forward_zone_id(db: AsyncSession, subnet: Subnet) -> uuid.UUID | None:
@@ -440,11 +525,14 @@ async def load_reverse_candidates(
     # widen the search once an ancestor's settings have taken over.
     wide_groups = stored_uuid_list(group_ids) or own_groups
     if wide_groups:
-        rows = await db.execute(
-            select(DNSZone, Subnet.space_id, Subnet.network)
-            .outerjoin(Subnet, Subnet.id == DNSZone.linked_subnet_id)
-            .where(DNSZone.group_id.in_(wide_groups), reverse_owner_candidates())
-        )
+        # The owner's space and network, whoever asks (#844): through a
+        # tenant's filter another tenant's zone would read as ownerless.
+        with every_tenant(db):
+            rows = await db.execute(
+                select(DNSZone, Subnet.space_id, Subnet.network)
+                .outerjoin(Subnet, Subnet.id == DNSZone.linked_subnet_id)
+                .where(DNSZone.group_id.in_(wide_groups), reverse_owner_candidates())
+            )
         for z, space_id, network in rows.all():
             out[z.id] = ReverseCandidate(z, space_id, network, True)
     return list(out.values())
@@ -610,6 +698,12 @@ def forward_zone_ids_in_order(
     return ordered
 
 
+# Address statuses IPAM never publishes DNS for: the subnet's own network and
+# broadcast rows, and a deleted address kept as ``orphan``. The drift check
+# calls a record of one stale; the address import writes none (#6621).
+NO_DNS_STATUSES = frozenset({"network", "broadcast", "orphan"})
+
+
 async def address_own_forward_zone_id(db: AsyncSession, ip: IPAddress) -> uuid.UUID | None:
     """The address's own forward zone, when it has one that still exists.
 
@@ -632,8 +726,12 @@ async def address_own_forward_zone_id(db: AsyncSession, ip: IPAddress) -> uuid.U
 
 
 def _expected_a(hostname: str, addr: str, zone_name: str) -> tuple[str, str]:
-    """Returns (record_name, record_value) for the A record IPAM would create."""
-    return hostname, addr
+    """Returns (record_name, record_value) for the A record IPAM would create.
+
+    The owner is the lower-cased hostname: IPAM keeps the case as typed
+    (#5335) and ``_sync_dns_record`` folds it when it writes the record.
+    """
+    return hostname.lower(), addr
 
 
 def _own_alias_serves(recs: Sequence[DNSRecord], zone_id: uuid.UUID, name: str, rtype: str) -> bool:
@@ -663,7 +761,7 @@ def _expected_ptr(addr: str, hostname: str, zone_name: str) -> tuple[str, str]:
         label = "@"
     else:
         label = rev_full[: -(len(z) + 1)]
-    return label, hostname  # value rendered with trailing dot at apply time
+    return label, hostname.lower()  # value rendered with trailing dot at apply time
 
 
 async def compute_block_dns_drift(
@@ -769,11 +867,23 @@ async def _aggregate(db: AsyncSession, subnet_ids: Sequence[uuid.UUID]) -> Drift
         sub_ips = ips_by_subnet.get(sid, [])
         sub_recs = {ip.id: recs_by_ip.get(ip.id, []) for ip in sub_ips}
         sub_report = await compute_subnet_dns_drift(
-            db, sid, preloaded_ips=sub_ips, preloaded_recs_by_ip=sub_recs
+            db,
+            sid,
+            preloaded_ips=sub_ips,
+            preloaded_recs_by_ip=sub_recs,
+            honour_reverse_opt_out=True,
+        )
+        agg.reverse_zones_to_create.extend(
+            n for n in sub_report.reverse_zones_to_create if n not in agg.reverse_zones_to_create
         )
         agg.missing.extend(sub_report.missing)
         agg.mismatched.extend(sub_report.mismatched)
         agg.stale.extend(sub_report.stale)
+        agg.blocked.extend(sub_report.blocked)
+        agg.held_back.extend(sub_report.held_back)
+        # Subnets of one block can share a zone: say it once.
+        seen = {z.id for z in agg.pending_zones}
+        agg.pending_zones.extend(z for z in sub_report.pending_zones if z.id not in seen)
     return agg
 
 
@@ -816,12 +926,33 @@ async def cname_names_in_zone(db: AsyncSession, zone_id: uuid.UUID) -> set[str]:
     return {n for (n,) in rows.all()}
 
 
+_NO_REVERSE_ZONE = (
+    "No reverse zone covers this subnet in the DNS groups it is bound to, "
+    "so its PTR records are not written."
+)
+
+
+def _drop_not_written(report: DriftReport) -> None:
+    """Take back "its PTR records are not written" where applying this report
+    creates the reverse zone and writes them (#6882). With nothing to apply,
+    nothing is created and the sentence stands."""
+    reason = report.reverse_zone_skipped_reason
+    if (
+        reason
+        and reason.startswith(_NO_REVERSE_ZONE)
+        and report.reverse_zones_to_create
+        and (report.missing or report.mismatched or report.stale)
+    ):
+        report.reverse_zone_skipped_reason = reason.removeprefix(_NO_REVERSE_ZONE).strip() or None
+
+
 async def compute_subnet_dns_drift(
     db: AsyncSession,
     subnet_id: uuid.UUID,
     *,
     preloaded_ips: list[IPAddress] | None = None,
     preloaded_recs_by_ip: dict[uuid.UUID, list[DNSRecord]] | None = None,
+    honour_reverse_opt_out: bool = False,
 ) -> DriftReport:
     # ``preloaded_*`` let ``_aggregate`` batch the IP + auto-record loads once
     # across a whole block/space instead of re-querying per subnet (#483). When
@@ -866,6 +997,11 @@ async def compute_subnet_dns_drift(
         reverse_zone_name=reverse_zone.name if reverse_zone else None,
         reverse_zone_names=[z.name for z in subnet_rev_zones],
     )
+    report.pending_zones = [
+        z
+        for z in ([forward_zone] if forward_zone else []) + subnet_rev_zones
+        if z.agentless_create_due_at is not None
+    ]
     if not subnet_rev_zones:
         report.reverse_zone_skipped_reason = await _cloud_reverse_optout_reason(
             db, forward_zone, rev_group_ids
@@ -897,10 +1033,34 @@ async def compute_subnet_dns_drift(
                 "records for it."
             )
         if report.reverse_zone_skipped_reason is None and bound_groups:
-            report.reverse_zone_skipped_reason = (
-                "No reverse zone covers this subnet in the DNS groups it is bound to, "
-                "so its PTR records are not written."
-            )
+            report.reverse_zone_skipped_reason = _NO_REVERSE_ZONE
+            # #5692 — a subnet re-bound to another group leaves its PTRs in the
+            # reverse zone of the group it came from; say where they are.
+            elsewhere = await _reverse_zone_groups_elsewhere(db, subnet, bound_groups)
+            if elsewhere:
+                report.reverse_zone_skipped_reason += (
+                    " A reverse zone for it exists in DNS group "
+                    + ", ".join(repr(n) for n in elsewhere)
+                    + ", where its existing PTR records stay until they are moved with "
+                    "Move on that reverse zone."
+                )
+
+    # #6882 — the zones Apply's reverse-zone backfill will make, by the rule it
+    # follows: Sync DNS on this subnet overrides a create-time opt-out (#2735),
+    # on a block or a space it does not.
+    from app.services.dns.reverse_zone import (  # noqa: PLC0415
+        compute_reverse_zone_names,
+        plan_reverse_zones,
+    )
+
+    try:
+        rev_names = compute_reverse_zone_names(str(subnet.network))
+    except ValueError:
+        rev_names = []
+    if rev_names:
+        _, report.reverse_zones_to_create = await plan_reverse_zones(
+            db, subnet, rev_names, honour_opt_out=honour_reverse_opt_out
+        )
 
     # All live IPs in the subnet (batched by the caller, else loaded here).
     if preloaded_ips is not None:
@@ -1070,6 +1230,13 @@ async def compute_subnet_dns_drift(
         for ip_row in ips
         for z in forward_zone_ids_in_order(ip_row.forward_zone_id, ip_row.extra_zone_ids)
     }
+    # A CNAME alias may live in a zone the address has since left (#6028).
+    wanted_zone_ids |= {
+        r.zone_id
+        for rs in recs_by_ip.values()
+        for r in rs
+        if r.ip_alias and r.record_type == "CNAME"
+    }
     zones_by_id: dict[uuid.UUID, DNSZone] = {}
     if wanted_zone_ids:
         zones_by_id = {
@@ -1079,6 +1246,9 @@ async def compute_subnet_dns_drift(
             .all()
         }
     extra_zones_by_id = {zid: z for zid, z in zones_by_id.items() if ipam_authors_zone(z)}
+    # CNAME aliases not at a current name of their address, judged together
+    # after the walk so their edit history is one query (#6028).
+    stray_aliases: list[tuple[IPAddress, DNSRecord, DNSZone, str]] = []
     if forward_zone is not None:
         zones_by_id.setdefault(forward_zone.id, forward_zone)
 
@@ -1103,6 +1273,10 @@ async def compute_subnet_dns_drift(
         ).all():
             ptr_zone_names[zid] = zname
 
+    # #5661 — reverse zones (name -> view id) holding the PTR of an address
+    # whose forward zone is served in every view; see ``reverse_view_gap``.
+    view_gap: dict[str, uuid.UUID] = {}
+
     # Walk each live IP and classify.
     for ip in ips:
         # #2104 — the address's own zone, else the subnet's (see above). A
@@ -1119,7 +1293,7 @@ async def compute_subnet_dns_drift(
         # A blank or whitespace-only name is no name: its records are stale
         # (offered for deletion), never an update to a blank owner.
         if (
-            ip.status in ("network", "broadcast", "orphan")
+            ip.status in NO_DNS_STATUSES
             or ip.hostname is None
             or not ip.hostname.strip()
             or dns_suppressed
@@ -1144,7 +1318,7 @@ async def compute_subnet_dns_drift(
                         ip_id=ip.id,
                         blank_name_host_record=(
                             blank_name
-                            and ip.status not in ("network", "broadcast", "orphan")
+                            and ip.status not in NO_DNS_STATUSES
                             and not dns_suppressed
                             and not r.ip_alias
                             and r.record_type in ("A", "AAAA", "PTR")
@@ -1205,13 +1379,101 @@ async def compute_subnet_dns_drift(
         # ``_sync_dns_record``. Renaming the IP turns forward sync back on.
         is_default_gateway = ip.hostname == "gateway"
 
+        # ── A CNAME at the name (#6090) ──────────────────────────────────────
+        # ``_sync_dns_record`` writes no host record beside one. An address
+        # that is published keeps all it has, so nothing is offered for it but
+        # an additional zone that has no record of it (#6230); one with nothing
+        # published just has no A / AAAA and no PTR.
+        blocked_primary = False
+        # Names an additional zone still serves, which its aliases stay on.
+        kept_here: set[str] = set()
+        # The names a CNAME holds: no alias can be pointed at one (#6205).
+        held_names: set[str] = set()
+        for name_zone in [ip_zone, *extra_zones]:
+            if (
+                name_zone is None
+                or unpublishable
+                or is_default_gateway
+                or not ipam_authors_zone(name_zone)
+                or ip.hostname.lower() not in await _cname_names(name_zone.id)
+                or any(
+                    r.zone_id == name_zone.id and r.name.lower() == ip.hostname.lower()
+                    for r in ip_forward_records
+                )
+            ):
+                continue
+            primary = ip_zone is not None and name_zone.id == ip_zone.id
+            held_names.add(fqdn_key(f"{ip.hostname.lower()}.{name_zone.name}"))
+            held = [r for r in ip_forward_records if primary or r.zone_id == name_zone.id]
+            # The record's own name: its zone may be one no address names now.
+            # The old name before the present one, which an additional zone may
+            # hold, and always the same of several (#7540).
+            kept = min(
+                held,
+                key=lambda r: (r.name.lower() == (ip.hostname or "").lower(), r.fqdn.lower()),
+                default=None,
+            )
+            published = kept.fqdn.rstrip(".") if kept else None
+            reason = (
+                f"{ip.hostname.lower()}.{name_zone.name.rstrip('.')} holds a CNAME, so no "
+                f"{forward_rtype} record can be published there. "
+            )
+            reason += (
+                f"{published} keeps its records until the CNAME is deleted or the address "
+                "is renamed."
+                if published
+                else "Delete the CNAME, or rename the address."
+            )
+            report.blocked.append(
+                BlockedItem(
+                    ip_id=ip.id,
+                    ip_address=str(ip.address),
+                    hostname=ip.hostname,
+                    zone_id=name_zone.id,
+                    zone_name=name_zone.name,
+                    reason=reason,
+                    published_name=published,
+                )
+            )
+            if primary:
+                blocked_primary = True
+            else:
+                kept_here |= {fqdn_key(r.fqdn) for r in held}
+                extra_zones = [z for z in extra_zones if z.id != name_zone.id]
+                primary_forward_records = [
+                    r for r in primary_forward_records if r.zone_id != name_zone.id
+                ]
+        if blocked_primary and ip_forward_records:
+            # #6230 — the published records stay on the old name; an additional
+            # zone that has none is still owed the new one.
+            for xz in [] if is_default_gateway else extra_zones:
+                x_name, x_value = _expected_a(ip.hostname, str(ip.address), xz.name)
+                if not any(r.zone_id == xz.id for r in ip_forward_records) and not (
+                    _own_alias_serves(recs_by_ip.get(ip.id, []), xz.id, x_name, forward_rtype)
+                ):
+                    report.missing.append(
+                        MissingItem(
+                            ip_id=ip.id,
+                            ip_address=str(ip.address),
+                            hostname=ip.hostname,
+                            record_type=forward_rtype,
+                            expected_name=x_name,
+                            expected_value=x_value,
+                            zone_id=xz.id,
+                            zone_name=xz.name,
+                        )
+                    )
+            continue
+
         # ── Forward A / AAAA ─────────────────────────────────────────────────
         # Only in a zone IPAM authors (spatiumddi#1633). A forwarder, a
         # secondary or a stub as the subnet's zone still names its hosts (the
         # PTR below points into it), but takes no A/AAAA from IPAM, so none is
         # expected; a row an earlier release wrote there leaves, with no op,
         # the next time IPAM syncs the address.
-        if (
+        if blocked_primary:
+            pass  # reported above; nothing of it can be written
+        elif (
             ip_zone
             and not primary_unpublishable
             and ipam_authors_zone(ip_zone)
@@ -1242,7 +1504,7 @@ async def compute_subnet_dns_drift(
                     if (
                         r.record_type != forward_rtype
                         or r.zone_id != ip_zone.id
-                        or r.name != exp_name
+                        or r.name.lower() != exp_name
                         or r.value != exp_value
                     ):
                         report.mismatched.append(
@@ -1320,7 +1582,11 @@ async def compute_subnet_dns_drift(
                         )
                     )
                 for r in x_recs:
-                    if r.record_type != forward_rtype or r.name != x_name or r.value != x_value:
+                    if (
+                        r.record_type != forward_rtype
+                        or r.name.lower() != x_name
+                        or r.value != x_value
+                    ):
                         report.mismatched.append(
                             MismatchItem(
                                 record_id=r.id,
@@ -1335,6 +1601,20 @@ async def compute_subnet_dns_drift(
                                 expected_value=x_value,
                             )
                         )
+
+        # ── CNAME aliases (#6028) ────────────────────────────────────────────
+        if ip_zone and not unpublishable:
+            host_zones = [ip_zone.name, *(z.name for z in extra_zones)]
+            current = host_names(ip.hostname.lower(), host_zones) | kept_here
+            for r in recs_by_ip.get(ip.id, []):
+                if not (r.ip_alias and r.record_type == "CNAME") or fqdn_key(r.value) in current:
+                    continue
+                alias_zone = zones_by_id.get(r.zone_id)
+                if alias_zone is None or not ipam_authors_zone(alias_zone):
+                    continue
+                target = cname_alias_target(ip.hostname.lower(), alias_zone.name, host_zones)
+                if target not in held_names and target != fqdn_key(f"{r.name}.{alias_zone.name}"):
+                    stray_aliases.append((ip, r, alias_zone, target))
 
         # ── Reverse PTR ──────────────────────────────────────────────────────
         # Require BOTH zones: a PTR value has to be an FQDN, which means we
@@ -1354,15 +1634,18 @@ async def compute_subnet_dns_drift(
             )
         except ValueError:
             continue
-        if rz and ip_zone and primary_unpublishable:
+        if rz and ip_zone and (primary_unpublishable or blocked_primary):
             # Nothing the commit could write; see ``primary_unpublishable``.
             pass
         elif rz and ip_zone:
             try:
                 exp_label, _ = _expected_ptr(str(ip.address), ip.hostname, rz.name)
-                exp_value = (ip.hostname + "." + ip_zone.name.rstrip(".")).rstrip(".") + "."
+                exp_value = (ip.hostname.lower() + "." + ip_zone.name.rstrip(".")).rstrip(".") + "."
             except ValueError:
                 continue
+
+            if ip_zone.view_id is None and rz.view_id is not None:
+                view_gap.setdefault(rz.name, rz.view_id)
 
             if exp_label.lower() in await _cname_names(rz.id):
                 # #4796 — a CNAME at the label (RFC 2317) holds no PTR, and
@@ -1396,7 +1679,7 @@ async def compute_subnet_dns_drift(
                 )
             else:
                 for r in ip_ptr_records:
-                    if r.zone_id != rz.id or r.name != exp_label or r.value != exp_value:
+                    if r.zone_id != rz.id or r.name != exp_label or r.value.lower() != exp_value:
                         report.mismatched.append(
                             MismatchItem(
                                 record_id=r.id,
@@ -1429,8 +1712,103 @@ async def compute_subnet_dns_drift(
                     )
                 )
 
+    if view_gap:
+        view_names = {
+            vid: vname
+            for vid, vname in (
+                await db.execute(
+                    select(DNSView.id, DNSView.name).where(DNSView.id.in_(view_gap.values()))
+                )
+            ).all()
+        }
+        pinned = ", ".join(
+            f"{name} (view {view_names.get(vid, vid)})" for name, vid in sorted(view_gap.items())
+        )
+        report.reverse_view_gap = (
+            "Some addresses are in a forward zone served in every view, but their "
+            f"reverse zone is pinned to one view: {pinned}. Their PTR records answer "
+            "in that view only, so the other views serve the names with no reverse. "
+            "Set the reverse zone's view to none (Edit Zone) to serve it in every view."
+        )
+
+    edited = await hand_edited_values(db, [r.id for _, r, _, _ in stray_aliases])
+    for ip, r, alias_zone, target in stray_aliases:
+        if r.id in edited:
+            continue
+        report.mismatched.append(
+            MismatchItem(
+                record_id=r.id,
+                ip_id=ip.id,
+                ip_address=str(ip.address),
+                record_type="CNAME",
+                zone_id=alias_zone.id,
+                zone_name=alias_zone.name,
+                current_name=r.name,
+                current_value=r.value,
+                expected_name=r.name,
+                expected_value=target,
+            )
+        )
+
     report.missing = await _drop_operator_held(db, report.missing)
+    _hold_back_released(report, ips, recs_by_ip)
+    _drop_not_written(report)
     return report
+
+
+def is_released_address(ip: IPAddress) -> bool:
+    """A free address that still carries a client's MAC or DUID (#6134).
+
+    Its holder released it (before #6134, a deleted DHCP reservation left the
+    name too), so publishing its name would answer for a host that is gone. An
+    ``available`` address with a name alone, one an operator typed, is not one.
+    """
+    return bool(ip.status == "available" and (ip.mac_address or ip.duid) and not ip.auto_from_lease)
+
+
+def is_held_back(ip: IPAddress) -> bool:
+    """An address whose name Sync DNS does not publish: released, and still
+    named. The report and the commit both ask this (#6306)."""
+    return is_released_address(ip) and bool((ip.hostname or "").strip())
+
+
+def _hold_back_released(
+    report: DriftReport,
+    ips: Sequence[IPAddress],
+    recs_by_ip: dict[uuid.UUID, list[DNSRecord]],
+) -> None:
+    """Move released addresses out of ``missing`` and into ``held_back`` (#6134).
+
+    Said rather than silently skipped. An address whose name is still published
+    (an earlier sync republished it, or an operator typed the MAC and the name)
+    is listed too: the two cannot be told apart, so it is not called stale.
+    """
+    released = {ip.id: ip for ip in ips if is_held_back(ip)}
+    if not released:
+        return
+    report.held_back_records = [
+        (m.ip_id, m.record_type, m.zone_id) for m in report.missing if m.ip_id in released
+    ]
+    unpublished = {m.ip_id for m in report.missing if m.ip_id in released}
+    report.missing = [m for m in report.missing if m.ip_id not in released]
+    # One whose name a CNAME holds as well (#6090) is said here only: deleting
+    # the CNAME, as the other list advises, would not publish it.
+    unpublished |= {b.ip_id for b in report.blocked if b.ip_id in released}
+    report.blocked = [b for b in report.blocked if b.ip_id not in released]
+    for ip_id, ip in released.items():
+        published = any(
+            not r.ip_alias and r.record_type in ("A", "AAAA", "PTR")
+            for r in recs_by_ip.get(ip_id, [])
+        )
+        if published or ip_id in unpublished:
+            report.held_back.append(
+                HeldBackItem(
+                    ip_id=ip_id,
+                    ip_address=str(ip.address),
+                    hostname=ip.hostname or "",
+                    published=published,
+                )
+            )
 
 
 def _rr_identity(
@@ -1447,6 +1825,8 @@ def _rr_identity(
     BIND9 / Technitium / Windows Path A, so it does not hide a missing PTR
     there."""
     v = value.strip()
+    if rtype.upper() in ("A", "AAAA"):
+        v = address_value_key(v)  # one address however it is spelled (#5826)
     if rtype.upper() == "PTR" and zone_id in readings:
         zone_name, relative = readings[zone_id]
         v = ptr_target_key(v, zone_name, relative=relative)
@@ -1461,6 +1841,11 @@ async def _drop_operator_held(db: AsyncSession, missing: list[MissingItem]) -> l
     linked by ``ip_address_id``, so the classifier above cannot see it. Without
     this, an adopted address reads as missing on every check, and applying the
     sync changes nothing.
+
+    A record the address is linked to (``dns_record_id``, which Populate from
+    DNS sets, #2251) counts whatever view it is scoped to: applying the sync
+    would write a record of no view beside it, which every view of the zone
+    renders (#5826).
     """
     if not missing:
         return missing
@@ -1486,9 +1871,28 @@ async def _drop_operator_held(db: AsyncSession, missing: list[MissingItem]) -> l
         db, {m.zone_id for m in missing if m.record_type.upper() == "PTR"}
     )
     held = {_rr_identity(z, n, t, v, readings) for z, n, t, v in rows}
+    linked_rows = (
+        await db.execute(
+            select(
+                IPAddress.id,
+                DNSRecord.zone_id,
+                DNSRecord.name,
+                DNSRecord.record_type,
+                DNSRecord.value,
+            )
+            .join(DNSRecord, DNSRecord.id == IPAddress.dns_record_id)
+            .where(
+                IPAddress.id.in_({m.ip_id for m in missing}),
+                DNSRecord.auto_generated.is_(False),
+                func.upper(DNSRecord.record_type).in_(["A", "AAAA"]),
+            )
+        )
+    ).all()
+    linked = {(i, _rr_identity(z, n, t, v, readings)) for i, z, n, t, v in linked_rows}
+
+    def _identity(m: MissingItem) -> tuple[str, ...]:
+        return _rr_identity(m.zone_id, m.expected_name, m.record_type, m.expected_value, readings)
+
     return [
-        m
-        for m in missing
-        if _rr_identity(m.zone_id, m.expected_name, m.record_type, m.expected_value, readings)
-        not in held
+        m for m in missing if _identity(m) not in held and (m.ip_id, _identity(m)) not in linked
     ]

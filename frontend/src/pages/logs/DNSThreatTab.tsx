@@ -39,6 +39,9 @@ import {
 } from "@/lib/api";
 
 const NEEDS_MUTE = "Requires write permission on servers";
+// What to look at when the newest hours have no score.
+const CHECK_SCORING =
+  "Check that a DNS server group has query logging enabled and that the workers are running (Dashboard → Platform Health).";
 
 /**
  * Logs → DNS Threat (issue #699).
@@ -54,7 +57,8 @@ const NEEDS_MUTE = "Requires write permission on servers";
  *    when the default-off module is on AND a DNS group has query
  *    logging enabled, so "nothing here" has two very different
  *    meanings. The empty state says which one it is rather than
- *    rendering a reassuring blank.
+ *    rendering a reassuring blank. The same goes for the newest hours
+ *    of a window that were not scored (#7104).
  * 2. **The score always shows its working.** Every signal is listed
  *    with its contribution, including the ones that scored zero, so an
  *    operator can see what was considered — "your entropy is fine,
@@ -333,6 +337,14 @@ export function DNSThreatTab() {
 
   const rows = q.data ?? [];
   const summary = summaryQ.data;
+  // An hour that nobody scored has no row, so the counts alone give an
+  // all-clear for hours that were never looked at (#7104). The newest scored
+  // hour is named as the Window column names it.
+  const scoredUntil = summary?.scored_until
+    ? new Date(summary.scored_until).toLocaleString()
+    : null;
+  const behind = scoredUntil !== null && summary?.up_to_date === false;
+  const current = summary?.has_data === true && !behind;
 
   // Counts come from data already fetched. A count is left out (undefined)
   // while its query is unresolved, and for the RPZ tables when the pipeline
@@ -540,21 +552,44 @@ export function DNSThreatTab() {
             </label>
             {summary && (
               <div className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
+                {current ? (
+                  <ShieldCheck className="h-4 w-4" />
+                ) : (
+                  <AlertTriangle className="h-4 w-4 text-amber-500" />
+                )}
                 {summary.has_data ? (
                   <>
-                    <ShieldCheck className="h-4 w-4" />
                     {countNoun(summary.windows_scored, "window")} ·{" "}
                     {countNoun(summary.clients_seen, "client")} scored
                   </>
+                ) : behind ? (
+                  "No windows scored in this period"
                 ) : (
-                  <>
-                    <AlertTriangle className="h-4 w-4 text-amber-500" />
-                    No windows scored yet
-                  </>
+                  "No windows scored yet"
+                )}
+                {(summary.has_data || behind) && scoredUntil && (
+                  <> · newest: {scoredUntil}</>
                 )}
               </div>
             )}
           </div>
+
+          {behind && rows.length > 0 && (
+            <p
+              role="note"
+              className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-2 text-xs text-amber-700 dark:text-amber-300"
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span>
+                <strong>
+                  Nothing newer than {scoredUntil} has been scored.
+                </strong>{" "}
+                Since then either no queries were logged or the scoring has
+                stopped, so clients and hours can be missing from this list.{" "}
+                {CHECK_SCORING}
+              </span>
+            </p>
+          )}
 
           {q.isLoading ? (
             <div className="flex items-center gap-2 rounded-lg border bg-card px-4 py-6 text-sm text-muted-foreground">
@@ -568,19 +603,34 @@ export function DNSThreatTab() {
           ) : rows.length === 0 ? (
             <div className="rounded-lg border bg-card p-6">
               <div className="flex items-start gap-3">
-                {summary?.has_data ? (
+                {current ? (
                   <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                 ) : (
                   <ShieldQuestion className="mt-0.5 h-5 w-5 shrink-0 text-amber-500" />
                 )}
                 <div>
                   <h3 className="text-sm font-semibold">
-                    {summary?.has_data
-                      ? "Nothing scoring above the threshold"
-                      : "No data to score yet"}
+                    {behind
+                      ? `Nothing newer than ${scoredUntil} has been scored`
+                      : summary?.has_data
+                        ? "Nothing scoring above the threshold"
+                        : "No data to score yet"}
                   </h3>
                   <p className="mt-1 max-w-2xl text-xs text-muted-foreground">
-                    {summary?.has_data ? (
+                    {summary && behind ? (
+                      <>
+                        {summary.has_data && (
+                          <>
+                            {summary.clients_seen} client(s) were scored up to
+                            then and none crossed {minScore}.{" "}
+                          </>
+                        )}
+                        Since then either no queries were logged or the scoring
+                        has stopped, which is{" "}
+                        <strong>not the same as an all-clear</strong>.{" "}
+                        {CHECK_SCORING}
+                      </>
+                    ) : summary?.has_data ? (
                       <>
                         {summary.clients_seen} client(s) were scored over this
                         window and none crossed {minScore}. Lower the minimum

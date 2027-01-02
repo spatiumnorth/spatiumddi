@@ -67,7 +67,8 @@ class StaticAssignmentDef:
     """A reservation (MAC/client-id → IP) inside a scope."""
 
     ip_address: str
-    mac_address: str
+    # ``None`` for a DUID-only DHCPv6 reservation (#3900).
+    mac_address: str | None
     hostname: str = ""
     client_id: str | None = None
     options_override: dict[str, Any] | None = None
@@ -99,6 +100,11 @@ class ClientClassDef:
         return self.address_family in (family, "dual")
 
 
+# #6539: true for iPXE and nothing else (it sends the four letters as its
+# user class, option 77, with no length byte). The agent renderer has a copy.
+IPXE_USER_CLASS_TEST = "substring(option[77].hex,0,4) == 'iPXE'"
+
+
 @dataclass(frozen=True)
 class PXEClassDef:
     """A rendered PXE / iPXE client class (issue #51).
@@ -108,14 +114,19 @@ class PXEClassDef:
     relying on Kea's global option-data — the boot file the client
     pulls is what differentiates BIOS / UEFI / HTTP-boot
     architectures, so each match must override these fields. Kea
-    evaluates classes in declared order; we render in (priority ASC,
-    profile_id ASC, match_id ASC) so config diffs stay stable.
+    evaluates classes in declared order; we render chain rules first
+    (#6539), then in (priority ASC, profile_id ASC, match_id ASC) so
+    config diffs stay stable.
 
     ``match_expression`` is the Kea ``test`` expression composed
     from the operator's ``vendor_class_match`` (option 60 substring)
     and ``arch_codes`` (option 93 enumeration) on
-    ``DHCPPXEArchMatch``. Empty match = always match (paired with a
-    low priority so it acts as a fallthrough).
+    ``DHCPPXEArchMatch``, plus the iPXE user class for a chain rule.
+    Empty match = always match (paired with a low priority so it acts
+    as a fallthrough).
+
+    ``excludes_ipxe`` is set on a first-stage rule of a profile that has
+    a chain rule: its boot fields are not for iPXE (#6539).
     """
 
     name: str
@@ -123,6 +134,7 @@ class PXEClassDef:
     next_server: str
     boot_file_name: str
     is_ipxe_chain: bool = False
+    excludes_ipxe: bool = False
 
 
 @dataclass(frozen=True)
@@ -159,13 +171,40 @@ class DevicePolicyClassDef:
     ``match_expression`` is already compiled (see
     ``services.dhcp.device_policy``) and is never empty here: the
     assembler drops a policy that compiles to nothing rather than
-    emitting a testless class, which Kea treats as *match everything*.
+    emitting a testless class, which Kea assigns to no packet (#3404).
     """
 
     name: str
     match_expression: str
     options: dict[str, Any] = field(default_factory=dict)
     lease_time: int | None = None
+
+
+@dataclass(frozen=True)
+class MACSyncResult:
+    """What one :meth:`DHCPDriver.sync_mac_blocks` changed and saw."""
+
+    added: int = 0
+    removed: int = 0
+    #: Whether the server enforces its deny list now. ``None`` when the
+    #: driver has no such list, so nothing was read.
+    deny_enabled: bool | None = None
+    #: True when this sync switched the deny list on.
+    enabled_now: bool = False
+    #: Deny entries that are not SpatiumDDI's, as ``{"mac", "description"}``.
+    #: They are never removed.
+    others: tuple[dict[str, str], ...] = ()
+    #: Rows of ``DHCPServer.deny_legacy_blocks`` whose entry the server still
+    #: has to accept a change for; the caller keeps only these.
+    legacy_pending: tuple[dict[str, str], ...] = ()
+
+
+class MACSyncError(RuntimeError):
+    """A deny-list change the server refused; ``result`` is what did happen."""
+
+    def __init__(self, message: str, result: MACSyncResult) -> None:
+        super().__init__(message)
+        self.result = result
 
 
 @dataclass(frozen=True)
@@ -222,6 +261,14 @@ class ScopeDef:
     # Empty (the default) = no PXE class answers this scope. v4 scopes only,
     # like the classes themselves.
     pxe_class_names: tuple[str, ...] = ()
+    # #6420: the names (in ``ConfigBundle.phone_classes``) of the phone profiles
+    # without an option 60 match that are attached to this scope. Such a profile
+    # answers every client of its scopes and of no other. v4 scopes only.
+    phone_class_names: tuple[str, ...] = ()
+    # #6867 — the id Kea files the subnet's leases under, stored on the scope so
+    # that it outlives a change of the CIDR. ``None`` = the agent makes it from
+    # the CIDR.
+    kea_subnet_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -291,6 +338,24 @@ class FailoverConfig:
     tls_key_pem: str | None = field(default=None, repr=False)
 
 
+def _scope_payload(scope: ScopeDef) -> dict[str, Any]:
+    """``asdict(scope)`` for the ETag, without ``phone_class_names`` (#6420)
+    when it is empty, so a scope that does not use it keeps its etag."""
+    payload = asdict(scope)
+    if not scope.phone_class_names:
+        del payload["phone_class_names"]
+    return payload
+
+
+def _pxe_payload(p: PXEClassDef) -> dict[str, Any]:
+    """``asdict(p)`` for the ETag, without ``excludes_ipxe`` (#6539) when it is
+    false, so a profile with no chain rule keeps its etag."""
+    payload = asdict(p)
+    if not p.excludes_ipxe:
+        del payload["excludes_ipxe"]
+    return payload
+
+
 @dataclass
 class ConfigBundle:
     """Everything an agent needs to configure and run a DHCP daemon.
@@ -345,12 +410,34 @@ class ConfigBundle:
     # at the cost of the two per-packet log codes that carry the source
     # address and interface). See DHCPServerGroup.kea_packet_logging.
     kea_packet_logging: bool = True
+    # #54 — keep each client's relay agent information (option 82) on its
+    # lease, so a unicast renewal, which never carries option 82, still
+    # matches the class its pool is restricted to. Set when a Dhcp4 client
+    # class of the group tests option 82 (``option_validation.
+    # relay_info_retention``). Kea renders it as ``stash-agent-options`` +
+    # ``store-extended-info``; the Windows driver ignores it. Hashed into the
+    # ETag only when True, so a group with no such class keeps its ETag.
+    relay_info_retention: bool = False
     # IPv6 Router-Advertisement config (issue #524) — one entry per
     # RA-enabled IPv6 subnet the server's group serves. ``radvd_conf`` is
     # the pre-rendered radvd.conf text the agent writes verbatim; the
     # structured ``ra_configs`` rides along for the etag + debug/MCP view.
     ra_configs: tuple[RAConfigDef, ...] = ()
     radvd_conf: str = ""
+    # #3790 — incremental subnet apply. ``None`` = the agent reloads the whole
+    # config on every change, as before. Otherwise ``{"ok": True, "role":
+    # "standalone" | "primary" | "standby", "partner_applied_subnet_ids":
+    # [...] | None}``: the agent may apply a subnet-only change through Kea's
+    # subnet_cmds / host_cmds hooks, and in an HA pair applies the ordering
+    # rule (the standby carries desired + what the primary has, the primary
+    # carries desired limited to what the standby has).
+    incremental: dict[str, Any] | None = None
+    # #5704 — run the agent's DISCOVER watch. True while an enabled
+    # ``dhcp_discover_flood`` alert rule exists and this is a Kea agent server.
+    # Hashed into the ETag only when True (so every other bundle keeps its
+    # etag); the wire bundle carries it either way, so an agent told to stop
+    # hears it rather than inferring it from a missing key.
+    discover_watch: bool = False
 
     def compute_etag(self) -> str:
         """Compute a stable SHA-256 of the bundle contents (excluding etag/timestamp)."""
@@ -360,10 +447,10 @@ class ConfigBundle:
             "driver": self.driver,
             "roles": sorted(self.roles),
             "options": asdict(self.options),
-            "scopes": [asdict(s) for s in self.scopes],
+            "scopes": [_scope_payload(s) for s in self.scopes],
             "client_classes": [asdict(c) for c in self.client_classes],
             "mac_blocks": [asdict(m) for m in self.mac_blocks],
-            "pxe_classes": [asdict(p) for p in self.pxe_classes],
+            "pxe_classes": [_pxe_payload(p) for p in self.pxe_classes],
             "phone_classes": [asdict(c) for c in self.phone_classes],
             "device_policy_classes": [asdict(c) for c in self.device_policy_classes],
             "failover": asdict(self.failover) if self.failover else None,
@@ -375,6 +462,15 @@ class ConfigBundle:
             "ra_configs": [asdict(r) for r in self.ra_configs],
             "radvd_conf": self.radvd_conf,
         }
+        # #54 — only when set: adding the key unconditionally would move the
+        # ETag of every group on upgrade and re-push a config nothing changed.
+        if self.relay_info_retention:
+            payload["relay_info_retention"] = True
+        # Only when set, so every bundle that does not use it keeps its etag.
+        if self.incremental is not None:
+            payload["incremental"] = self.incremental
+        if self.discover_watch:
+            payload["discover_watch"] = True
         blob = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
         return "sha256:" + hashlib.sha256(blob).hexdigest()
 
@@ -486,6 +582,11 @@ class DHCPDriver(ABC):
     # than decided in a router, so a new driver states its own spelling
     # instead of silently getting Kea's.
     raw_option_spelling: str = "code"
+    # #7468 — whether a server of this driver is ever told of its group's MAC
+    # blocks, by the ConfigBundle or by ``sync_mac_blocks``. False unless the
+    # driver says so, so a new one is reported as not enforcing them rather
+    # than shown as if it did.
+    enforces_mac_blocks: bool = False
 
     @abstractmethod
     def render_config(self, bundle: ConfigBundle) -> str:
@@ -606,7 +707,7 @@ class DHCPDriver(ABC):
 
     async def sync_mac_blocks(
         self, server: Any, *, desired: Sequence[MACBlockDef]
-    ) -> tuple[int, int]:
+    ) -> MACSyncResult:
         """Reconcile the server's MAC deny-list against ``desired``.
 
         Windows DHCP has a server-level deny filter list that we keep in
@@ -614,11 +715,12 @@ class DHCPDriver(ABC):
         drivers do NOT implement this: their blocklist ships via the
         ConfigBundle + rendered DROP class, not as a per-object write.
 
-        Returns ``(added, removed)``. Drivers that don't need to push
-        per-object MAC filters (everything except Windows) inherit this
-        default no-op — the bundle path covers them.
+        Drivers that push no per-object MAC filter inherit this default no-op.
+        Whether the blocks reach their servers by another way is what
+        ``enforces_mac_blocks`` says: they do for Kea (the bundle), and not
+        for FortiGate (#7468).
         """
-        return (0, 0)
+        return MACSyncResult()
 
 
 __all__ = [
@@ -629,6 +731,8 @@ __all__ = [
     "ExclusionItem",
     "ExclusionResult",
     "MACBlockDef",
+    "MACSyncError",
+    "MACSyncResult",
     "PXEClassDef",
     "PhoneClassDef",
     "PoolDef",

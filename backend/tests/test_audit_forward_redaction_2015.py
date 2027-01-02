@@ -126,7 +126,8 @@ _TRANSPORT = {"syslog": "_send_syslog", "webhook": "_send_webhook", "smtp": "_se
 
 
 async def _deliver(target: dict[str, Any], payload: dict[str, Any]) -> str:
-    with patch.object(svc, _TRANSPORT[target["kind"]], new=AsyncMock()) as mock_send:
+    # ``{}``: what ``_send_smtp`` returns when no recipient was refused.
+    with patch.object(svc, _TRANSPORT[target["kind"]], new=AsyncMock(return_value={})) as mock_send:
         outcome = await svc._deliver_to_target(target, payload)  # noqa: SLF001
     assert outcome == svc.DELIVERED
     assert mock_send.await_count == 1
@@ -243,6 +244,7 @@ def test_transports_are_reached_only_through_the_redacting_chokepoint() -> None:
                 "render_log_stream_lines",
                 "_deliver_log_stream_batch",
                 "_send_syslog",
+                "deliver_report_mail",  # scheduled-report mail (#4494): aggregate rows
             }
             for node in ast.walk(func):
                 if isinstance(node, ast.Call) and _called_name(node) in _SINKS and not allowed:

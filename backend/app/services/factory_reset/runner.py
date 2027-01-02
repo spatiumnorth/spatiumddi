@@ -62,6 +62,7 @@ from app.services.ipam.zone_binding import (
     prune_dead_group_ids_asyncpg,
     prune_dead_zone_ids_asyncpg,
 )
+from app.services.superadmin_grant import load_model
 
 logger = structlog.get_logger(__name__)
 
@@ -212,9 +213,11 @@ async def _acquire_lock_or_raise() -> Any:
     Returns the redis client so the caller can release it.
     """
     from app.config import settings  # noqa: PLC0415
-    from app.core.redis_client import make_async_redis  # noqa: PLC0415
+    from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis  # noqa: PLC0415
 
-    client = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+    client = make_async_redis(
+        settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+    )
     acquired = await client.set(RESET_LOCK_KEY, "1", nx=True, ex=RESET_LOCK_TTL_SECONDS)
     if not acquired:
         await client.aclose()
@@ -239,6 +242,26 @@ async def _release_lock(client: Any) -> None:
 
 
 # ── Preview ──────────────────────────────────────────────────────────
+
+
+async def _sign_in_loss(
+    db: AsyncSession, targets: list[FactorySection], calling_user_id: UUID
+) -> str | None:
+    """Why the ``auth_rbac`` wipe would leave no superadmin able to sign in
+    (#7375), or None. It deletes every provider, group and mapping, and every
+    account but the flagged superadmins and the caller, so only a flagged
+    local account with a password can still sign in afterwards."""
+    if not any(s.kind == "auth_rbac" for s in targets):
+        return None
+    model = await load_model(db)
+    if not model.sign_in_capable_superadmins():
+        return None
+    if model.flagged & model.active & model.local_password:
+        return None
+    return (
+        "resetting users, groups and auth providers would leave no superadmin who can sign "
+        "in. Make a local account a superadmin first (Administration → Users)."
+    )
 
 
 async def preview_factory_reset(
@@ -293,6 +316,9 @@ async def preview_factory_reset(
             preview.notes.append("platform_settings row reverted to model defaults")
         previews.append(preview)
     blockers = await _preview_blockers(db, targets)
+    sign_in = await _sign_in_loss(db, targets, calling_user_id)
+    if sign_in and previews:
+        previews[0].notes.append("REFUSED: " + sign_in)
     if blockers and previews:
         previews[0].notes.append("REFUSED until cleared: " + "; ".join(blockers))
     return previews
@@ -431,6 +457,7 @@ async def apply_factory_reset(
     section_keys: list[str],
     calling_user_id: UUID,
     calling_user_display: str,
+    calling_user_source: str,
     db_url: str,
 ) -> FactoryResetOutcome:
     """Run every guardrail, dispatch each section's wipe, write
@@ -454,6 +481,10 @@ async def apply_factory_reset(
         raise FactoryResetBlockedError(
             "cannot reset: " + "; ".join(blockers) + " — reset or remove those first"
         )
+
+    sign_in = await _sign_in_loss(db, targets, calling_user_id)
+    if sign_in:
+        raise FactoryResetBlockedError("cannot reset: " + sign_in)
 
     # Snapshot pre-wipe counts for the audit row.
     previews = await preview_factory_reset(
@@ -490,6 +521,7 @@ async def apply_factory_reset(
         audit_anchor_id = await _write_audit_anchor(
             calling_user_id=calling_user_id,
             calling_user_display=calling_user_display,
+            calling_user_source=calling_user_source,
             sections=[s.key for s in targets],
             previews=previews,
             duration_ms=int((datetime.now(UTC) - started).total_seconds() * 1000),
@@ -670,6 +702,7 @@ async def _execute_auth_rbac(conn: asyncpg.Connection, *, calling_user_id: UUID)
     queries = (
         ("user_session", "DELETE FROM user_session"),
         ("api_token", "DELETE FROM api_token"),
+        ("agent_psk_overlap", "DELETE FROM agent_psk_overlap"),
         ("auth_group_mapping", "DELETE FROM auth_group_mapping"),
         ("auth_provider", "DELETE FROM auth_provider"),
         # Wipe groups + their associations. Preserve no groups —
@@ -721,6 +754,7 @@ async def _write_audit_anchor(
     *,
     calling_user_id: UUID,
     calling_user_display: str,
+    calling_user_source: str,
     sections: list[str],
     previews: list[SectionPreview],
     duration_ms: int,
@@ -765,6 +799,7 @@ async def _write_audit_anchor(
                 resource_display=",".join(sections),
                 user_id=calling_user_id,
                 user_display_name=calling_user_display,
+                auth_source=calling_user_source,
                 result="success",
                 new_value=new_value,
             )
@@ -778,18 +813,6 @@ async def _write_audit_anchor(
         return None
 
 
-def verify_user_password(user: Any, plaintext: str) -> bool:
-    """Re-verify the calling user's password against the stored
-    bcrypt hash. Wrapper here so the API layer doesn't have to know
-    bcrypt internals.
-    """
-    if not getattr(user, "hashed_password", None):
-        return False
-    from app.core.security import verify_password  # noqa: PLC0415
-
-    return verify_password(plaintext, user.hashed_password)
-
-
 __all__ = [
     "COOLDOWN_HOURS",
     "FactoryResetBlockedError",
@@ -801,5 +824,4 @@ __all__ = [
     "SectionPreview",
     "apply_factory_reset",
     "preview_factory_reset",
-    "verify_user_password",
 ]

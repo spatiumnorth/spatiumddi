@@ -19,6 +19,13 @@ this render whatever its own affinity says; it fails closed when the render
 has no such Deployment, because a guard that cannot find its subject must
 not read as a pass.
 
+A hostNetwork Deployment is the same wedge by another route (#2245): its
+container ports are host ports, so on a single node the incoming pod of a
+surge-first rollout cannot bind the port the outgoing pod still holds ("didn't
+have free ports"), and ``helm upgrade --wait`` times out. Every hostNetwork
+Deployment that declares a container port, and every Deployment with a
+``hostPort``, must therefore retire first too.
+
 Reads one or more ``helm template`` streams (files, or ``-`` for stdin).
 Exit 0 when every Deployment holds; exit 1 with one line per failure.
 """
@@ -51,6 +58,23 @@ def _required_anti_affinity(dep: dict[str, Any]) -> bool:
     spec = ((dep.get("spec") or {}).get("template") or {}).get("spec") or {}
     anti = (spec.get("affinity") or {}).get("podAntiAffinity") or {}
     return bool(anti.get("requiredDuringSchedulingIgnoredDuringExecution"))
+
+
+def _host_network_ports(dep: dict[str, Any]) -> bool:
+    """True when a pod of this Deployment claims a port on its node.
+
+    Either every container port (hostNetwork) or an explicit ``hostPort``:
+    both make the scheduler refuse a second pod on the same node.
+    """
+    spec = ((dep.get("spec") or {}).get("template") or {}).get("spec") or {}
+    containers = [c for c in (spec.get("containers") or []) if isinstance(c, dict)]
+    if spec.get("hostNetwork"):
+        return any(c.get("ports") for c in containers)
+    return any(
+        isinstance(p, dict) and p.get("hostPort")
+        for c in containers
+        for p in (c.get("ports") or [])
+    )
 
 
 def retires_first(dep: dict[str, Any]) -> bool:
@@ -89,6 +113,13 @@ def check(paths: Iterable[str], retire_first: Iterable[str]) -> list[str]:
             failures.append(
                 f"{name}: required podAntiAffinity with a surge-first strategy wedges "
                 "the rollout once replicas == nodes (use maxSurge 0 or Recreate)"
+            )
+        if _host_network_ports(doc) and not retires_first(doc):
+            failures.append(
+                f"{name}: a hostNetwork Deployment with container ports (or a hostPort) and a "
+                "surge-first strategy cannot schedule its new pod beside the old one on one "
+                "node "
+                "(use maxSurge 0 or Recreate)"
             )
     for component in sorted(wanted - seen):
         failures.append(f"no Deployment with component {component!r} in the render")

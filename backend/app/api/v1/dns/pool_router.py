@@ -13,18 +13,18 @@ DNS data (#1861). The built-in "DNS Editor" role holds ``read`` on it.
 
 from __future__ import annotations
 
-import ipaddress
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
+from app.core.address_text import parse_address, parse_network
 from app.core.agent_wake import collect_wake, dns_group_channel
 from app.core.dns_names import validate_record_owner
 from app.core.permissions import require_resource_permission
@@ -36,12 +36,20 @@ from app.services.api_token_scopes import token_write
 from app.services.dns import technitium_api_scope
 from app.services.dns.pool_apply import (
     apply_pool_state,
+    member_family_refusal,
     pool_name_refusal,
     withdraw_member_records,
 )
 from app.services.dns.pool_health_staleness import (
     is_member_check_stale,
     member_check_age_seconds,
+)
+from app.services.dns.pool_publish import (
+    default_pool_ttl,
+    group_drivers,
+    member_publish_errors,
+    pool_ttl_refusal,
+    pool_ttl_warning,
 )
 from app.services.dns.zone_synthesis import unauthored_zone_error
 
@@ -83,7 +91,7 @@ def _normalise_cidrs(raw: list[str] | None) -> list[str]:
         if not c:
             continue
         try:
-            out.append(str(ipaddress.ip_network(c, strict=False)))
+            out.append(str(parse_network(c)))
         except ValueError as exc:
             raise ValueError(f"invalid CIDR: {c}") from exc
     return out
@@ -103,7 +111,7 @@ class PoolMemberWrite(BaseModel):
     def _addr(cls, v: str) -> str:
         v = v.strip()
         try:
-            ipaddress.ip_address(v)
+            parse_address(v)
         except ValueError as exc:
             raise ValueError(f"invalid IP address: {v}") from exc
         return v
@@ -122,6 +130,9 @@ class PoolMemberResponse(BaseModel):
     enabled: bool
     serving_cidrs: list[str]
     site_id: uuid.UUID | None
+    # The address family does not match the pool's record type (#5333): a row
+    # saved before the check existed. It is never served; fix or delete it.
+    family_mismatch: bool = False
     last_check_state: str
     last_check_at: datetime | None
     last_check_error: str | None
@@ -130,12 +141,18 @@ class PoolMemberResponse(BaseModel):
     # served (fail-open). ``check_age_seconds`` is None when never checked (#2312).
     check_stale: bool = False
     check_age_seconds: int | None = None
+    # The DNS provider did not take this member's address: it is not served,
+    # whatever its check says (#7074). ``<server>: <the provider's words>``.
+    publish_error: str | None = None
     consecutive_failures: int
     consecutive_successes: int
     created_at: datetime
     modified_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+TCP_PORT_REQUIRED = "A TCP health check needs a target port (hc_target_port)."
 
 
 class PoolWrite(BaseModel):
@@ -146,7 +163,9 @@ class PoolWrite(BaseModel):
     ttl: int = Field(default=30, ge=1, le=86400)
     enabled: bool = True
     hc_type: str = "tcp"
-    hc_target_port: int | None = None
+    # #5429 — 1-65535 as the dialog's input; the checker cannot connect to 0
+    # and a port over 65535 raised out of the TCP check.
+    hc_target_port: int | None = Field(default=None, ge=1, le=65535)
     hc_path: str = "/"
     hc_method: str = "GET"
     hc_verify_tls: bool = False
@@ -158,6 +177,14 @@ class PoolWrite(BaseModel):
     hc_unhealthy_threshold: int = Field(default=2, ge=1, le=20)
     hc_healthy_threshold: int = Field(default=2, ge=1, le=20)
     members: list[PoolMemberWrite] | None = None
+
+    @model_validator(mode="after")
+    def _members_match_type(self) -> PoolWrite:
+        for m in self.members or []:
+            why = member_family_refusal(self.record_type, m.address)
+            if why is not None:
+                raise ValueError(why)
+        return self
 
     @field_validator("record_type")
     @classmethod
@@ -182,14 +209,27 @@ class PoolWrite(BaseModel):
             raise ValueError(f"hc_type must be one of {sorted(VALID_HC_TYPES)}")
         return v
 
+    @model_validator(mode="after")
+    def _tcp_needs_port(self) -> PoolWrite:
+        # #5429 — the pool dialog refuses this; a check with no port can never
+        # pass, so the pool would never serve its name.
+        if self.hc_type == "tcp" and self.hc_target_port is None:
+            raise ValueError(TCP_PORT_REQUIRED)
+        return self
+
 
 class PoolUpdate(BaseModel):
     name: str | None = None
     description: str | None = None
+    # Renaming moves the rendered records to the new owner name (#5332).
+    record_name: str | None = None
+    # Accepted only to refuse a change (422) rather than drop it silently: the
+    # members are addresses of one family (#5333), so a pool keeps its type.
+    record_type: str | None = None
     ttl: int | None = Field(default=None, ge=1, le=86400)
     enabled: bool | None = None
     hc_type: str | None = None
-    hc_target_port: int | None = None
+    hc_target_port: int | None = Field(default=None, ge=1, le=65535)
     hc_path: str | None = None
     hc_method: str | None = None
     hc_verify_tls: bool | None = None
@@ -198,6 +238,13 @@ class PoolUpdate(BaseModel):
     hc_timeout_seconds: int | None = Field(default=None, ge=1, le=60)
     hc_unhealthy_threshold: int | None = Field(default=None, ge=1, le=20)
     hc_healthy_threshold: int | None = Field(default=None, ge=1, le=20)
+
+    @field_validator("record_name")
+    @classmethod
+    def _record_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return validate_record_owner(v, field="record name")
 
     @field_validator("hc_type")
     @classmethod
@@ -233,6 +280,8 @@ class PoolResponse(BaseModel):
     next_check_at: datetime | None
     last_checked_at: datetime | None
     members: list[PoolMemberResponse]
+    # Set when a server of the group refuses, or may refuse, ``ttl`` (#7074).
+    ttl_warning: str | None = None
     created_at: datetime
     modified_at: datetime
 
@@ -247,14 +296,20 @@ async def _assert_site_exists(db: DB, site_id: uuid.UUID | None) -> None:
         raise HTTPException(status_code=404, detail=f"Site {site_id} not found")
 
 
-def _member_response(m: DNSPoolMember, pool: DNSPool) -> PoolMemberResponse:
+def _member_response(
+    m: DNSPoolMember, pool: DNSPool, errors: dict[uuid.UUID, str]
+) -> PoolMemberResponse:
     out = PoolMemberResponse.model_validate(m, from_attributes=True)
+    out.publish_error = errors.get(m.id)
     out.check_stale = is_member_check_stale(pool, m)
     out.check_age_seconds = member_check_age_seconds(m)
+    out.family_mismatch = member_family_refusal(pool.record_type, m.address) is not None
     return out
 
 
-def _pool_to_response(p: DNSPool) -> PoolResponse:
+async def _pool_response(db: DB, p: DNSPool) -> PoolResponse:
+    errors = await member_publish_errors(db, [p])
+    drivers = await group_drivers(db, p.group_id)
     return PoolResponse(
         id=p.id,
         group_id=p.group_id,
@@ -277,7 +332,8 @@ def _pool_to_response(p: DNSPool) -> PoolResponse:
         hc_healthy_threshold=p.hc_healthy_threshold,
         next_check_at=p.next_check_at,
         last_checked_at=p.last_checked_at,
-        members=[_member_response(m, p) for m in (p.members or [])],
+        members=[_member_response(m, p, errors) for m in (p.members or [])],
+        ttl_warning=pool_ttl_warning(drivers, p.ttl),
         created_at=p.created_at,
         modified_at=p.modified_at,
     )
@@ -315,6 +371,7 @@ class PoolListEntry(BaseModel):
     healthy_count: int
     enabled_count: int
     live_count: int
+    ttl_warning: str | None = None
     created_at: datetime
     modified_at: datetime
 
@@ -351,13 +408,24 @@ async def list_all_pools(
         .all()
     )
     group_name_by_id = {g.id: g.name for g in groups}
+    errors = await member_publish_errors(db, pools)
+    drivers_by_group = {gid: await group_drivers(db, gid) for gid in group_ids}
 
     entries: list[PoolListEntry] = []
     for p in pools:
         members = list(p.members or [])
         healthy = sum(1 for m in members if m.last_check_state == "healthy")
         enabled_n = sum(1 for m in members if m.enabled)
-        live = sum(1 for m in members if m.enabled and m.last_check_state == "healthy")
+        # A wrong-family member is never rendered (#5333), whatever its state,
+        # and one the provider refused is not in the DNS (#7074).
+        live = sum(
+            1
+            for m in members
+            if m.enabled
+            and m.last_check_state == "healthy"
+            and member_family_refusal(p.record_type, m.address) is None
+            and m.id not in errors
+        )
         entries.append(
             PoolListEntry(
                 id=p.id,
@@ -380,6 +448,7 @@ async def list_all_pools(
                 healthy_count=healthy,
                 enabled_count=enabled_n,
                 live_count=live,
+                ttl_warning=pool_ttl_warning(drivers_by_group[p.group_id], p.ttl),
                 created_at=p.created_at,
                 modified_at=p.modified_at,
             )
@@ -399,7 +468,7 @@ async def list_pools_in_zone(
         .where(DNSPool.group_id == group_id, DNSPool.zone_id == zone_id)
         .order_by(DNSPool.name)
     )
-    return [_pool_to_response(p) for p in res.scalars().all()]
+    return [await _pool_response(db, p) for p in res.scalars().all()]
 
 
 @router.post(
@@ -449,7 +518,14 @@ async def create_pool(
     for m in body.members or []:
         await _assert_site_exists(db, m.site_id)
 
+    # #7074 — the same question a record's TTL is asked, here because nobody
+    # hears the refusal when the health check writes the records later.
+    drivers = await group_drivers(db, group_id)
     payload = body.model_dump(exclude={"members"})
+    if "ttl" not in body.model_fields_set:
+        payload["ttl"] = default_pool_ttl(drivers)
+    if (why := pool_ttl_refusal(drivers, payload["ttl"])) is not None:
+        raise HTTPException(status_code=422, detail=why)
     pool = DNSPool(group_id=group_id, zone_id=zone_id, **payload)
     db.add(pool)
     await db.flush()
@@ -471,7 +547,7 @@ async def create_pool(
     )
     await db.commit()
     await db.refresh(pool)
-    return _pool_to_response(pool)
+    return await _pool_response(db, pool)
 
 
 @router.get("/pools/{pool_id}", response_model=PoolResponse)
@@ -479,10 +555,10 @@ async def get_pool(pool_id: uuid.UUID, db: DB, _: CurrentUser) -> PoolResponse:
     pool = await db.get(DNSPool, pool_id)
     if pool is None:
         raise HTTPException(status_code=404, detail="Pool not found")
-    return _pool_to_response(pool)
+    return await _pool_response(db, pool)
 
 
-def _apply_pool_update(pool: DNSPool, body: PoolUpdate) -> bool:
+async def _apply_pool_update(db: DB, pool: DNSPool, body: PoolUpdate) -> bool:
     """Set the changed fields on ``pool``; True when the rendered rrset changes.
 
     No commit and no reconcile: shared by ``update_pool`` and the
@@ -496,6 +572,8 @@ def _apply_pool_update(pool: DNSPool, body: PoolUpdate) -> bool:
         non_nullable={
             "name",
             "description",
+            "record_name",
+            "record_type",
             "ttl",
             "enabled",
             "hc_type",
@@ -509,8 +587,52 @@ def _apply_pool_update(pool: DNSPool, body: PoolUpdate) -> bool:
             "hc_healthy_threshold",
         },
     )
-    # Fields the renderer reads: enabled gates every record, ttl stamps them.
-    rrset_changed = any(k in payload and getattr(pool, k) != payload[k] for k in ("enabled", "ttl"))
+    new_type = payload.pop("record_type", None)
+    if new_type is not None and str(new_type).upper() != pool.record_type:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"A pool's record type cannot be changed (it is {pool.record_type}): "
+                "its members are addresses of that family. Create a new pool instead."
+            ),
+        )
+    new_name = payload.get("record_name")
+    if new_name is not None and new_name != pool.record_name:
+        zone = await db.get(DNSZone, pool.zone_id)
+        clash = await db.execute(
+            select(DNSPool.id).where(
+                DNSPool.zone_id == pool.zone_id,
+                DNSPool.record_name == new_name,
+                DNSPool.id != pool.id,
+            )
+        )
+        if clash.first() is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A pool already owns the record name {new_name!r} in this zone",
+            )
+        if zone is not None:
+            refusal = await pool_name_refusal(db, zone, new_name, pool.record_type)
+            if refusal is not None:
+                raise HTTPException(status_code=refusal[0], detail=refusal[1])
+    # #5429 — refuse a TCP check left without a port, but only when this edit
+    # touches the check: a pool stored that way can still be disabled / renamed.
+    if "hc_type" in payload or "hc_target_port" in payload:
+        if (payload.get("hc_type", pool.hc_type) or "").lower() == "tcp" and payload.get(
+            "hc_target_port", pool.hc_target_port
+        ) is None:
+            raise HTTPException(status_code=422, detail=TCP_PORT_REQUIRED)
+    # #7074 — only a changed TTL is judged: a pool stored before the check
+    # can still be renamed, disabled or have its members edited.
+    if "ttl" in payload and payload["ttl"] != pool.ttl:
+        why = pool_ttl_refusal(await group_drivers(db, pool.group_id), payload["ttl"])
+        if why is not None:
+            raise HTTPException(status_code=422, detail=why)
+    # Fields the renderer reads: enabled gates every record, ttl stamps them,
+    # the record name is the owner of every one.
+    rrset_changed = any(
+        k in payload and getattr(pool, k) != payload[k] for k in ("enabled", "ttl", "record_name")
+    )
     for k, v in payload.items():
         setattr(pool, k, v)
     return rrset_changed
@@ -523,7 +645,8 @@ async def update_pool(
     pool = await db.get(DNSPool, pool_id)
     if pool is None:
         raise HTTPException(status_code=404, detail="Pool not found")
-    rrset_changed = _apply_pool_update(pool, body)
+    old_name = pool.record_name
+    rrset_changed = await _apply_pool_update(db, pool, body)
     if rrset_changed:
         # Don't wait for the next health-check tick (which skips disabled
         # pools entirely). Record ops collect_wake the group channel.
@@ -540,12 +663,14 @@ async def update_pool(
             resource_type="dns_pool",
             resource_id=str(pool.id),
             resource_display=pool.name,
+            old_value={"record_name": old_name} if pool.record_name != old_name else None,
+            new_value={"record_name": pool.record_name} if pool.record_name != old_name else None,
             result="success",
         )
     )
     await db.commit()
     await db.refresh(pool)
-    return _pool_to_response(pool)
+    return await _pool_response(db, pool)
 
 
 @router.delete("/pools/{pool_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -606,7 +731,7 @@ async def check_pool_now(pool_id: uuid.UUID, db: DB, user: SuperAdmin) -> PoolRe
     )
     await db.commit()
     await db.refresh(pool)
-    return _pool_to_response(pool)
+    return await _pool_response(db, pool)
 
 
 # ── Member CRUD ───────────────────────────────────────────────────────────
@@ -624,6 +749,9 @@ async def add_member(
     if pool is None:
         raise HTTPException(status_code=404, detail="Pool not found")
     await _refuse_on_technitium_api(db, pool.group_id)
+    why = member_family_refusal(pool.record_type, body.address)
+    if why is not None:
+        raise HTTPException(status_code=422, detail=why)
     clash = await db.execute(
         select(DNSPoolMember).where(
             DNSPoolMember.pool_id == pool_id,
@@ -653,7 +781,7 @@ async def add_member(
     )
     await db.commit()
     await db.refresh(member)
-    return PoolMemberResponse.model_validate(member, from_attributes=True)
+    return _member_response(member, pool, {})
 
 
 class PoolMemberUpdate(BaseModel):
@@ -674,7 +802,7 @@ class PoolMemberUpdate(BaseModel):
             return None
         v = v.strip()
         try:
-            ipaddress.ip_address(v)
+            parse_address(v)
         except ValueError as exc:
             raise ValueError(f"invalid IP address: {v}") from exc
         return v
@@ -696,6 +824,13 @@ async def _apply_member_update(
     the pool and wakes the agents once. Shared by ``update_member`` and the
     all-or-nothing pool edit (#5262).
     """
+    # Only a NEW address is checked: a row saved before #5333 can still be
+    # disabled or re-weighted, and a re-send of its own address is no change.
+    if body.address is not None and body.address != member.address:
+        owner = await db.get(DNSPool, member.pool_id)
+        why = member_family_refusal(owner.record_type, body.address) if owner else None
+        if why is not None:
+            raise HTTPException(status_code=422, detail=why)
     # ``serving_cidrs`` / ``site_id`` handled separately below (they need
     # explicit-clear semantics), so keep them out of the generic loop.
     payload: dict[str, Any] = body.model_dump(
@@ -817,7 +952,10 @@ async def update_member(
 
     await db.commit()
     await db.refresh(member)
-    return PoolMemberResponse.model_validate(member, from_attributes=True)
+    owner = await db.get(DNSPool, member.pool_id)
+    if owner is None:
+        return PoolMemberResponse.model_validate(member, from_attributes=True)
+    return _member_response(member, owner, await member_publish_errors(db, [owner]))
 
 
 @router.delete("/pool-members/{member_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -890,6 +1028,10 @@ async def edit_pool(
             raise HTTPException(status_code=404, detail="Pool member not found")
     if body.add_members:
         await _refuse_on_technitium_api(db, pool.group_id)
+    for a in body.add_members:
+        why = member_family_refusal(pool.record_type, a.address)
+        if why is not None:
+            raise HTTPException(status_code=422, detail=why)
     # The roster this edit would leave: refuse a duplicate address up front.
     final = {m.id: m.address for m in pool.members if m.id not in set(body.remove_member_ids)}
     for u in body.update_members:
@@ -903,7 +1045,8 @@ async def edit_pool(
                 detail=f"Member with address {addr!r} already exists in this pool",
             )
 
-    rrset_changed = _apply_pool_update(pool, body.pool)
+    old_name = pool.record_name
+    rrset_changed = await _apply_pool_update(db, pool, body.pool)
     removed = [by_id[i] for i in body.remove_member_ids]
     removed_addresses = [m.address for m in removed]
     if removed:
@@ -952,9 +1095,11 @@ async def edit_pool(
                 "members_added": [a.address for a in body.add_members],
                 "members_removed": removed_addresses,
                 "members_updated": [by_id[u.id].address for u in body.update_members],
+                **({"record_name": pool.record_name} if pool.record_name != old_name else {}),
             },
+            old_value={"record_name": old_name} if pool.record_name != old_name else None,
         )
     )
     await db.commit()
     await db.refresh(pool)
-    return _pool_to_response(pool)
+    return await _pool_response(db, pool)

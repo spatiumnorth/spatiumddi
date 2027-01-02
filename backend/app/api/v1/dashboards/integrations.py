@@ -11,9 +11,12 @@ The "stale" threshold is ``2 × sync_interval_seconds`` — if a
 target hasn't been seen within twice its configured cadence the
 sweep loop is genuinely behind, not just mid-cycle.
 
-Recent reconciler errors come from the audit log (every
-integration writes an audit row on failed sync) filtered to the
-matching ``resource_type`` set. Capped at 20 rows.
+Recent reconciler errors (#5437) are the audit log's error rows (a crashed
+sync, and the DDI mirror's failed runs) filtered to the matching
+``resource_type`` set, plus one row per enabled target of an enabled module
+whose ``last_sync_error`` is set. An ordinary failed sync returns with
+``summary.error`` and writes only that column, never an audit row, so the
+target rows are the one source every integration shares. Capped at 20 rows.
 
 Recent reconciler warnings (#2577) are the audit rows a sync writes when it
 releases what its target owned outside the target's IP space — after the
@@ -40,6 +43,7 @@ from app.api.deps import DB, CurrentUser
 from app.core.permissions import require_any_permission, user_has_permission
 from app.models.audit import AuditLog
 from app.models.cloud import CloudEndpoint
+from app.models.ddi_mirror import DDIMirrorTarget
 from app.models.docker import DockerHost
 from app.models.fortinet import FortinetFirewall
 from app.models.kubernetes import KubernetesCluster
@@ -50,6 +54,7 @@ from app.models.panos import PANOSFirewall
 from app.models.proxmox import ProxmoxNode
 from app.models.tailscale import TailscaleTenant
 from app.models.unifi import UnifiController
+from app.models.vsphere import VSphereTarget
 from app.services.feature_modules import get_enabled_modules
 from app.services.integration_credentials import (
     CREDENTIAL_PROBLEM_STATES,
@@ -150,6 +155,9 @@ _RECENT_WARNING_LIMIT = 20
 # release is a one-off (the next sync has nothing outside the space left to
 # release), so the row would otherwise show it for one sync interval at most.
 _RELEASE_WARNING_WINDOW = timedelta(hours=24)
+# #5437 — an audit error row and the target's ``last_sync_error`` describe one
+# failure when they are this close together.
+_AUDIT_DUPLICATE_WINDOW = timedelta(minutes=1)
 
 # Resource_type values audit-logged by each integration's reconciler.
 # Mirrors the strings emitted in ``services/{kubernetes,docker,
@@ -166,6 +174,8 @@ _INTEGRATION_RESOURCE_TYPES = (
     "panos_firewall",
     "fortinet_firewall",
     "meraki_org",
+    "vsphere_target",
+    "ddi_mirror_target",
 )
 
 
@@ -351,6 +361,17 @@ _PANELS: tuple[tuple[str, str, str, Any, str], ...] = (
         "fortinet_firewall",
     ),
     ("meraki", "Cisco Meraki (MX)", "integrations.meraki", MerakiOrg, "meraki_org"),
+    ("vsphere", "VMware vSphere", "integrations.vsphere", VSphereTarget, "vsphere_target"),
+    # #4729 — the commercial-DDI mirror is migration tooling, so its module is
+    # ``migration.ddi_mirror`` rather than ``integrations.*``; it is still a
+    # read-only pull reconciler with per-target rows and belongs on this tab.
+    (
+        "ddi_mirror",
+        "Commercial DDI mirror",
+        "migration.ddi_mirror",
+        DDIMirrorTarget,
+        "ddi_mirror_target",
+    ),
 )
 
 
@@ -422,8 +443,13 @@ async def integrations_summary(db: DB, current_user: CurrentUser) -> Integration
         )
 
     panels = []
+    failed_targets: list[tuple[str, Any]] = []
     for kind, label, module_id, model, rtype in readable:
         targets = list((await db.execute(select(model))).scalars().all())
+        # Only while the module is on: an off module's card is hidden and its
+        # reconciler no longer runs, so the error would never clear.
+        if module_id in enabled_modules:
+            failed_targets.extend((rtype, t) for t in targets if t.enabled and t.last_sync_error)
         panels.append(
             _build_panel(
                 kind=kind,
@@ -463,6 +489,31 @@ async def integrations_summary(db: DB, current_user: CurrentUser) -> Integration
         )
         for r in err_rows
     ]
+    # #5437 — a failed sync that returned instead of raising left only
+    # ``last_sync_error`` on its target. List it unless an audit row already
+    # reports that same failure (written in the same pass, so within a minute
+    # of ``last_synced_at``).
+    for rtype, t in failed_targets:
+        at = getattr(t, "last_synced_at", None) or now
+        if any(
+            e.integration == rtype
+            and e.target_id == str(t.id)
+            and e.timestamp >= at - _AUDIT_DUPLICATE_WINDOW
+            for e in recent_errors
+        ):
+            continue
+        recent_errors.append(
+            IntegrationErrorRow(
+                id=f"target:{t.id}",
+                integration=rtype,
+                target_id=str(t.id),
+                target_display=str(getattr(t, "name", "") or ""),
+                error_detail=t.last_sync_error,
+                timestamp=at,
+            )
+        )
+    recent_errors.sort(key=lambda e: e.timestamp, reverse=True)
+    del recent_errors[_RECENT_ERROR_LIMIT:]
 
     recent_warnings = [
         IntegrationErrorRow(

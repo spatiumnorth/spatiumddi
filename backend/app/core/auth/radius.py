@@ -23,6 +23,8 @@ from pyrad.client import Timeout as PyradTimeout
 from pyrad.dictionary import Dictionary
 from pyrad.packet import AccessAccept, AccessReject, AccessRequest
 
+from app.core.auth.backup_list import split_backup_list
+from app.core.auth.number_config import read_number
 from app.core.auth.user_sync import ExternalAuthResult
 from app.core.crypto import decrypt_dict
 from app.models.auth_provider import AuthProvider
@@ -75,15 +77,6 @@ def _parse_host_port(entry: str, default_port: int) -> tuple[str, int]:
     return s, default_port
 
 
-def _split_backup_list(raw: Any) -> list[str]:
-    """Accept either a list of strings or a comma/newline-separated string."""
-    if isinstance(raw, list):
-        return [str(h).strip() for h in raw if str(h).strip()]
-    if isinstance(raw, str):
-        return [tok.strip() for tok in raw.replace("\n", ",").split(",") if tok.strip()]
-    return []
-
-
 @dataclass
 class RADIUSConfig:
     server: str
@@ -104,7 +97,10 @@ class RADIUSConfig:
     @classmethod
     def from_provider(cls, provider: AuthProvider) -> RADIUSConfig:
         cfg = provider.config or {}
-        secrets = decrypt_dict(provider.secrets_encrypted) if provider.secrets_encrypted else {}
+        try:
+            secrets = decrypt_dict(provider.secrets_encrypted) if provider.secrets_encrypted else {}
+        except ValueError as exc:
+            raise RADIUSServiceError(f"stored secrets cannot be read: {exc}") from exc
 
         server = str(cfg.get("server") or "").strip()
         if not server:
@@ -113,18 +109,17 @@ class RADIUSConfig:
         if not secret_s:
             raise RADIUSServiceError("secrets.secret is required")
 
-        port_raw = cfg.get("port")
-        port = int(port_raw) if port_raw is not None else 1812
-
-        timeout_raw = cfg.get("timeout")
-        timeout = int(timeout_raw) if timeout_raw is not None else 5
-        retries_raw = cfg.get("retries")
-        retries = int(retries_raw) if retries_raw is not None else 3
+        try:
+            port = read_number(cfg, "port", 1812)
+            timeout = read_number(cfg, "timeout", 5)
+            retries = read_number(cfg, "retries", 3)
+        except ValueError as exc:
+            raise RADIUSServiceError(str(exc)) from exc
 
         return cls(
             server=server,
             port=port,
-            backup_servers=_split_backup_list(cfg.get("backup_servers")),
+            backup_servers=split_backup_list(cfg.get("backup_servers")),
             secret=secret_s.encode(),
             timeout=timeout,
             retries=retries,
@@ -204,7 +199,13 @@ def authenticate_radius(
     # definitive answer — stop iterating. Network / protocol errors mean the
     # server is unusable, so move on to the next target.
     for host, port in targets:
-        client = _client(cfg, host, port)
+        try:
+            client = _client(cfg, host, port)
+        except Exception as exc:  # noqa: BLE001 — the dictionary file, pyrad raises many
+            # The type only: a parse error can quote the file it was given.
+            raise RADIUSServiceError(
+                f"cannot load config.dictionary_path: {type(exc).__name__}"
+            ) from exc
         client.timeout = cfg.timeout
         client.retries = cfg.retries
 

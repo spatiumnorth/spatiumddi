@@ -374,6 +374,7 @@ class FindCutoverPlanStatusArgs(BaseModel):
     category="ops",
     default_enabled=True,
     module=MODULE,
+    tells_when_cut=True,  # ``items_truncated``
 )
 async def find_cutover_plan_status(
     db: AsyncSession, user: User, args: FindCutoverPlanStatusArgs

@@ -43,6 +43,15 @@ Usage::
     scripts/changelog_assemble.py --dry-run  # print the result, change nothing
     scripts/changelog_assemble.py --check    # validate fragments only (CI)
     scripts/changelog_assemble.py --pending  # exit 1 if any fragment exists
+    scripts/changelog_assemble.py --require-highlights 1.1.2  # release gate
+
+``### Highlights`` comes first in a release: the few changes a reader should
+not miss. A fragment may carry one, and ``--require-highlights`` refuses a
+release whose section has none; release.yml runs it on a final tag.
+
+A bullet may carry an indented ``Screenshot: <route-id>`` (or ``Screenshot:
+none — <why>``) line for the release notes; ``--check`` validates the id and
+the fold turns the line into an HTML comment (``release_screenshots.py``).
 
 Pinned by ``backend/tests/test_changelog_assemble.py``. Stdlib only, so it
 runs on a bare runner and the host.
@@ -55,10 +64,14 @@ import pathlib
 import re
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import release_screenshots as shots  # noqa: E402
+
 # The section headings fragments may use, in the order a missing one is
 # created under ``## Unreleased``. Matches the headings CHANGELOG.md has used
 # and the ones scripts/format_release_notes.py decorates.
 SECTIONS: tuple[str, ...] = (
+    "Highlights",
     "Added",
     "Changed",
     "Deprecated",
@@ -190,6 +203,7 @@ def parse_fragment(name: str, text: str) -> dict[str, list[str]]:
             lines.pop()
         if not lines:
             errors.append(f"{name}: '### {section}' has no entries")
+    errors += shots.validate(name, out, shots.route_ids())
     if not out and not errors:
         errors.append(f"{name}: no '### <Section>' heading (use one of: {', '.join(SECTIONS)})")
     if errors:
@@ -228,7 +242,16 @@ def _section_top(lines: list[str], start: int, end: int, section: str) -> int:
         # the end of Unreleased.
         rank = SECTIONS.index(section)
         later = {f"### {s}" for s in SECTIONS[rank + 1 :]}
-        at = next((i for i in range(start + 1, end) if lines[i] in later), end)
+        # Highlights leads, also above headings release prep writes by hand
+        # (``### Upgrading``, ``### Known issues``).
+        at = next(
+            (
+                i
+                for i in range(start + 1, end)
+                if lines[i] in later or (rank == 0 and lines[i].startswith("### "))
+            ),
+            end,
+        )
         while at > start + 1 and not lines[at - 1].strip():
             at -= 1
         lines[at:at] = ["", heading, ""]
@@ -267,7 +290,9 @@ def assemble(changelog: str, fragments: list[tuple[str, str]]) -> str:
             continue
         block: list[str] = []
         for body in bodies:
-            block += [*body, ""]
+            # A ``  Screenshot: id`` line becomes an HTML comment, which
+            # GitHub does not render (release_screenshots.py, #5623).
+            block += [*(shots.to_comment(line) for line in body), ""]
         start, end = _unreleased_bounds(lines)
         at = _section_top(lines, start, end, section)
         # The block ends with a blank line; drop it when one already follows.
@@ -275,6 +300,31 @@ def assemble(changelog: str, fragments: list[tuple[str, str]]) -> str:
             block.pop()
         lines[at:at] = block
     return "\n".join(lines) + "\n"
+
+
+def highlights_problem(version: str, changelog: str) -> str | None:
+    """Why release VERSION's section has no usable ``### Highlights``, else None."""
+    headings: list[str] = []
+    entries = 0
+    in_release = False
+    for line in changelog.splitlines():
+        if line.startswith("## "):
+            if in_release:
+                break
+            in_release = line == f"## {version}" or line.startswith(f"## {version} ")
+        elif in_release and (m := _HEADING.match(line)):
+            headings.append(m.group(1))
+        elif in_release and headings[-1:] == ["Highlights"] and line.startswith("- "):
+            entries += 1
+    if not in_release:
+        return f"CHANGELOG.md has no '## {version}' section"
+    if "Highlights" not in headings:
+        return f"'## {version}' has no '### Highlights' section"
+    if headings[0] != "Highlights":
+        return f"'### Highlights' must be the first section of '## {version}'"
+    if not entries:
+        return f"'### Highlights' of '## {version}' lists nothing"
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -288,9 +338,24 @@ def main(argv: list[str] | None = None) -> int:
         "--pending", action="store_true", help="exit 1 if any fragment has not been folded"
     )
     mode.add_argument(
+        "--require-highlights",
+        metavar="VERSION",
+        help="exit 1 unless VERSION's section opens with '### Highlights'",
+    )
+    mode.add_argument(
         "--dry-run", action="store_true", help="print the assembled CHANGELOG, change nothing"
     )
     args = ap.parse_args(argv)
+
+    if args.require_highlights:
+        problem = highlights_problem(
+            args.require_highlights, args.changelog.read_text(encoding="utf-8")
+        )
+        if problem:
+            print(f"{problem} (see changelog.d/README.md, Highlights)", file=sys.stderr)
+            return 1
+        print(f"{args.require_highlights} has highlights")
+        return 0
 
     paths, problems = scan(args.dir)
     for problem in problems:

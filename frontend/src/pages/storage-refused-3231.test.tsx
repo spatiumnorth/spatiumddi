@@ -278,14 +278,14 @@ describe("the sidebar's collapse (every signed-in page)", () => {
 
 // The tab bar marks the open tab with ``border-primary``; it carries no
 // ``aria-selected``.
-const tab = (name: string) => screen.getByRole("button", { name });
+const tab = (name: string) => screen.getByRole("tab", { name });
 const isOpen = (name: string) => tab(name).className.includes("border-primary");
 
 describe("the dashboard's tab", () => {
   it("opens on Overview and switches tabs with site data blocked", async () => {
     blockSiteData();
     open(<DashboardPage />);
-    await screen.findByRole("button", { name: "Network" });
+    await screen.findByRole("tab", { name: "Network" });
     expect(isOpen("Overview")).toBe(true);
 
     fireEvent.click(tab("Network"));
@@ -296,7 +296,7 @@ describe("the dashboard's tab", () => {
   it("switches tabs with storage full", async () => {
     fillStorage();
     open(<DashboardPage />);
-    fireEvent.click(await screen.findByRole("button", { name: "Network" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Network" }));
     expect(isOpen("Network")).toBe(true);
     expect(escaped).toEqual([]);
   });
@@ -312,7 +312,7 @@ describe("the dashboard's tab", () => {
 
   it("remembers the tab with storage working (control)", async () => {
     open(<DashboardPage />);
-    fireEvent.click(await screen.findByRole("button", { name: "Network" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Network" }));
     expect(localStorage.getItem("dashboard-tab")).toBe("network");
   });
 });

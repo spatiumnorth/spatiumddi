@@ -3,7 +3,7 @@
 A write tool the LLM fires never executes directly. Instead, the
 ``propose_*`` tool calls the operation's :func:`preview` (read-only)
 and persists an ``ai_operation_proposal`` row. The chat surface
-renders the proposal as an Apply / Discard card; the actual mutation
+renders the proposal as an Approve / Reject card; the actual mutation
 runs only after an explicit POST to ``/api/v1/ai/proposals/{id}/apply``.
 
 This module owns the registry of operations + their preview / apply
@@ -33,13 +33,14 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dns_names import (
     HOSTNAME_TARGET_RECORD_TYPES,
     bind_check_names_error,
+    canonical_record_fields,
     contains_control_chars,
     primary_ns_error,
     record_value_error,
@@ -51,18 +52,25 @@ from app.core.mac import canonicalize_mac
 from app.models.address_set import AddressSet, validate_address_set_shape
 from app.models.auth import User
 from app.models.ipam import IP_STATUSES_CREATE_SETTABLE, IPAddress, IPBlock, Subnet
-from app.services.dns.name_targets import absolute_target_error
+from app.services import service_loss
+from app.services.ai.uuid_args import OptionalUuidArg, UuidArg
+from app.services.dhcp.normalize import canonical_duid
+from app.services.dhcp.static_conflicts import resolve_static_identity
+from app.services.dns import signed_zone_ttl
+from app.services.dns.name_targets import absolute_target_error, dotless_target
 from app.services.dns.new_object_defaults import default_zone_ttl
-from app.services.dns.server_move import powerdns_zone_type_refusal
+from app.services.dns.server_move import served_zone_type_refusal
 from app.services.dns.sync_check import ipam_authors_zone
 from app.services.dns.zone_synthesis import unauthored_zone_error
 from app.services.ipam.address_create_rules import (
     boundary_address_refusal,
     holds_address,
+    reservation_hold_refusal,
     take_address_row,
 )
 from app.services.ipam.probe_policy import check_probe_target
 from app.services.nmap import NmapArgError, build_argv, resolve_target
+from app.services.nmap.jobs import JOB_NOT_SENT, send_scan_job
 from app.services.pcap import (
     PcapArgError,
     build_pcap_argv,
@@ -71,11 +79,18 @@ from app.services.pcap import (
     validate_interface,
 )
 from app.services.refusal import HTTPRefusal, ValueRefusal
+from app.services.superadmin_grant import NewSuperadmins
+from app.services.time_bound_grants import load_user_with_grants
 
 # Per-proposal TTL. 30 minutes is a generous window for a thoughtful
 # review without keeping yesterday's proposals lying around — the
 # cleanup task drops expired+unapplied rows on the next sweep.
 PROPOSAL_TTL = timedelta(minutes=30)
+
+
+# Lists the ``null_is_a_value`` fields a stored row holds an explicit null for.
+# The args models ignore unknown keys.
+_GIVEN_NULLS_KEY = "_given_nulls"
 
 
 @dataclass(frozen=True)
@@ -114,6 +129,13 @@ class Operation:
     # (e.g. archiving your own chat session) that gate on ownership
     # inside their own apply rather than on a coarse RBAC permission.
     required_permission: tuple[str, str] | None = None
+    # The ``(action, resource_type)`` an approval policy is written against,
+    # when that is not the RBAC pair above (#717): a bulk delete is authorised
+    # by ``delete`` on ``ip_address`` but gated by a ``bulk_delete`` policy, so
+    # an operator can require approval for the bulk path (or past a row count)
+    # without also gating every single delete. ``None`` keeps
+    # ``required_permission`` as the policy key.
+    approval_key: tuple[str, str] | None = None
     # Types on which a grant of ``required_permission``'s action ALSO passes
     # ``enforce_operation_permission`` when it is scoped to one instance, the
     # way the REST twin's router gate admits a subnet-scoped writer or an
@@ -152,6 +174,36 @@ class Operation:
     target_refusal: (
         Callable[[AsyncSession, User, Any], Awaitable[OperationPermissionError | None]] | None
     ) = None
+    # Fields where an explicit null means something and an omitted field means
+    # "leave it" (#6507). ``apply`` tells the two apart by
+    # ``args.model_fields_set``, so a stored row has to keep the difference:
+    # write it with :meth:`stored_args` and read it with :meth:`load_args`.
+    null_is_a_value: tuple[str, ...] = ()
+    # Rows of this operation have never held an omitted ``null_is_a_value``
+    # field, so a null in a row without the marker was given. False: such a row
+    # came from a full dump, which held a null for every omitted field, and the
+    # null is read as omitted.
+    unmarked_null_was_given: bool = False
+
+    def stored_args(self, args: BaseModel) -> dict[str, Any]:
+        """``args`` as a proposal or change-request row keeps them."""
+        data = args.model_dump(mode="json")
+        for name in self.null_is_a_value:
+            if name not in args.model_fields_set:
+                data.pop(name, None)
+            elif data.get(name) is None:
+                data.setdefault(_GIVEN_NULLS_KEY, []).append(name)
+        return data
+
+    def load_args(self, stored: dict[str, Any] | None) -> Any:
+        """The args model of a stored row, "not given" and null still apart."""
+        data = dict(stored or {})
+        given = data.pop(_GIVEN_NULLS_KEY, [])
+        if not self.unmarked_null_was_given:
+            for name in self.null_is_a_value:
+                if data.get(name) is None and name not in given:
+                    data.pop(name, None)
+        return self.args_model.model_validate(data)
 
 
 @dataclass(frozen=True)
@@ -241,6 +293,8 @@ def enforce_operation_permission(user: User, op: Operation) -> None:
     ``archive_session``, which check ownership inside their own apply).
     """
     from app.core.permissions import (  # noqa: PLC0415 — avoid cycle
+        EXPLICIT_GRANT_ONLY_TYPES,
+        explicit_grant_allows,
         has_any_grant_for,
         is_effective_superadmin,
         user_has_permission,
@@ -255,7 +309,10 @@ def enforce_operation_permission(user: User, op: Operation) -> None:
     if op.required_permission is None:
         return
     action, resource_type = op.required_permission
-    if user_has_permission(user, action, resource_type):
+    allows = (
+        explicit_grant_allows if resource_type in EXPLICIT_GRANT_ONLY_TYPES else user_has_permission
+    )
+    if allows(user, action, resource_type):
         return
     # An instance-scoped grant on a ``scoped_grant_types`` type passes here as
     # it passes the REST twin's router gate; the apply's per-resource gate
@@ -433,7 +490,7 @@ async def _user_can_write_address(
         user_can_write_ip,
     )
 
-    if not token_scope_allows(user, "subnet", subnet.id):
+    if not token_scope_allows(user, "subnet", subnet.id, "write"):
         return False
     subnet_writable = user_has_permission(user, "write", "subnet", subnet.id)
     if subnet_writable:
@@ -476,7 +533,7 @@ def _static_dhcp_write_refusal(
     Shared by the apply and the portal's ``can_approve`` (#4789), so the queue
     offers Approve to exactly the approvers whose press is not refused.
     """
-    if args.status != "static_dhcp" or not args.mac_address:
+    if args.status != "static_dhcp" or not (args.mac_address or args.duid):
         return None
     from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
 
@@ -506,6 +563,30 @@ async def _address_target_refusal(
     return refusal or _static_dhcp_write_refusal(user, args)
 
 
+# The portal request being provisioned, if any. The portal runs the Copilot's
+# operations, and what one person asked for and another approved is not an
+# AI's change (#6503).
+_APPLYING_REQUEST: ContextVar[str | None] = ContextVar("applying_request", default=None)
+
+
+@contextmanager
+def applying_request(request_id: str) -> Iterator[None]:
+    """Run an operation's ``apply`` for the portal request ``request_id``."""
+    token = _APPLYING_REQUEST.set(request_id)
+    try:
+        yield
+    finally:
+        _APPLYING_REQUEST.reset(token)
+
+
+def _provenance() -> dict[str, str]:
+    """How the change in an audit row's ``new_value`` came about."""
+    request_id = _APPLYING_REQUEST.get()
+    if request_id is None:
+        return {"via": "ai_proposal"}
+    return {"via": "request", "request_id": request_id}
+
+
 def expires_at_default() -> datetime:
     """Stamp every new proposal with ``now + PROPOSAL_TTL``."""
     return datetime.now(UTC) + PROPOSAL_TTL
@@ -517,7 +598,7 @@ def expires_at_default() -> datetime:
 class CreateIPAddressArgs(BaseModel):
     """Args for the ``create_ip_address`` operation."""
 
-    subnet_id: str = Field(
+    subnet_id: UuidArg = Field(
         description="UUID of the subnet to create the address in",
         # #759 — marks this as a resource reference. The requests portal
         # renders a permission-filtered picker off this annotation (the value
@@ -530,7 +611,8 @@ class CreateIPAddressArgs(BaseModel):
         default="allocated",
         description=(
             "IP status: 'allocated' (default), 'reserved', or "
-            "'static_dhcp'. Static_dhcp requires mac_address."
+            "'static_dhcp'. Static_dhcp requires mac_address, or duid on an "
+            "IPv6 address."
         ),
     )
     hostname: str | None = Field(default=None, max_length=255, description="Hostname (e.g. web01)")
@@ -543,6 +625,13 @@ class CreateIPAddressArgs(BaseModel):
         ),
     )
     mac_address: str | None = Field(default=None, description="MAC address in any standard format")
+    duid: str | None = Field(
+        default=None,
+        description=(
+            "DHCPv6 DUID (hex octets, ':' separated) for a static_dhcp IPv6 "
+            "address; the reservation is keyed on it and needs no MAC"
+        ),
+    )
     description: str = Field(default="", description="Free-form description")
 
     # The same field rules as the REST create (``IPAddressCreate``): the
@@ -561,7 +650,7 @@ class CreateIPAddressArgs(BaseModel):
     @field_validator("hostname")
     @classmethod
     def _hostname(cls, v: str | None) -> str | None:
-        return validate_optional_hostname(v) or None
+        return validate_optional_hostname(v, preserve_case=True) or None
 
     @field_validator("fqdn")
     @classmethod
@@ -577,10 +666,17 @@ class CreateIPAddressArgs(BaseModel):
             return None
         return canonicalize_mac(v)
 
+    @field_validator("duid")
+    @classmethod
+    def _duid(cls, v: str | None) -> str | None:
+        if v is None or v.strip() == "":
+            return None
+        return canonical_duid(v)
+
 
 async def _hostname_from_fqdn(
-    db: AsyncSession, subnet: Subnet, args: CreateIPAddressArgs
-) -> tuple[CreateIPAddressArgs, str | None]:
+    db: AsyncSession, subnet: Subnet, args: CreateIPAddressArgs, user: User
+) -> tuple[CreateIPAddressArgs, ValueRefusal | None]:
     """The args with the hostname an ``fqdn`` names, or why it names none (#3348).
 
     The REST create takes only a hostname and publishes ``<hostname>.<zone>``
@@ -591,6 +687,9 @@ async def _hostname_from_fqdn(
     ``fqdn`` outside the zone, or in a subnet with no zone, would be replaced
     by a different name (or by none), so it is refused, as is a hostname that
     names a different host than the ``fqdn``.
+
+    As elsewhere here, the zone is named only to a ``user`` who can read it,
+    and never in text stored on a request.
     """
     if not args.fqdn:
         return args, None
@@ -600,23 +699,37 @@ async def _hostname_from_fqdn(
     zone_id = await _resolve_effective_zone(db, subnet)
     zone = await db.get(DNSZone, zone_id) if zone_id else None
     if zone is None:
-        return args, (
+        no_zone = (
             f"fqdn {args.fqdn} cannot be published: subnet {subnet.network} has no "
             "DNS zone. Give a hostname without an fqdn."
         )
+        return args, ValueRefusal(no_zone, requester_text=no_zone)
+    shows_zone = not _PREVIEW_ZONE_FREE.get() and _can_read_target(user, "dns_zone", zone.id)
     zone_name = zone.name.rstrip(".").lower()
     if not args.fqdn.endswith("." + zone_name):
-        return args, (
+        unnamed = (
+            f"fqdn {args.fqdn} is not a name in the DNS zone bound to this subnet. "
+            "Give a hostname, or an fqdn in that zone."
+        )
+        named = (
             f"fqdn {args.fqdn} is not a name in {zone_name}, the DNS zone bound to "
             f"this subnet. Give a hostname, or an fqdn ending in .{zone_name}."
         )
+        return args, ValueRefusal(named if shows_zone else unnamed, requester_text=unnamed)
     hostname = args.fqdn[: -len(zone_name) - 1]
-    if args.hostname and args.hostname != hostname:
-        return args, (
+    # Names compare as DNS does (#5335): ``Web1`` and ``web1.<zone>`` are one
+    # host, and the hostname keeps the case it was given.
+    if args.hostname and args.hostname.lower() != hostname.lower():
+        unnamed = (
+            f"hostname {args.hostname} and fqdn {args.fqdn} name different hosts. "
+            "Give one of them."
+        )
+        named = (
             f"hostname {args.hostname} and fqdn {args.fqdn} name different hosts: "
             f"the hostname gives {args.hostname}.{zone_name}. Give one of them."
         )
-    return args.model_copy(update={"hostname": hostname}), None
+        return args, ValueRefusal(named if shows_zone else unnamed, requester_text=unnamed)
+    return args.model_copy(update={"hostname": args.hostname or hostname}), None
 
 
 async def _preview_create_ip_address(
@@ -666,9 +779,9 @@ async def _preview_create_ip_address(
     if boundary is not None:
         return PreviewResult(ok=False, detail=boundary)
 
-    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args)
+    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args, user)
     if fqdn_err is not None:
-        return PreviewResult(ok=False, detail=fqdn_err)
+        return PreviewResult(ok=False, detail=str(fqdn_err))
 
     # Check for existing allocation — a non-blocking cue that apply
     # will likely 409. The preview deliberately doesn't reject; the
@@ -688,6 +801,11 @@ async def _preview_create_ip_address(
             f" — note: address is already recorded with status "
             f"{existing.status!r}; apply will fail unless you delete it first"
         )
+    elif await reservation_hold_refusal(db, subnet.id, args.address, args.mac_address, args.duid):
+        suffix = (
+            " — note: a DHCP reservation holds this address; apply will fail unless "
+            "the MAC (or DUID) is the reservation's"
+        )
 
     parts = [
         f"Create IP {args.address}",
@@ -700,6 +818,8 @@ async def _preview_create_ip_address(
         parts.append(f"fqdn={args.fqdn}")
     if args.mac_address:
         parts.append(f"mac={args.mac_address}")
+    if args.duid:
+        parts.append(f"duid={args.duid}")
     if args.description:
         # Truncate to keep the preview readable.
         d = args.description if len(args.description) < 80 else args.description[:77] + "..."
@@ -735,7 +855,7 @@ async def _preview_create_ip_address(
             # (#1633), so the address is created with its fqdn but no record.
             # Say so rather than promise one the approval will not write.
             why = (
-                unauthored_zone_error(zone, "creat")
+                unauthored_zone_error(zone, "create")
                 if shows_zone
                 else "the subnet's DNS zone is not one SpatiumDDI serves as primary"
             )
@@ -850,6 +970,7 @@ async def _static_dhcp_scope_error(
         address=args.address,
         status=args.status,
         mac_address=args.mac_address,
+        duid=args.duid,
     )
     return await new_reservation_refusal(db, probe, user=user)
 
@@ -931,13 +1052,15 @@ async def _validate_submit_create_ip_address(
     subnet = await db.get(Subnet, args.subnet_id)
     if subnet is None:  # preview already refused; defensive
         return
-    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args)
+    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args, user)
     if fqdn_err is not None:  # preview already refused; defensive
-        raise HTTPException(status_code=422, detail=fqdn_err)
+        raise HTTPException(status_code=422, detail=str(fqdn_err))
     assert_subnet_takes_addresses(subnet)
-    assert_static_dhcp_has_mac(args.status, args.mac_address)
+    assert_static_dhcp_has_mac(args.status, args.mac_address, args.duid, args.address)
     assert_not_boundary_address(subnet, args.address)
-    await assert_address_unallocated(db, subnet.id, args.address)
+    await assert_address_unallocated(
+        db, subnet.id, args.address, mac_address=args.mac_address, duid=args.duid
+    )
     reason = await _static_dhcp_scope_error(db, subnet, args)
     if reason is not None:
         raise HTTPException(status_code=422, detail=reason)
@@ -999,9 +1122,9 @@ async def _apply_create_ip_address(
 
     # #3348 — an fqdn becomes the hostname that publishes it, re-resolved
     # against the zone as it is now, not as it was when the request was made.
-    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args)
+    args, fqdn_err = await _hostname_from_fqdn(db, subnet, args, user)
     if fqdn_err is not None:
-        raise ValueError(fqdn_err)
+        raise fqdn_err
 
     # Re-check for existing allocation under the apply transaction.
     existing = (
@@ -1018,9 +1141,18 @@ async def _apply_create_ip_address(
             f"Address {args.address} is already allocated in subnet {subnet.network} "
             f"(status={existing.status})"
         )
+    held = await reservation_hold_refusal(db, subnet.id, args.address, args.mac_address, args.duid)
+    if held is not None:
+        raise ValueError(held)
 
-    if args.status == "static_dhcp" and not args.mac_address:
-        raise ValueError("mac_address is required when status is 'static_dhcp'")
+    if args.duid and ":" not in args.address:
+        raise ValueError("duid is only valid on an IPv6 address")
+    if args.status == "static_dhcp" and not args.mac_address and not args.duid:
+        raise ValueError(
+            "mac_address or duid is required when status is 'static_dhcp'"
+            if ":" in args.address
+            else "mac_address is required when status is 'static_dhcp'"
+        )
 
     # #3646 — an approver who may not write reservations is refused as a
     # permission error, which leaves the request pending for one who may. A
@@ -1079,6 +1211,7 @@ async def _apply_create_ip_address(
                 status=args.status,
                 hostname=args.hostname,
                 mac_address=args.mac_address,
+                duid=args.duid,
                 description=args.description or "",
             ),
             user,
@@ -1088,13 +1221,15 @@ async def _apply_create_ip_address(
             "id": str(created.id),
             "address": args.address,
             "subnet_id": str(subnet.id),
-            "status": args.status,
+            # What was stored: a refused reservation is not left static_dhcp.
+            "status": created.status,
             "hostname": args.hostname,
         }
         # The pre-flight above refuses every case the sync would decline
         # (#3250), but ``create_address`` commits, so a reservation lost to a
         # DHCP-side change in between cannot be rolled back here: keep the
         # sync's reason on the executed request / proposal instead.
+        # Or what saving it changed on a reservation already there (#6120).
         warning = getattr(created, "dhcp_static_warning", None)
         if warning:
             named["dhcp_static_warning"] = warning
@@ -1106,7 +1241,9 @@ async def _apply_create_ip_address(
         _update_utilization,
     )
     from app.services.dhcp.static_ipam import sync_static_for_ipam_row
+    from app.services.lock_order import share_address_write  # noqa: PLC0415
 
+    await share_address_write(db, [subnet.id])  # #6448: before any row lock
     # An ``available`` row is a free slot, taken over in place (#2980).
     row = await take_address_row(
         db,
@@ -1117,6 +1254,7 @@ async def _apply_create_ip_address(
         hostname=args.hostname,
         fqdn=args.fqdn,
         mac_address=args.mac_address,
+        duid=args.duid,
         description=args.description or "",
         created_by_user_id=user.id,
     )
@@ -1152,7 +1290,7 @@ async def _apply_create_ip_address(
             "address": args.address,
             "status": args.status,
             "hostname": args.hostname,
-            "via": "ai_proposal",
+            **_provenance(),
         },
     )
     await db.flush()
@@ -1167,8 +1305,8 @@ async def _apply_create_ip_address(
         "status": args.status,
         "hostname": args.hostname,
     }
-    if dhcp_sync.warning:
-        result["dhcp_static_warning"] = dhcp_sync.warning
+    if dhcp_sync.warning or dhcp_sync.notice:
+        result["dhcp_static_warning"] = dhcp_sync.warning or dhcp_sync.notice
     return result
 
 
@@ -1243,7 +1381,7 @@ async def _preview_run_nmap_scan(
     parts.append(f"argv: `{' '.join(argv)}`")
     parts.append(
         "This will issue real network probes from the SpatiumDDI host. "
-        "Apply only if you're authorised to scan this target."
+        "Approve only if you're authorised to scan this target."
     )
     return PreviewResult(ok=True, detail="ready", preview_text="\n".join(parts))
 
@@ -1314,14 +1452,9 @@ async def _apply_run_nmap_scan(
     await db.commit()
     await db.refresh(scan)
 
-    # Dispatch — broker outage shouldn't fail the apply (mirror
-    # router behaviour). The row is queued; operator can re-trigger.
-    try:
-        from app.tasks.nmap import run_scan_task  # noqa: PLC0415
-
-        run_scan_task.delay(str(scan.id))
-    except Exception:  # noqa: BLE001 — broker down
-        pass
+    # Refused, the proposal stays open and can be approved again (#7253).
+    if not await send_scan_job(db, scan):
+        raise ValueError(JOB_NOT_SENT)
 
     return {
         "id": str(scan.id),
@@ -1583,7 +1716,7 @@ class CreateWolScheduleArgs(BaseModel):
             "Fleet 'appliance' NIC (prefer an on-segment appliance)."
         ),
     )
-    vantage_appliance_id: str | None = Field(
+    vantage_appliance_id: OptionalUuidArg = Field(
         default=None,
         description="Appliance UUID — required when vantage_kind is 'appliance'.",
     )
@@ -1620,22 +1753,6 @@ class SetWolScheduleEnabledArgs(BaseModel):
     enabled: bool = Field(description="True to enable (resume sweeping), False to pause.")
 
 
-async def _load_scoped_wol_user(db: AsyncSession, user_id: UUID) -> User | None:
-    """Load a user with groups → roles eager-loaded for the resolver's sync
-    RBAC walk (mirrors the REST router's ``_load_scoped_user``)."""
-    from sqlalchemy.orm import selectinload  # noqa: PLC0415
-
-    from app.models.auth import Group  # noqa: PLC0415
-
-    return (
-        await db.execute(
-            select(User)
-            .options(selectinload(User.groups).selectinload(Group.roles))
-            .where(User.id == user_id)
-        )
-    ).scalar_one_or_none()
-
-
 def _normalise_blackouts(values: list[str] | None) -> list[str] | None:
     if values is None:
         return None
@@ -1659,22 +1776,29 @@ def _parse_iso_date(value: str | None, field_name: str) -> date | None:
 
 async def _resolve_wol_count(
     db: AsyncSession, user: User, selector: dict[str, Any]
-) -> tuple[int, int]:
-    """Best-effort (wake_count, mac_less_count) for a selector — scoped to the
-    caller's read permission. Raises ValueError on an invalid selector."""
+) -> tuple[int, int, str | None, int]:
+    """(wake_count, mac_less_count, missing grant, hosts held back for it) for
+    a selector, resolved with the caller's rights. Raises ValueError on an
+    invalid selector."""
     from app.services.wol_scheduler import (  # noqa: PLC0415
         SKIP_NO_MAC,
+        SKIP_NO_PERMISSION,
         InvalidSelector,
         resolve_wol_targets,
     )
 
-    principal = await _load_scoped_wol_user(db, user.id) or user
+    principal = await load_user_with_grants(db, user.id) or user
     try:
         resolved = await resolve_wol_targets(db, principal, selector)
     except InvalidSelector as exc:
         raise ValueError(str(exc)) from exc
     mac_less = sum(1 for s in resolved.skipped if s.reason == SKIP_NO_MAC)
-    return len(resolved.wakes), mac_less
+    held_back = sum(
+        1
+        for s in resolved.skipped
+        if s.reason == SKIP_NO_PERMISSION and s.ip_address_id is not None
+    )
+    return len(resolved.wakes), mac_less, resolved.missing_permission, held_back
 
 
 async def _preview_create_wol_schedule(
@@ -1714,7 +1838,9 @@ async def _preview_create_wol_schedule(
         )
 
     try:
-        wake_count, mac_less = await _resolve_wol_count(db, user, args.selector.to_jsonb())
+        wake_count, mac_less, missing, held_back = await _resolve_wol_count(
+            db, user, args.selector.to_jsonb()
+        )
     except ValueError as exc:
         return PreviewResult(ok=False, detail=str(exc))
 
@@ -1729,6 +1855,12 @@ async def _preview_create_wol_schedule(
         + ".",
         f"Vantage: {vantage_desc}; {args.repeat_count}× packet(s), port {args.port}.",
     ]
+    if missing:
+        lines.append(
+            f"**You lack '{missing}', which waking a host takes**: {held_back} host(s) "
+            "match, and the schedule's runs wake nothing until you hold it. It can "
+            "still be created."
+        )
     if blackouts:
         lines.append(f"Blackout dates: {', '.join(blackouts)}.")
     if active_from is not None or active_until is not None:
@@ -1737,7 +1869,7 @@ async def _preview_create_wol_schedule(
             "(fires only inside this range)."
         )
     lines.append(
-        "Nothing fires until you Apply this proposal"
+        "Nothing fires until you Approve this proposal"
         + ("" if args.enabled else " and enable the schedule")
         + "."
     )
@@ -1834,7 +1966,8 @@ async def _apply_create_wol_schedule(
         "enabled": row.enabled,
         "schedule_cron": row.schedule_cron,
         "timezone": row.timezone,
-        "next_run_at": row.next_run_at.isoformat() if row.next_run_at else None,
+        # A disabled schedule is never swept, so it has no next run (#5395).
+        "next_run_at": (row.next_run_at.isoformat() if row.enabled and row.next_run_at else None),
         "hint": "Schedule created." + ("" if row.enabled else " It is disabled until enabled."),
     }
 
@@ -1853,10 +1986,22 @@ async def _preview_run_wol_schedule_now(
         return PreviewResult(ok=False, detail=f"schedule {args.schedule_id} not found")
 
     try:
-        wake_count, mac_less = await _resolve_wol_count(db, user, sched.target_selector or {})
+        wake_count, mac_less, missing, held_back = await _resolve_wol_count(
+            db, user, sched.target_selector or {}
+        )
     except ValueError as exc:
         return PreviewResult(ok=False, detail=str(exc))
 
+    if missing:
+        return PreviewResult(
+            ok=True,
+            detail="ready",
+            preview_text=(
+                f"Fire Wake-on-LAN schedule **{sched.name}** now — **nothing would be "
+                f"sent**. A manual run wakes with your rights, and you lack '{missing}', "
+                f"which waking a host takes. {held_back} host(s) match."
+            ),
+        )
     vantage_kind = (sched.vantage or {}).get("kind", "server")
     return PreviewResult(
         ok=True,
@@ -1882,7 +2027,7 @@ async def _apply_run_wol_schedule_now(
 
     # Scope the manual run against the caller's read permission (matches the
     # REST run-now); the shared runner writes its own wol_run + audit + commit.
-    principal = await _load_scoped_wol_user(db, user.id) or user
+    principal = await load_user_with_grants(db, user.id) or user
     from app.tasks.wol_scheduler import run_schedule_now  # noqa: PLC0415
 
     try:
@@ -1891,6 +2036,7 @@ async def _apply_run_wol_schedule_now(
             trigger="manual",
             actor_id=user.id,
             actor_display=user.display_name,
+            actor_source=user.auth_source,
             apply_gate=False,
             resolve_user=principal,
             db=db,
@@ -1927,6 +2073,16 @@ async def _preview_set_wol_schedule_enabled(
         if args.enabled and sched.schedule_cron
         else " It will no longer be swept by the scheduler." if not args.enabled else ""
     )
+    if args.enabled and sched.schedule_cron and sched.created_by_user_id:
+        from app.services.wol_scheduler import missing_wake_permission  # noqa: PLC0415
+
+        owner = await load_user_with_grants(db, sched.created_by_user_id)
+        missing = missing_wake_permission(owner) if owner is not None else None
+        if missing:
+            tail += (
+                f" Its owner lacks '{missing}', which waking a host takes, so its "
+                "scheduled runs wake nothing."
+            )
     return PreviewResult(
         ok=True,
         detail="ready",
@@ -1982,7 +2138,10 @@ async def _apply_set_wol_schedule_enabled(
         "id": str(sched.id),
         "name": sched.name,
         "enabled": sched.enabled,
-        "next_run_at": sched.next_run_at.isoformat() if sched.next_run_at else None,
+        # A paused schedule keeps its stale column value; report no next run (#5395).
+        "next_run_at": (
+            sched.next_run_at.isoformat() if sched.enabled and sched.next_run_at else None
+        ),
     }
 
 
@@ -2260,7 +2419,7 @@ async def _preview_run_packet_capture(
         f"filter: `{bpf}`" if bpf else "filter: (none — all traffic)",
         f"stop: {md or '—'}s / {mp or '—'} pkts / {mb or '—'} bytes, snaplen {sl}",
         f"argv: `{' '.join(argv)}`",
-        "This captures raw traffic (may include credentials/PII). Apply "
+        "This captures raw traffic (may include credentials/PII). Approve "
         "only if you're authorised; the .pcap is downloadable + audited.",
     ]
     return PreviewResult(ok=True, detail="ready", preview_text="\n".join(parts))
@@ -2347,8 +2506,7 @@ register(
         name="run_packet_capture",
         description=(
             "Start an on-demand packet capture (tcpdump) on the "
-            "control-plane vantage. Always go through "
-            "propose_run_packet_capture — never call this directly. "
+            "control-plane vantage. No Copilot tool stages this yet. "
             "Capturing raw traffic is sensitive, so operator approval is "
             "required before each apply."
         ),
@@ -2375,7 +2533,7 @@ register(
 class AllocateSubnetArgs(BaseModel):
     """Args for the ``allocate_subnet`` operation."""
 
-    block_id: str = Field(
+    block_id: UuidArg = Field(
         description="UUID of the parent IP block to carve the subnet from",
         # #759 — resource reference; see CreateIPAddressArgs.subnet_id.
         json_schema_extra={"x-resource": "ip_block"},
@@ -2488,6 +2646,11 @@ async def _preview_allocate_subnet(
         await db.execute(select(Subnet.network).where(Subnet.block_id == block.id))
     ).all()
     occupied = [str(n) for (n,) in child_blocks] + [str(n) for (n,) in child_subnets]
+    # A CIDR held for a future project (#4492) is not free: the apply's carve
+    # skips it, so the preview must not name it (#5824).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    occupied += await active_hold_networks(db, block.space_id, str(block.network))
     chosen = _carve_candidate(block, args.prefix_len, occupied)
     if chosen is None:
         return PreviewResult(
@@ -2851,6 +3014,81 @@ register(
 )
 
 
+# ── create_subnet_hold operation (issue #4492) ──────────────────────────────
+
+
+class CreateSubnetHoldArgs(BaseModel):
+    """Args for the ``create_subnet_hold`` operation."""
+
+    space_id: UUID = Field(description="UUID of the IP space the CIDR is in")
+    network: str = Field(description="CIDR to hold, e.g. 10.20.0.0/22")
+    reason: str = Field(description="Why the space is held (project, ticket, owner)")
+    expires_at: datetime | None = Field(
+        default=None, description="ISO-8601 date the hold lapses; omit for no expiry"
+    )
+
+
+async def _preview_create_subnet_hold(
+    db: AsyncSession, user: User, args: CreateSubnetHoldArgs
+) -> PreviewResult:
+    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+
+    if not user_has_permission(user, "write", "subnet"):
+        return PreviewResult(ok=False, detail="You need write on subnet to hold a CIDR.")
+    try:
+        ipaddress.ip_network(args.network, strict=False)
+    except ValueError as exc:
+        return PreviewResult(ok=False, detail=f"Invalid CIDR: {exc}")
+    when = args.expires_at.date().isoformat() if args.expires_at else "no expiry"
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=f"Hold {args.network} ({args.reason}), expires: {when}",
+    )
+
+
+async def _apply_create_subnet_hold(
+    db: AsyncSession, user: User, args: CreateSubnetHoldArgs
+) -> dict[str, Any]:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.subnet_holds.router import HoldCreate, create_hold  # noqa: PLC0415
+
+    enforce_operation_permission(user, _OPERATIONS["create_subnet_hold"])
+    try:
+        out = await create_hold(
+            HoldCreate(
+                space_id=args.space_id,
+                network=args.network,
+                reason=args.reason,
+                expires_at=args.expires_at,
+            ),
+            user,
+            db,
+        )
+    except HTTPException as exc:
+        raise ValueError(str(exc.detail)) from exc
+    return {"id": str(out.id), "network": out.network, "status": out.status}
+
+
+register(
+    Operation(
+        name="create_subnet_hold",
+        description=(
+            "Hold a CIDR for a future project with a reason and optional expiry. "
+            "No subnet, placeholder addresses, reverse zone or DHCP is created; "
+            "subnet creation refuses the space until the hold is released. "
+            "Always go through propose_subnet_hold."
+        ),
+        args_model=CreateSubnetHoldArgs,
+        preview=_preview_create_subnet_hold,
+        apply=_apply_create_subnet_hold,
+        category="ipam",
+        required_permission=("write", "subnet"),
+    )
+)
+
+
 # ── Tier 5 (issue #101) — DNS record / DHCP static / alert rule / chat archive ──
 #
 # Each operation follows the same preview / apply / register pattern
@@ -2960,6 +3198,14 @@ class CreateDNSRecordArgs(BaseModel):
                 raise ValueError(err)
         return v
 
+    @model_validator(mode="after")
+    def _stored_form(self) -> CreateDNSRecordArgs:
+        # #6749 — as the record API stores it.
+        self.value, self.priority, self.weight, self.port = canonical_record_fields(
+            self.record_type, self.value, self.priority, self.weight, self.port
+        )
+        return self
+
 
 def _user_can_write_zone_records(user: User, zone_id: object) -> bool:
     """The REST record create's gate: type-wide ``write dns_record`` (the
@@ -2971,7 +3217,7 @@ def _user_can_write_zone_records(user: User, zone_id: object) -> bool:
     )
 
     return user_has_permission(user, "write", "dns_record") and token_scope_allows(
-        user, "dns_zone", str(zone_id)
+        user, "dns_zone", str(zone_id), "write"
     )
 
 
@@ -2982,6 +3228,26 @@ def _zone_records_refusal(user: User, zone_id: object) -> OperationPermissionErr
     if not user_has_permission(user, "write", "dns_record"):
         return OperationPermissionError("write", "dns_record")
     return OperationPermissionError("write", "dns_zone", "API token is not scoped to this DNS zone")
+
+
+async def _record_provider_refusal(
+    db: AsyncSession, args: CreateDNSRecordArgs, rtype: str, group_id: UUID
+) -> str | None:
+    """Why the zone's group cannot carry this record, in the REST create's
+    words: the record type, the value or the TTL (#6490)."""
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns.router import (  # noqa: PLC0415 — avoid cycle
+        _check_driver_gated_record_type,
+        _check_driver_refusals,
+    )
+
+    try:
+        await _check_driver_gated_record_type(rtype, group_id, db)
+        await _check_driver_refusals([(rtype, args.value, args.ttl)], group_id, db)
+    except HTTPException as exc:
+        return str(exc.detail)
+    return None
 
 
 def _record_struct_fields(
@@ -3060,6 +3326,11 @@ async def _preview_create_dns_record(
     if not name:
         return PreviewResult(ok=False, detail="name is required (use ``@`` for apex).")
 
+    # #6490 — nor what a provider in the group cannot carry.
+    provider_err = await _record_provider_refusal(db, args, rtype, zone.group_id)
+    if provider_err is not None:
+        return PreviewResult(ok=False, detail=provider_err)
+
     # #1378 — never propose what the group's BIND would refuse; apply
     # refuses it too.
     owner = zone.name if name == "@" else f"{name}.{zone.name}"
@@ -3077,6 +3348,10 @@ async def _preview_create_dns_record(
     )
     if rdata_err is not None:
         return PreviewResult(ok=False, detail=rdata_err)
+    # #6541 — nor a TTL a signed zone cannot be loaded with.
+    ttl_err = await signed_zone_ttl.record_refusal(db, zone, name, rtype, args.ttl)
+    if ttl_err is not None:
+        return PreviewResult(ok=False, detail=ttl_err)
     # #2060 — nor a dot-less target the group's PowerDNS would refuse.
     target_err = await absolute_target_error(db, zone.group_id, rtype, args.value, zone.name)
     if target_err is not None:
@@ -3121,6 +3396,13 @@ async def _preview_create_dns_record(
         parts.append(f"weight={weight}")
     if port is not None:
         parts.append(f"port={port}")
+    # #6487 — a target without its final dot is relative to the zone: say
+    # where it points, as the DNS page does while the value is typed.
+    target = dotless_target(rtype, args.value)
+    if target is not None:
+        apex = zone.name.rstrip(".") + "."
+        points_to = apex if target == "@" else f"{target}.{apex}"
+        parts.append(f"points to `{points_to}` (no trailing dot, so relative to the zone)")
     return PreviewResult(ok=True, detail="ready", preview_text=", ".join(parts) + suffix)
 
 
@@ -3175,6 +3457,7 @@ async def _apply_create_dns_record(
     from fastapi import HTTPException
 
     from app.api.v1.dhcp._audit import write_audit  # local import to avoid cycle
+    from app.api.v1.dns.router import _agentless_op_warning  # noqa: PLC0415
     from app.core.agent_wake import dns_group_channel, publish_wake
     from app.models.dns import DNSRecord, DNSZone
     from app.services.dns.cname_conflict import (
@@ -3183,6 +3466,7 @@ async def _apply_create_dns_record(
         find_cname_conflict,
         is_apex,
     )
+    from app.services.dns.ns_address import apex_ns_warning
     from app.services.dns.record_identity import describe_identical, find_identical_record
     from app.services.dns.record_ops import enqueue_record_op
     from app.services.dns.serial import bump_zone_serial
@@ -3230,6 +3514,10 @@ async def _apply_create_dns_record(
         else f"{name}.{zone.name}".rstrip(".") + ("." if zone.name.endswith(".") else "")
     )
 
+    # #6490 — the same type / value / TTL refusals as the REST create path.
+    provider_err = await _record_provider_refusal(db, args, rtype, zone.group_id)
+    if provider_err is not None:
+        raise ValueError(provider_err)
     # #1378 — the same check-names refusal as the REST create path.
     names_err = bind_check_names_error(rtype, fqdn, args.value, origin=zone.name)
     if names_err is not None:
@@ -3301,7 +3589,7 @@ async def _apply_create_dns_record(
     # here since this runs outside the router's wake_publishing dependency.
     target_serial = bump_zone_serial(zone)
     await db.flush()
-    await enqueue_record_op(
+    record_op = await enqueue_record_op(
         db,
         zone,
         "create",
@@ -3316,6 +3604,8 @@ async def _apply_create_dns_record(
         },
         target_serial=target_serial,
     )
+    # #6242 — as the REST create: saved, and said when BIND will not serve it.
+    zone_warning = await apex_ns_warning(db, zone, [(row.name, row.record_type)])
 
     write_audit(
         db,
@@ -3335,7 +3625,7 @@ async def _apply_create_dns_record(
             "priority": priority,
             "weight": weight,
             "port": port,
-            "via": "ai_proposal",
+            **_provenance(),
         },
     )
     await db.commit()
@@ -3343,12 +3633,17 @@ async def _apply_create_dns_record(
     # Instant wake (advisory — the ETag compare is still the source of
     # truth; if Redis is down the agent converges on its poll/safety tick).
     await publish_wake(dns_group_channel(zone.group_id))
+    # #1538 — an agentless provider is called by the commit; say when it did
+    # not take the record, as the REST create does (#6490).
+    provider_warning = _agentless_op_warning(record_op)
     return {
+        **({"provider_warning": provider_warning} if provider_warning else {}),
         "id": str(row.id),
         "zone_id": str(zone.id),
         "fqdn": fqdn,
         "record_type": rtype,
         "value": args.value,
+        **({"warning": zone_warning} if zone_warning else {}),
     }
 
 
@@ -3564,7 +3859,7 @@ class CreateDNSZoneArgs(BaseModel):
 
 async def _effective_zone_ttl(db: AsyncSession, args: CreateDNSZoneArgs, group_id: UUID) -> int:
     """The TTL the zone will carry: the caller's, else the group's default
-    (Settings' Default Zone TTL; the stock value on ``technitium_api``) (#3087)."""
+    (Settings' Default Zone TTL) (#3087)."""
     if args.ttl is not None:
         return args.ttl
     return await default_zone_ttl(db, group_id)
@@ -3585,10 +3880,7 @@ def _technitium_api_zone_arg_conflict(
         return None
     try:
         technitium_api_scope.refuse_non_primary(args.zone_type)
-        technitium_api_scope.refuse_unapplied_zone_changes(
-            {"ttl": ttl, "primary_ns": args.primary_ns, "admin_email": args.admin_email},
-            None,
-        )
+        technitium_api_scope.refuse_unapplied_zone_changes({}, None)
     except HTTPException as exc:
         return str(exc.detail)
     return None
@@ -3678,11 +3970,32 @@ async def _resolve_group_for_zone(
     )
 
 
+def _create_zone_superadmin_refusal(
+    user: User, args: CreateDNSZoneArgs
+) -> OperationPermissionError | None:
+    """The REST zone create's refusal of a superadmin-only zone field (#1861),
+    by the router's own rule so the two cannot drift. Shared by preview and
+    apply."""
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns.router import _refuse_superadmin_zone_fields  # noqa: PLC0415
+
+    try:
+        _refuse_superadmin_zone_fields(user, args.model_dump(), None)
+    except HTTPException as exc:
+        return OperationPermissionError("superadmin", "dns_zone", str(exc.detail))
+    return None
+
+
 async def _preview_create_dns_zone(
     db: AsyncSession, user: User, args: CreateDNSZoneArgs
 ) -> PreviewResult:
     from app.api.v1.dns.router import VALID_ZONE_TYPES, resolved_zone_kind  # noqa: PLC0415
     from app.services.dns.zone_guards import soa_field_error, zone_name_taken  # noqa: PLC0415
+
+    refusal = _create_zone_superadmin_refusal(user, args)
+    if refusal is not None:
+        return PreviewResult(ok=False, detail=str(refusal), forbidden_detail=str(refusal))
 
     name = _normalize_zone_name(args.name)
     if not name:
@@ -3722,7 +4035,13 @@ async def _preview_create_dns_zone(
     if conflict is not None:
         return PreviewResult(ok=False, detail=conflict)
     # #4570 — the REST create's PowerDNS zone-type refusal.
-    conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
+    conflict = served_zone_type_refusal(drivers, args.zone_type)
+    if conflict is not None:
+        return PreviewResult(ok=False, detail=conflict)
+    # #6159 — and its Windows zone-type refusal.
+    from app.api.v1.dns.router import windows_zone_type_refusal  # noqa: PLC0415
+
+    conflict = await windows_zone_type_refusal(db, grp.id, args.zone_type)
     if conflict is not None:
         return PreviewResult(ok=False, detail=conflict)
     if args.dnssec_enabled:
@@ -3733,6 +4052,17 @@ async def _preview_create_dns_zone(
         refusal = await sign_refusal(db, grp.id, lock=False)
         if refusal is not None:
             return PreviewResult(ok=False, detail=refusal)
+        # #6541 — apply meets the same refusal when the zone is written.
+        zone_ttl = await _effective_zone_ttl(db, args, grp.id)
+        if zone_ttl > signed_zone_ttl.SIGNED_ZONE_TTL_MAX and "bind9" in drivers:
+            return PreviewResult(
+                ok=False,
+                detail=(
+                    f"A DNSSEC-signed zone on BIND9 takes a TTL of at most "
+                    f"{signed_zone_ttl.SIGNED_ZONE_TTL_MAX} seconds (one day), and this one "
+                    f"would have {zone_ttl}. Give it a TTL of one day or less."
+                ),
+            )
 
     for soa_field in ("primary_ns", "admin_email"):
         soa_err = soa_field_error(getattr(args, soa_field), soa_field)
@@ -3784,6 +4114,9 @@ async def _apply_create_dns_zone(
     # SECURITY (#400, C2): RBAC backstop — matches the DNS router's
     # require_any_resource_permission("dns_zone", ...) write gate.
     enforce_operation_permission(user, _OPERATIONS["create_dns_zone"])
+    refusal = _create_zone_superadmin_refusal(user, args)
+    if refusal is not None:
+        raise refusal
 
     name = _normalize_zone_name(args.name)
     # #1310 — re-checked at apply, like the driver gate below.
@@ -3806,7 +4139,12 @@ async def _apply_create_dns_zone(
     if conflict is not None:
         raise ValueError(conflict)
     # #4570 — re-checked at apply, like the gates above.
-    conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
+    conflict = served_zone_type_refusal(drivers, args.zone_type)
+    if conflict is not None:
+        raise ValueError(conflict)
+    from app.api.v1.dns.router import windows_zone_type_refusal  # noqa: PLC0415
+
+    conflict = await windows_zone_type_refusal(db, grp.id, args.zone_type)
     if conflict is not None:
         raise ValueError(conflict)
     # #1762 — the single-signer rule the REST create applies, re-checked at
@@ -3935,27 +4273,56 @@ register(
 class CreateDHCPStaticArgs(BaseModel):
     """Args for the ``create_dhcp_static`` operation."""
 
-    scope_id: str = Field(
+    scope_id: UuidArg = Field(
         description="UUID of the parent DHCP scope.",
         # #759 — resource reference; see CreateIPAddressArgs.subnet_id.
         json_schema_extra={"x-resource": "dhcp_scope"},
     )
     ip_address: str = Field(description="IP to reserve (must fall inside the scope).")
-    mac_address: str = Field(description="MAC address (any standard format).")
+    mac_address: str | None = Field(
+        default=None,
+        description=(
+            "MAC address (any standard format). Required on an IPv4 scope; on an "
+            "IPv6 scope give this or a duid."
+        ),
+    )
+    duid: str | None = Field(
+        default=None,
+        description=(
+            "DHCPv6 DUID (hex octets, ':' separated) for a reservation on an "
+            "IPv6 scope. When set, the reservation is keyed on it instead of the MAC."
+        ),
+    )
     hostname: str | None = Field(default=None, max_length=255, description="Optional hostname.")
     description: str = Field(default="", description="Free-form description.")
+    force: bool = Field(
+        default=False,
+        description=(
+            "Reserve the hostname even though another address already uses it in the "
+            "same DNS zone (round robin). Set only when the operator confirms that."
+        ),
+    )
 
     # The REST reservation create's rules (``StaticCreate``): a blank hostname
     # is no hostname, anything else a legal host name; the MAC is canonical.
     @field_validator("hostname")
     @classmethod
     def _hostname(cls, v: str | None) -> str | None:
-        return validate_optional_hostname(v)
+        return validate_optional_hostname(v, preserve_case=True)
 
     @field_validator("mac_address")
     @classmethod
-    def _mac(cls, v: str) -> str:
+    def _mac(cls, v: str | None) -> str | None:
+        if v is None or v.strip() == "":
+            return None
         return canonicalize_mac(v)
+
+    @field_validator("duid")
+    @classmethod
+    def _duid(cls, v: str | None) -> str | None:
+        if v is None or v.strip() == "":
+            return None
+        return canonical_duid(v)
 
 
 async def _preview_create_dhcp_static(
@@ -3964,6 +4331,7 @@ async def _preview_create_dhcp_static(
     from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
     from app.models.dhcp import DHCPScope, DHCPStaticAssignment
     from app.models.ipam import Subnet
+    from app.services.dhcp.static_conflicts import static_takeover_warnings  # noqa: PLC0415
 
     scope = await db.get(DHCPScope, args.scope_id)
     # A scope the caller can neither read nor add reservations to (the REST
@@ -4006,6 +4374,23 @@ async def _preview_create_dhcp_static(
         named = f"scope subnet {subnet.network}" if shows_network else "the scope's subnet"
         return PreviewResult(ok=False, detail=f"IP {args.ip_address} is outside {named}.")
 
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    try:
+        canonical_mac, canonical = resolve_static_identity(scope, args.mac_address, args.duid)
+    except HTTPException as exc:
+        return PreviewResult(ok=False, detail=str(exc.detail))
+    # #6489: refused at apply, so say so here. Worded without the network for
+    # a reader of the scope alone.
+    if boundary_address_refusal(subnet, args.ip_address) is not None:
+        named = f"of {subnet.network}" if shows_network else "of the scope's subnet"
+        return PreviewResult(
+            ok=False,
+            detail=(
+                f"Address {args.ip_address} is the network or broadcast address {named} "
+                "and cannot hold a host"
+            ),
+        )
     # #5258 — a name the zone cannot hold is refused at apply, as by REST.
     from app.services.dhcp.static_ipam import static_hostname_zone_error  # noqa: PLC0415
 
@@ -4014,30 +4399,40 @@ async def _preview_create_dhcp_static(
     )
     if name_err is not None:
         return PreviewResult(ok=False, detail=name_err)
+    # #6229 — apply refuses a taken name unless forced, as the REST create does.
+    if not args.force:
+        taken = await _static_name_taken(db, scope, args, user)
+        if taken is not None:
+            return PreviewResult(ok=False, detail=taken)
 
     # Conflict probe — do NOT reject in preview; surface as a hint so
     # the operator can decide whether to abort or replace.
+    identity_conds = []
+    if args.mac_address:
+        identity_conds.append(DHCPStaticAssignment.mac_address == args.mac_address.lower())
+    if args.duid:
+        identity_conds.append(DHCPStaticAssignment.duid == args.duid)
     existing = (
         await db.execute(
             select(DHCPStaticAssignment).where(
                 DHCPStaticAssignment.scope_id == scope.id,
-                or_(
-                    DHCPStaticAssignment.ip_address == args.ip_address,
-                    DHCPStaticAssignment.mac_address == args.mac_address.lower(),
-                ),
+                or_(DHCPStaticAssignment.ip_address == args.ip_address, *identity_conds),
             )
         )
     ).first()
     suffix = ""
     if existing is not None:
-        suffix = " — note: a static for this IP or MAC already exists; apply will fail"
+        suffix = " — note: a static for this IP or MAC/DUID already exists; apply will fail"
 
     scope_label = subnet.network if shows_network else scope.id
     parts = [
         f"Create DHCP static reservation in scope `{scope.name or scope_label}`",
         f"ip={args.ip_address}",
-        f"mac={args.mac_address}",
     ]
+    if args.mac_address:
+        parts.append(f"mac={args.mac_address}")
+    if args.duid:
+        parts.append(f"duid={args.duid}")
     if args.hostname:
         parts.append(f"hostname={args.hostname}")
     if args.description:
@@ -4045,6 +4440,20 @@ async def _preview_create_dhcp_static(
         parts.append(f"desc={d!r}")
     # #2901 — apply mirrors the reservation into IPAM, as the REST create does.
     parts.append("mirrors into IPAM as a static_dhcp address")
+    # #6488 / #6489: what the REST create asks the person to confirm. Here the
+    # confirmation is the approval, so it is said before the press. The text
+    # stored on a portal request names nobody.
+    takeover = await static_takeover_warnings(
+        db,
+        scope,
+        args.ip_address,
+        canonical_mac,
+        canonical,
+        args.hostname,
+        user=user,
+        name_holder=not _PREVIEW_ZONE_FREE.get(),
+    )
+    suffix += "".join(f" — note: {w['message']}" for w in takeover)
     return PreviewResult(ok=True, detail="ready", preview_text=", ".join(parts) + suffix)
 
 
@@ -4052,33 +4461,95 @@ async def _validate_submit_create_dhcp_static(
     db: AsyncSession, user: User, args: CreateDHCPStaticArgs
 ) -> None:
     """Request-portal submit check: the REST create's reservation conflicts (#2903)."""
+    from fastapi import HTTPException  # noqa: PLC0415
+
     from app.models.dhcp import DHCPScope  # noqa: PLC0415
     from app.services.dhcp.static_conflicts import check_static_conflicts  # noqa: PLC0415
 
     scope = await db.get(DHCPScope, args.scope_id)
     if scope is None:  # preview already refused; defensive
         return
-    await check_static_conflicts(
-        db, scope, args.ip_address, args.mac_address.lower(), name_other_scope=False
-    )
+    if args.force:
+        # #6229 — the portal has no override: an approver does not overrule a
+        # collision, and a stored ``force`` would overrule a later one unseen.
+        raise HTTPException(status_code=422, detail="force is not available on a request.")
+    mac, duid = resolve_static_identity(scope, args.mac_address, args.duid)
+    await check_static_conflicts(db, scope, args.ip_address, mac, name_other_scope=False, duid=duid)
     await _assert_static_hostname_fits_zone(db, scope, args, user)
+
+
+async def _static_name_taken(
+    db: AsyncSession, scope: Any, args: CreateDHCPStaticArgs, user: User
+) -> str | None:
+    """Why the reservation's hostname needs ``force`` (#6229), or None.
+
+    Text a requester may read names no address and no zone.
+    """
+    from app.services.dhcp.static_ipam import static_hostname_taken_warnings  # noqa: PLC0415
+
+    warnings = await static_hostname_taken_warnings(
+        db, scope, args.hostname, args.ip_address, user=user
+    )
+    if not warnings:
+        return None
+    if preview_is_for_requester() or _PREVIEW_ZONE_FREE.get():
+        return f"The name {args.hostname} is already in use. Pick another hostname."
+    addresses = ", ".join(w["existing_ip"] for w in warnings if w.get("existing_ip"))
+    by = addresses or "another address"
+    return (
+        f"The name {warnings[0]['fqdn']} is already used by {by}. Pick another hostname, or "
+        "set force=true to reserve it anyway (the name then answers with several addresses)."
+    )
 
 
 async def _assert_static_hostname_fits_zone(
     db: AsyncSession, scope: Any, args: CreateDHCPStaticArgs, user: User
 ) -> None:
-    """422 for a hostname the reservation's zone cannot hold, as REST create (#5258).
+    """422 for a hostname the reservation's zone cannot hold, as REST create (#5258),
+    its 409 for a name a CNAME holds (#6028, #6090), and, unless ``force`` is set,
+    for a name another address already uses (#6229).
 
     The refusal names the zone only to a user who can read it."""
     from fastapi import HTTPException  # noqa: PLC0415
 
-    from app.services.dhcp.static_ipam import static_hostname_zone_error  # noqa: PLC0415
+    from app.services.dhcp.static_ipam import (  # noqa: PLC0415
+        static_hostname_cname_error,
+        static_hostname_zone_error,
+    )
 
     name_err = await static_hostname_zone_error(
         db, scope, args.hostname, args.ip_address, user=user
     )
     if name_err is not None:
         raise HTTPException(status_code=422, detail=name_err)
+    cname_err = await static_hostname_cname_error(
+        db, scope, args.hostname, args.ip_address, user=user
+    )
+    if cname_err is not None:
+        from app.services.refusal import HTTPRefusal  # noqa: PLC0415
+
+        # A failed portal request is read by its requester: no zone, no target.
+        raise HTTPRefusal(
+            409,
+            cname_err,
+            requester_text=(
+                f"{args.hostname} is taken by a CNAME record, so the reservation cannot "
+                "use that name. Pick another hostname."
+            ),
+        )
+    if not args.force:
+        taken = await _static_name_taken(db, scope, args, user)
+        if taken is not None:
+            from app.services.refusal import HTTPRefusal  # noqa: PLC0415
+
+            raise HTTPRefusal(
+                409,
+                taken,
+                requester_text=(
+                    f"The name {args.hostname} is already in use, so the reservation cannot "
+                    "use it. Pick another hostname."
+                ),
+            )
 
 
 async def _apply_create_dhcp_static(
@@ -4090,8 +4561,15 @@ async def _apply_create_dhcp_static(
     from app.models.dhcp import DHCPScope, DHCPStaticAssignment
     from app.models.ipam import Subnet
     from app.services.dhcp.static_conflicts import check_static_conflicts  # noqa: PLC0415
-    from app.services.dhcp.static_ipam import upsert_ipam_for_static  # noqa: PLC0415
+    from app.services.dhcp.static_ipam import (  # noqa: PLC0415
+        hold_scope_for_reservation,
+        lock_reservation_rows,
+        settle_moved_reservation,
+        upsert_ipam_for_static,
+    )
+    from app.services.dhcp.sync_notes import requested_of_new  # noqa: PLC0415
     from app.services.dhcp.windows_writethrough import push_static_change  # noqa: PLC0415
+    from app.services.lock_order import lock_reservation_gate  # noqa: PLC0415
 
     # SECURITY (#400, C2): RBAC backstop — matches the DHCP statics
     # router's require_resource_permission("dhcp_static") write gate.
@@ -4115,13 +4593,21 @@ async def _apply_create_dhcp_static(
     # group, a malformed IP). Raises a 4xx HTTPException; both callers roll
     # back on it. An approve records the request ``failed`` with the detail
     # (#2911); a proposal apply reports it as the proposal's error.
-    await check_static_conflicts(db, scope, args.ip_address, args.mac_address.lower())
+    mac, duid = resolve_static_identity(scope, args.mac_address, args.duid)
+    await check_static_conflicts(db, scope, args.ip_address, mac, duid=duid)
     await _assert_static_hostname_fits_zone(db, scope, args, user)
 
+    # #6208 — the group's reservation gate before the scope's, as the REST create.
+    await lock_reservation_gate(db, scope.group_id, exclusive=False)
+    # #6829 — the address row before the reservation, as the REST create.
+    if not await hold_scope_for_reservation(db, scope.id):
+        raise ValueError(f"DHCP scope {args.scope_id} not found.")
+    await lock_reservation_rows(db, [], scope.subnet_id, [args.ip_address])
     row = DHCPStaticAssignment(
         scope_id=scope.id,
         ip_address=args.ip_address,
-        mac_address=args.mac_address.lower(),
+        mac_address=mac,
+        duid=duid,
         hostname=args.hostname or "",
         description=args.description or "",
         created_by_user_id=user.id,
@@ -4132,9 +4618,13 @@ async def _apply_create_dhcp_static(
     # Windows / cloud write-through (raises before anything commits), agent
     # wake, the IPAM ``static_dhcp`` mirror, then the cached subnet / block
     # counts. All in this one transaction, committed below.
-    await push_static_change(db, row, action="create")
+    removed = await push_static_change(db, row, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
-    await upsert_ipam_for_static(db, scope, row, user=user)
+    notes: list[str] = []
+    await upsert_ipam_for_static(
+        db, scope, row, user=user, warnings=notes, asked=requested_of_new(row)
+    )
+    notes += await settle_moved_reservation(db, scope, row, removed, user=user)
     await _recount_subnet(db, scope.subnet_id)
 
     write_audit(
@@ -4144,30 +4634,35 @@ async def _apply_create_dhcp_static(
         # Bare type, as the REST create audits — keys ``dhcp.static.created`` (#3936).
         resource_type="dhcp_static_assignment",
         resource_id=str(row.id),
-        resource_display=f"{args.ip_address} ({args.mac_address})",
+        resource_display=f"{args.ip_address} ({mac or duid})",
         new_value={
             "scope_id": str(scope.id),
             "ip_address": args.ip_address,
-            "mac_address": args.mac_address.lower(),
+            "mac_address": mac,
+            "duid": duid,
             "hostname": args.hostname,
-            "via": "ai_proposal",
+            **_provenance(),
         },
     )
     await db.commit()
     await db.refresh(row)
-    return {
+    applied: dict[str, Any] = {
         "id": str(row.id),
         "scope_id": str(scope.id),
         "ip_address": args.ip_address,
-        "mac_address": args.mac_address.lower(),
+        "mac_address": mac,
+        "duid": duid,
     }
+    if notes:
+        applied["warnings"] = notes
+    return applied
 
 
 register(
     Operation(
         name="create_dhcp_static",
         description=(
-            "Create a DHCP static reservation (MAC → IP) inside a "
+            "Create a DHCP static reservation (MAC or, for DHCPv6, DUID → IP) inside a "
             "scope. Always route via propose_create_dhcp_static — the "
             "reservation propagates to the Kea / Windows DHCP backend "
             "on apply, so operator approval is required."
@@ -4176,6 +4671,103 @@ register(
         preview=_preview_create_dhcp_static,
         apply=_apply_create_dhcp_static,
         validate_submit=_validate_submit_create_dhcp_static,
+        category="dhcp",
+        required_permission=("write", "dhcp_static"),
+    )
+)
+
+
+# ── reprovision_lease (#1287) ─────────────────────────────────────────
+
+
+class ReprovisionLeaseArgs(BaseModel):
+    """Args for the ``reprovision_lease`` operation."""
+
+    lease_id: str = Field(description="UUID of the DHCPv4 lease to move to a static address.")
+    target_ip: str | None = Field(
+        default=None,
+        description=(
+            "Static address to move the device to. Leave empty to take the first "
+            "free address in the scope's reserved pools (else outside the dynamic pools)."
+        ),
+    )
+    hostname: str | None = Field(
+        default=None, description="New host name (single label); default: the lease's."
+    )
+
+
+async def _preview_reprovision_lease(
+    db: AsyncSession, user: User, args: ReprovisionLeaseArgs
+) -> PreviewResult:
+    from uuid import UUID as _UUID  # noqa: PLC0415
+
+    from app.services.dhcp.reprovision import (  # noqa: PLC0415
+        ReprovisionError,
+        preview_reprovision,
+    )
+
+    try:
+        plan = await preview_reprovision(
+            db, _UUID(args.lease_id), target_ip=args.target_ip, hostname=args.hostname
+        )
+    except ValueError:
+        return PreviewResult(ok=False, detail=f"Invalid lease id {args.lease_id!r}.")
+    except ReprovisionError as exc:
+        return PreviewResult(ok=False, detail=exc.detail)
+    lines = [
+        f"Move {plan.mac_address} from {plan.old_ip} to {plan.target_ip} "
+        f"({plan.target_reason}) as a DHCP reservation"
+        + (f" named {plan.fqdn or plan.hostname}" if plan.hostname else ""),
+    ]
+    if plan.dns_create:
+        lines.append("Create: " + "; ".join(plan.dns_create))
+    if plan.dns_remove:
+        when = "now" if plan.old_lease == "removed_now" else "once the device has moved"
+        lines.append(f"Remove ({when}): " + "; ".join(plan.dns_remove))
+    if plan.old_lease == "removed_now":
+        lines.append(f"Delete the expired lease on {', '.join(plan.servers)}.")
+    lines.append(plan.expected_move)
+    lines.extend(f"Note: {w}" for w in plan.warnings)
+    return PreviewResult(ok=True, detail="ready", preview_text="\n".join(lines))
+
+
+async def _apply_reprovision_lease(
+    db: AsyncSession, user: User, args: ReprovisionLeaseArgs
+) -> dict[str, Any]:
+    from uuid import UUID as _UUID  # noqa: PLC0415
+
+    from app.core.permissions import is_effective_superadmin  # noqa: PLC0415
+    from app.services.dhcp.reprovision import (  # noqa: PLC0415
+        ReprovisionError,
+        commit_reprovision,
+    )
+
+    enforce_operation_permission(user, _OPERATIONS["reprovision_lease"])
+    # Superadmin, like the REST commit and the two steps it replaces.
+    if not is_effective_superadmin(user):
+        raise OperationPermissionError("admin", "dhcp_lease")
+    if not args.target_ip:
+        raise ValueError("target_ip is required to apply; re-run the proposal.")
+    try:
+        return await commit_reprovision(
+            db, user, _UUID(args.lease_id), target_ip=args.target_ip, hostname=args.hostname
+        )
+    except ReprovisionError as exc:
+        raise ValueError(exc.detail) from exc
+
+
+register(
+    Operation(
+        name="reprovision_lease",
+        description=(
+            "Move a device with a dynamic DHCPv4 lease to a static address (Kea): "
+            "a reservation for its MAC, A + PTR under the new name, and the old "
+            "lease, its IPAM mirror and DNS removed. Route via "
+            "propose_reprovision_lease; the operator approves."
+        ),
+        args_model=ReprovisionLeaseArgs,
+        preview=_preview_reprovision_lease,
+        apply=_apply_reprovision_lease,
         category="dhcp",
         required_permission=("write", "dhcp_static"),
     )
@@ -4301,7 +4893,7 @@ register(
 class ArchiveSessionArgs(BaseModel):
     """Args for the ``archive_session`` operation."""
 
-    session_id: str = Field(description="UUID of the AI chat session to archive.")
+    session_id: UuidArg = Field(description="UUID of the AI chat session to archive.")
 
 
 async def _preview_archive_session(
@@ -4382,7 +4974,7 @@ class CreateMulticastGroupArgs(BaseModel):
     enforces, surfaced here for clean preview rejection.
     """
 
-    space_id: str = Field(description="UUID of the parent IPSpace that hosts this group.")
+    space_id: UuidArg = Field(description="UUID of the parent IPSpace that hosts this group.")
     address: str = Field(
         description=(
             "Multicast address. IPv4 inside 224.0.0.0/4 (e.g. "
@@ -4398,7 +4990,7 @@ class CreateMulticastGroupArgs(BaseModel):
             "'AAPL options L2'."
         ),
     )
-    domain_id: str | None = Field(
+    domain_id: OptionalUuidArg = Field(
         default=None,
         description=(
             "Optional PIM domain UUID. When supplied, the group "
@@ -4571,7 +5163,7 @@ class AllocateMulticastGroupsArgs(BaseModel):
     learns one grammar that maps cleanly onto operator muscle
     memory."""
 
-    space_id: str = Field(description="UUID of the parent IPSpace.")
+    space_id: UuidArg = Field(description="UUID of the parent IPSpace.")
     count: int = Field(
         ge=1,
         le=_MULTICAST_BULK_MAX,
@@ -4607,7 +5199,7 @@ class AllocateMulticastGroupsArgs(BaseModel):
         default="",
         description="Free-text application label applied to every group (e.g. 'SMPTE 2110 video').",
     )
-    domain_id: str | None = Field(
+    domain_id: OptionalUuidArg = Field(
         default=None,
         description="Optional PIM domain UUID to bind every new group to.",
     )
@@ -4799,136 +5391,26 @@ class ApproveApplianceArgs(BaseModel):
     appliance_id: str = Field(description="UUID of the pending appliance row.")
 
 
+_APPROVE_ON_FLEET = (
+    "Approving an appliance asks for your password or authenticator code, which "
+    "a proposal cannot take. Approve it under Appliance > Fleet."
+)
+
+
 async def _preview_approve_appliance(
     db: AsyncSession, user: User, args: ApproveApplianceArgs
 ) -> PreviewResult:
-    from app.models.appliance import (  # noqa: PLC0415 — avoid cycle
-        APPLIANCE_STATE_APPROVED,
-        APPLIANCE_STATE_PENDING_APPROVAL,
-        Appliance,
-    )
-
-    try:
-        appliance_uuid = UUID(args.appliance_id)
-    except ValueError:
-        return PreviewResult(
-            ok=False, detail=f"appliance_id must be a UUID, got {args.appliance_id!r}"
-        )
-    row = await db.get(Appliance, appliance_uuid)
-    if row is None:
-        return PreviewResult(ok=False, detail=f"No appliance with id {args.appliance_id}.")
-    if row.state == APPLIANCE_STATE_APPROVED:
-        return PreviewResult(
-            ok=False,
-            detail=(
-                f"Appliance {row.hostname!r} is already approved. Use "
-                "the Re-key action (UI: Fleet tab drilldown) if you "
-                "need a fresh cert."
-            ),
-        )
-    if row.state != APPLIANCE_STATE_PENDING_APPROVAL:
-        return PreviewResult(
-            ok=False,
-            detail=f"Appliance {row.hostname!r} is in state {row.state!r}; only pending appliances can be approved.",
-        )
-
-    caps = row.capabilities or {}
-    cap_summary = ", ".join(sorted(k for k, v in caps.items() if k.startswith("can_run_") and v))
-    preview_lines = [
-        f"Approve **{row.hostname}** ({appliance_uuid})",
-        f"fingerprint: `{row.public_key_fingerprint[:12]}…`",
-        f"supervisor_version: {row.supervisor_version or '(unknown)'}",
-        f"paired_from_ip: {row.paired_from_ip or '(unknown)'}",
-        f"capabilities: {cap_summary or '(none advertised)'}",
-        "",
-        # Explicit ``+`` concatenation rather than implicit
-        # adjacent-string-literal joining — CodeQL flags the latter
-        # in list literals as a possible missing-comma bug.
-        "This will sign an X.509 cert against the supervisor's "
-        + "Ed25519 pubkey using the control plane's internal CA. "
-        + "The serial is recorded in the audit log; the cert is "
-        + "valid for 90 days. The supervisor picks it up on its "
-        + "next /supervisor/poll and switches from session-token "
-        + "auth to mTLS.",
-    ]
-    return PreviewResult(ok=True, detail="ready", preview_text="\n".join(preview_lines))
+    """Never offers an Apply: approval needs the operator's confirmation."""
+    return PreviewResult(ok=False, detail=_APPROVE_ON_FLEET, preview_text="")
 
 
 async def _apply_approve_appliance(
     db: AsyncSession, user: User, args: ApproveApplianceArgs
 ) -> dict[str, Any]:
-    """Mirror the ``approve_appliance`` REST endpoint. Lazy CA
-    bootstrap on first approve; signs a cert against the existing
-    pubkey; writes the cert columns + audit row."""
-    from app.models.appliance import (  # noqa: PLC0415
-        APPLIANCE_STATE_APPROVED,
-        Appliance,
-    )
-    from app.models.audit import AuditLog  # noqa: PLC0415
-    from app.services.appliance.ca import (  # noqa: PLC0415
-        ApplianceCAKeyUnreadable,
-        ensure_ca,
-        sign_supervisor_cert,
-    )
-
-    # SECURITY (#400, C2): RBAC backstop — matches the REST approve
-    # route's require_permission("admin", "appliance"). High-blast-
-    # radius (mints a cert), so the gate is mandatory at apply.
+    """Refuse, including a proposal stored by an earlier release."""
+    # RBAC backstop (#400, C2), matching the REST approve route.
     enforce_operation_permission(user, _OPERATIONS["approve_appliance"])
-
-    appliance_uuid = UUID(args.appliance_id)
-    row = await db.get(Appliance, appliance_uuid)
-    if row is None:
-        raise ValueError(f"Appliance {args.appliance_id} not found.")
-    if row.state == APPLIANCE_STATE_APPROVED:
-        # Apply is idempotent on the rare race where the operator
-        # clicked Approve in the UI between preview + apply.
-        return {"appliance_id": str(row.id), "already_approved": True}
-
-    ca = await ensure_ca(db)
-    try:
-        cert_pem, serial_hex, issued_at, expires_at = sign_supervisor_cert(
-            ca=ca,
-            appliance_id=row.id,
-            public_key_der=row.public_key_der,
-            public_key_fingerprint=row.public_key_fingerprint,
-            hostname=row.hostname,
-        )
-    except ApplianceCAKeyUnreadable as exc:
-        raise ValueError(f"[{exc.code}] {exc.message}") from exc
-    row.cert_pem = cert_pem
-    row.cert_serial = serial_hex
-    row.cert_issued_at = issued_at
-    row.cert_expires_at = expires_at
-    row.state = APPLIANCE_STATE_APPROVED
-    row.approved_at = issued_at
-    row.approved_by_user_id = user.id
-    db.add(
-        AuditLog(
-            user_id=user.id,
-            user_display_name=user.display_name,
-            auth_source=getattr(user, "auth_source", "local") or "local",
-            action="appliance.approved",
-            resource_type="appliance",
-            resource_id=str(row.id),
-            resource_display=row.hostname,
-            result="success",
-            new_value={
-                "hostname": row.hostname,
-                "fingerprint": row.public_key_fingerprint,
-                "cert_serial": serial_hex,
-                "cert_expires_at": expires_at.isoformat(),
-                "via": "ai_proposal",
-            },
-        )
-    )
-    await db.commit()
-    return {
-        "appliance_id": str(row.id),
-        "hostname": row.hostname,
-        "cert_serial": serial_hex,
-        "cert_expires_at": expires_at.isoformat(),
-    }
+    raise ValueError(_APPROVE_ON_FLEET)
 
 
 register(
@@ -4943,7 +5425,8 @@ register(
         preview=_preview_approve_appliance,
         apply=_apply_approve_appliance,
         category="admin",
-        required_permission=("admin", "appliance"),
+        # The REST route takes a superadmin, not only the appliance grant.
+        requires_superadmin=True,
     )
 )
 
@@ -4965,6 +5448,8 @@ class AssignApplianceRoleArgs(BaseModel):
     # #1562 — present-but-null unassigns the group; omitted leaves it.
     dns_group_id: str | None = None
     dhcp_group_id: str | None = None
+    # #7379 — same acknowledgement as the REST route's.
+    acknowledge_service_loss: bool = False
 
 
 _APPL_VALID_ROLES = {
@@ -4976,6 +5461,34 @@ _APPL_VALID_ROLES = {
     "custom",
 }
 _APPL_DNS_ROLES = {"dns-bind9", "dns-powerdns", "dns-technitium"}
+
+
+async def _assign_role_blocklist_warning(
+    db: AsyncSession, user: User, row: Any, args: AssignApplianceRoleArgs
+) -> str | None:
+    """#6052 — a DNS server this assignment moves into, or starts in, a group
+    whose blocklists its engine does not apply. A warning, never a refusal."""
+    from app.models.dns import DNSServerGroup  # noqa: PLC0415
+    from app.services.appliance.ownership import (  # noqa: PLC0415
+        DNS_ROLE_DRIVER,
+        current_dns_drivers,
+    )
+    from app.services.dns.blocklist_coverage import unapplied_blocklist_warning  # noqa: PLC0415
+
+    drivers = [DNS_ROLE_DRIVER[r] for r in args.roles if r in DNS_ROLE_DRIVER]
+    if not drivers:
+        return None
+    if "dns_group_id" in args.model_fields_set:
+        group_id = UUID(args.dns_group_id) if args.dns_group_id else None
+    else:
+        group_id = row.assigned_dns_group_id
+    engine_kept = drivers[0] in current_dns_drivers(row)
+    if group_id is None or (group_id == row.assigned_dns_group_id and engine_kept):
+        return None
+    group = await db.get(DNSServerGroup, group_id)
+    if group is None:
+        return None
+    return await unapplied_blocklist_warning(db, user, group, drivers[0])
 
 
 async def _preview_assign_appliance_role(
@@ -5058,6 +5571,11 @@ async def _preview_assign_appliance_role(
     ]
     if move_problems:
         return PreviewResult(ok=False, detail=" ".join(move_problems))
+    losses = await _assign_role_service_losses(db, row, args)
+    if losses and not args.acknowledge_service_loss:
+        return PreviewResult(ok=False, detail=_service_loss_refusal(losses))
+
+    blocklist_warning = await _assign_role_blocklist_warning(db, user, row, args)
 
     preview_lines = [
         f"Assign roles to **{row.hostname}** ({appliance_uuid})",
@@ -5071,11 +5589,41 @@ async def _preview_assign_appliance_role(
         preview_lines.append(f"dhcp_group_id: {args.dhcp_group_id}")
     elif "dhcp_group_id" in args.model_fields_set:
         preview_lines.append("dhcp_group_id: (unassigned — clears the current group)")
+    preview_lines += [f"Warning: {loss.sentence()}" for loss in losses]
+    if blocklist_warning:
+        preview_lines.append(f"Warning: {blocklist_warning}")
     preview_lines.append(
         "The supervisor's next heartbeat reads the new role set + "
         "starts / stops service containers accordingly."
     )
     return PreviewResult(ok=True, detail="ready", preview_text="\n".join(preview_lines))
+
+
+async def _assign_role_service_losses(
+    db: AsyncSession, row: Any, args: AssignApplianceRoleArgs
+) -> list[Any]:
+    """#7379 — the server groups this assignment leaves without a server."""
+
+    def _group(value: str | None) -> UUID | None:
+        try:
+            return UUID(value) if value else None
+        except ValueError:
+            return None  # _assign_role_group_problem reports the bad UUID
+
+    return await service_loss.appliance_losses(
+        db,
+        row,
+        roles=args.roles,
+        dns_group_id=_group(args.dns_group_id),
+        dhcp_group_id=_group(args.dhcp_group_id),
+    )
+
+
+def _service_loss_refusal(losses: list[Any]) -> str:
+    return (
+        " ".join(loss.sentence() for loss in losses)
+        + " Set acknowledge_service_loss=true only when the operator has said to go on."
+    )
 
 
 async def _assign_role_group_problem(db: AsyncSession, args: AssignApplianceRoleArgs) -> str | None:
@@ -5228,7 +5776,7 @@ async def _assign_role_catalog_problem(
     pre-existing assignment can still be re-saved."""
     from app.models.dns import DNSServerGroup  # noqa: PLC0415
 
-    if "dns-technitium" not in args.roles and "dns-powerdns" not in args.roles:
+    if not any(r in args.roles for r in ("dns-technitium", "dns-powerdns", "dns-bind9")):
         return None
     if "dns_group_id" in args.model_fields_set:
         try:
@@ -5242,16 +5790,31 @@ async def _assign_role_catalog_problem(
     group = await db.get(DNSServerGroup, group_id)
     if group is None:
         return None
+    # #5904 — ALIAS / LUA records (#5827) against each engine newly assigned
+    # or newly pointed at this group; same refusal as the REST route.
+    from app.services.appliance.ownership import DNS_ROLE_DRIVER  # noqa: PLC0415
+    from app.services.dns.server_move import group_record_types_refusal  # noqa: PLC0415
+
+    for engine in sorted(r for r in args.roles if r in DNS_ROLE_DRIVER):
+        if engine in (row.assigned_roles or []) and group_id == row.assigned_dns_group_id:
+            continue
+        if rt_problem := await group_record_types_refusal(db, group, DNS_ROLE_DRIVER[engine]):
+            return rt_problem
     if "dns-powerdns" in args.roles:
-        # #4681 — an engine change to PowerDNS keeps the group; same refusal
-        # as the REST route (and as adding a PowerDNS server to the group).
-        from app.services.dns.server_move import group_powerdns_refusal  # noqa: PLC0415
+        # #4681 / #5799 — an engine change to PowerDNS keeps the group; same
+        # refusals as the REST route (and as adding a PowerDNS server to the group).
+        from app.services.dns.server_move import (  # noqa: PLC0415
+            group_views_refusal,
+            group_zone_type_refusal,
+        )
 
         if (
             "dns-powerdns" not in (row.assigned_roles or [])
             or group_id != row.assigned_dns_group_id
         ):
-            return await group_powerdns_refusal(db, group)
+            return await group_zone_type_refusal(db, group) or await group_views_refusal(
+                db, group, "powerdns"
+            )
         return None
     if "dns-technitium" in (row.assigned_roles or []) and group_id == row.assigned_dns_group_id:
         return None
@@ -5340,7 +5903,7 @@ async def _apply_assign_appliance_role(
     from app.models.appliance import Appliance  # noqa: PLC0415
 
     # SECURITY (#400, C2): RBAC backstop — matches the REST role-assign
-    # route's require_permission("admin", "appliance").
+    # route, which takes a superadmin.
     enforce_operation_permission(user, _OPERATIONS["assign_appliance_role"])
 
     appliance_uuid = UUID(args.appliance_id)
@@ -5392,15 +5955,24 @@ async def _apply_assign_appliance_role_locked(
     signer_problem = await _assign_role_signer_problem(db, row, args, lock=True)
     if signer_problem is not None:
         raise ValueError(signer_problem)
+    # Re-checked at apply: the group's other server can be gone by now.
+    if not args.acknowledge_service_loss:
+        if losses := await _assign_role_service_losses(db, row, args):
+            raise ValueError(_service_loss_refusal(losses))
     prev_roles = list(row.assigned_roles or [])
     row.assigned_roles = list(args.roles)
     # #1562 — same contract as the REST roles endpoint: a group field
     # present in the payload with a null value unassigns the group; an
-    # omitted field leaves the current assignment alone. (Proposals
-    # persist args with exclude_unset=True so the distinction survives
-    # the store/re-validate round-trip.)
+    # omitted field leaves the current assignment alone. (Stored rows
+    # keep the distinction: ``null_is_a_value``.)
     moved_servers: list[dict[str, Any]] = []
     retired_servers: list[str] = []
+    if not args.dns_group_id:
+        # #7429 / #7454 — a save that names no group, or clears it, can return
+        # to the previous engine too; one that names a group does so in the move.
+        from app.services.appliance.dns_group_move import restore_running_engine  # noqa: PLC0415
+
+        await restore_running_engine(db, row, user)
     if "dns_group_id" in args.model_fields_set:
         if args.dns_group_id:
             dns_group = await db.get(DNSServerGroup, UUID(args.dns_group_id))
@@ -5481,7 +6053,11 @@ register(
         preview=_preview_assign_appliance_role,
         apply=_apply_assign_appliance_role,
         category="admin",
-        required_permission=("admin", "appliance"),
+        # The REST route takes a superadmin, not only the appliance grant.
+        requires_superadmin=True,
+        null_is_a_value=("dns_group_id", "dhcp_group_id"),
+        # Stored without omitted fields since #1562.
+        unmarked_null_was_given=True,
     )
 )
 
@@ -5529,9 +6105,13 @@ async def _preview_toggle_firewall_policy(
 async def _apply_toggle_firewall_policy(
     db: AsyncSession, user: User, args: ToggleFirewallPolicyArgs
 ) -> dict[str, Any]:
+    from app.core.agent_wake import HOSTCONFIG_ALL, publish_wake  # noqa: PLC0415
     from app.models.audit import AuditLog  # noqa: PLC0415
     from app.models.firewall import FirewallPolicy  # noqa: PLC0415
-    from app.services.appliance.firewall_merge import reset_policy_cache  # noqa: PLC0415
+    from app.services.appliance.firewall_merge import (  # noqa: PLC0415
+        bump_policy_generation,
+        reset_policy_cache,
+    )
 
     # SECURITY (#400, C2): RBAC backstop — the fleet-firewall routes
     # gate on require_permission("admin", "appliance").
@@ -5550,6 +6130,7 @@ async def _apply_toggle_firewall_policy(
             resource_display=p.name,
             user_id=user.id,
             user_display_name=user.username,
+            auth_source=user.auth_source,
             result="success",
             changed_fields=["enabled"],
             new_value={"enabled": args.enabled},
@@ -5557,6 +6138,8 @@ async def _apply_toggle_firewall_policy(
     )
     await db.commit()
     reset_policy_cache()
+    await bump_policy_generation()
+    await publish_wake(HOSTCONFIG_ALL)
     return {"policy_id": str(p.id), "name": p.name, "enabled": p.enabled}
 
 
@@ -5616,16 +6199,25 @@ class GrantTemporaryAccessArgs(BaseModel):
 
 
 _GRANT_MAKES_SUPERADMIN = (
-    "This grant would make {n} member(s) of the group superadmins, and that needs "
-    "your password or authenticator code, which a chat Apply cannot ask for "
+    "This grant would make {who} superadmins, and that needs "
+    "your password or authenticator code, which a chat approval cannot ask for "
     "(#1412). Grant it from Administration → Groups → Time-bound grants instead."
 )
 
 
+def _grant_refusal(granted: NewSuperadmins) -> str:
+    who = []
+    if len(granted):
+        who.append(f"{len(granted)} member(s) of the group")
+    if granted.directory_groups:
+        who.append("the accounts a directory maps into the group")
+    return _GRANT_MAKES_SUPERADMIN.format(who=" and ".join(who))
+
+
 async def _grant_makes_superadmins(
-    db: AsyncSession, group_id: UUID, args: GrantTemporaryAccessArgs
-) -> int:
-    """How many users a ``*`` / ``*`` grant would make superadmins (#1412)."""
+    db: AsyncSession, group_id: UUID, args: GrantTemporaryAccessArgs, *, lock: bool = True
+) -> NewSuperadmins | None:
+    """Who a ``*`` / ``*`` grant would make superadmins (#1412), or None."""
     from app.services.superadmin_grant import (  # noqa: PLC0415
         newly_superadmin,
         permissions_grant_superadmin,
@@ -5639,8 +6231,9 @@ async def _grant_makes_superadmins(
         }
     ]
     if not permissions_grant_superadmin(requested):
-        return 0
-    return len(await newly_superadmin(db, lambda m: m.granted_groups.add(group_id)))
+        return None
+    expires = datetime.now(UTC) + timedelta(hours=args.expires_in_hours)
+    return await newly_superadmin(db, lambda m: m.grant_until(group_id, expires), lock=lock)
 
 
 async def _preview_grant_temporary_access(
@@ -5664,9 +6257,9 @@ async def _preview_grant_temporary_access(
     group = await db.get(Group, gid)
     if group is None:
         return PreviewResult(ok=False, detail=f"No group with id {args.group_id}.")
-    granted = await _grant_makes_superadmins(db, gid, args)
+    granted = await _grant_makes_superadmins(db, gid, args, lock=False)
     if granted:
-        return PreviewResult(ok=False, detail=_GRANT_MAKES_SUPERADMIN.format(n=granted))
+        return PreviewResult(ok=False, detail=_grant_refusal(granted))
     expires = datetime.now(UTC) + timedelta(hours=args.expires_in_hours)
     scope = f"/{args.resource_id}" if args.resource_id else " (any instance)"
     preview_text = (
@@ -5681,7 +6274,10 @@ async def _apply_grant_temporary_access(
     db: AsyncSession, user: User, args: GrantTemporaryAccessArgs
 ) -> dict[str, Any]:
     from app.api.v1.dhcp._audit import write_audit  # noqa: PLC0415
-    from app.core.permissions import is_effective_superadmin  # noqa: PLC0415
+    from app.core.permissions import (  # noqa: PLC0415
+        is_any_instance,
+        is_effective_superadmin,
+    )
     from app.models.auth import Group  # noqa: PLC0415
     from app.models.time_bound_grant import TimeBoundGrant  # noqa: PLC0415
 
@@ -5693,8 +6289,9 @@ async def _apply_grant_temporary_access(
     # Re-checked at apply: membership can change between preview and Apply.
     granted = await _grant_makes_superadmins(db, group.id, args)
     if granted:
-        raise ValueError(_GRANT_MAKES_SUPERADMIN.format(n=granted))
-    resource_id = (args.resource_id or "").strip() or None
+        raise ValueError(_grant_refusal(granted))
+    resource_id = (args.resource_id or "").strip()
+    resource_id = None if is_any_instance(resource_id) else resource_id
     expires = datetime.now(UTC) + timedelta(hours=args.expires_in_hours)
     grant = TimeBoundGrant(
         group_id=group.id,
@@ -5745,7 +6342,7 @@ register(
         description=(
             "Grant a group a temporary, auto-expiring RBAC permission "
             "(issue #65). Superadmin only. Always route via "
-            "propose_grant_temporary_access — the operator clicks Apply to "
+            "propose_grant_temporary_access — the operator clicks Approve to "
             "mint the grant."
         ),
         args_model=GrantTemporaryAccessArgs,
@@ -5762,7 +6359,7 @@ register(
 # The change-request approval flow is itself an Operation so the Copilot
 # can surface "approve change request X" as a propose→Apply card. The
 # propose tool only persists a proposal (read-only); the human operator
-# who clicks Apply in the chat drawer becomes the *approver*, and the
+# who clicks Approve in the chat drawer becomes the *approver*, and the
 # server-side two-person invariants in apply() still fire — the model can
 # never self-approve. The whole spine (self-approval block, approver !=
 # requester, approver holds {approve, change_request} AND the underlying
@@ -5861,7 +6458,7 @@ async def _preview_approve_change_request(
         return PreviewResult(ok=False, detail=str(refusal))
     # Re-run the underlying op's preview as the stale-state guard.
     try:
-        inner_args = op.args_model.model_validate(cr.args or {})
+        inner_args = op.load_args(cr.args)
     except Exception as exc:  # noqa: BLE001
         return PreviewResult(ok=False, detail=f"Stored args no longer validate: {exc}")
     inner = await op.preview(db, user, inner_args)
@@ -5880,7 +6477,7 @@ async def _preview_approve_change_request(
     preview_text = (
         f"Approve + execute change request `{cr.id}` "
         f"({cr.operation} on {cr.resource_display}), requested by "
-        f"{cr.requested_by_display}. On Apply it runs under YOUR identity "
+        f"{cr.requested_by_display}. On Approve it runs under YOUR identity "
         f"after re-validating state. Underlying preview:\n{inner.preview_text}"
     )
     return PreviewResult(ok=True, detail="ready", preview_text=preview_text)
@@ -5988,7 +6585,7 @@ register(
             "Approve a pending two-person change request (#62). Re-runs the "
             "underlying operation's preview as a stale-state guard, then "
             "executes it under the approver's identity. Always route via "
-            "propose_approve_change_request — the human operator clicks Apply "
+            "propose_approve_change_request — the human operator clicks Approve "
             "and becomes the approver; the model can never self-approve. "
             "Server enforces approver != requester + the underlying op's "
             "permission."
@@ -6213,74 +6810,66 @@ async def _preview_block_mac(db: AsyncSession, user: User, args: BlockMacArgs) -
     groups = await _block_target_groups(db, args)
     if not groups:
         return PreviewResult(ok=False, detail="No DHCP server groups to block in")
+    # Per address: an HA pair reports each lease once per member (#6889).
     active = (
         await db.execute(
-            select(func.count())
-            .select_from(DHCPLease)
-            .where(DHCPLease.mac_address == args.mac_address, DHCPLease.state == "active")
+            select(func.count(func.distinct(DHCPLease.ip_address))).where(
+                DHCPLease.mac_address == args.mac_address, DHCPLease.state == "active"
+            )
         )
     ).scalar_one()
     warn = f" Note: {active} active lease(s) currently held by this MAC." if active else ""
+    from app.services.dhcp import mac_block_support as support  # noqa: PLC0415
+
+    if unenforced := await support.unenforced_mac_block_servers(db, groups):
+        warn += " " + support.not_enforced_text(unenforced)
+    from app.services.dhcp.mac_blocks import block_in_force, blocks_by_group  # noqa: PLC0415
+
+    rows = await blocks_by_group(db, args.mac_address, groups)
+    in_force = sum(1 for row in rows.values() if block_in_force(row))
+    notes = ""
+    if len(rows) > in_force:
+        notes += (
+            f" {len(rows) - in_force} group(s) hold a block that is switched off or has "
+            "ended; it is switched on again, with no end."
+        )
+    if in_force:
+        notes += f" {in_force} group(s) block it already."
     return PreviewResult(
         ok=True,
         detail="ready",
-        preview_text=f"Block {args.mac_address} from DHCP in {len(groups)} group(s)." + warn,
+        preview_text=f"Block {args.mac_address} from DHCP in {len(groups)} group(s)."
+        + notes
+        + warn,
     )
 
 
 async def _apply_block_mac(db: AsyncSession, user: User, args: BlockMacArgs) -> dict[str, Any]:
-    from app.api.v1.dhcp._audit import write_audit  # noqa: PLC0415
-    from app.core.agent_wake import collect_wake, dhcp_group_channel  # noqa: PLC0415
-    from app.models.dhcp import DHCPMACBlock  # noqa: PLC0415
+    from app.api.v1.dhcp.mac_blocks import _kick_windows_sync  # noqa: PLC0415
+    from app.services.dhcp.mac_blocks import put_blocks_in_force  # noqa: PLC0415
 
     enforce_operation_permission(user, _OPERATIONS["block_mac"])
     groups = await _block_target_groups(db, args)
     if not groups:
         raise ValueError("No DHCP server groups to block in")
-    already = {
-        r[0]
-        for r in (
-            await db.execute(
-                select(DHCPMACBlock.group_id).where(
-                    DHCPMACBlock.mac_address == args.mac_address,
-                    DHCPMACBlock.group_id.in_(groups),
-                )
-            )
-        ).all()
-    }
-    blocked: list[str] = []
-    for gid in groups:
-        if gid in already:
-            continue
-        db.add(
-            DHCPMACBlock(
-                group_id=gid,
-                mac_address=args.mac_address,
-                reason=args.reason,
-                description=args.description or "Blocked from new-device review (#459)",
-                enabled=True,
-                created_by_user_id=user.id,
-                updated_by_user_id=user.id,
-            )
-        )
-        collect_wake(dhcp_group_channel(gid))
-        blocked.append(str(gid))
-    if blocked:
-        write_audit(
-            db,
-            user=user,
-            action="create",
-            resource_type="dhcp_mac_block",
-            resource_id=args.mac_address,
-            resource_display=args.mac_address,
-            new_value={
-                "mac_address": args.mac_address,
-                "blocked_groups": len(blocked),
-                "via": "ai_proposal",
-            },
-        )
+    outcome = await put_blocks_in_force(
+        db,
+        user,
+        mac_address=args.mac_address,
+        group_ids=groups,
+        reason=args.reason,
+        description=args.description,
+        via="ai_proposal",
+    )
     await db.commit()
-    return {"mac_address": args.mac_address, "blocked_group_ids": blocked}
+    if outcome.changed:
+        _kick_windows_sync()
+    return {
+        "mac_address": args.mac_address,
+        "blocked_group_ids": [str(g) for g in outcome.changed],
+        "reactivated_group_ids": [str(g) for g in outcome.reactivated],
+        "already_blocked_group_ids": [str(g) for g in outcome.already],
+    }
 
 
 register(
@@ -6288,8 +6877,8 @@ register(
         name="block_mac",
         description=(
             "Block a MAC from getting a DHCP lease (creates a dhcp_mac_block in "
-            "one or every server group) — arpwatch with teeth. Always route via "
-            "propose_block_mac."
+            "one or every server group, or switches on again one that is off or "
+            "has ended) — arpwatch with teeth. Always route via propose_block_mac."
         ),
         args_model=BlockMacArgs,
         preview=_preview_block_mac,
@@ -6521,6 +7110,8 @@ async def _preview_create_lg_peer(
             select(BGPLGPeer).where(
                 BGPLGPeer.collector_id == args.collector_id,
                 BGPLGPeer.peer_address == args.peer_address,
+                # A BMP neighbour is observed, not a session to collide with.
+                BGPLGPeer.source == "bgp",
             )
         )
     ).scalar_one_or_none()
@@ -6776,7 +7367,7 @@ register(
             "Restart one SpatiumDDI service — a compose container or a "
             "Kubernetes workload rollout (issue #890). Superadmin only. "
             "Always route via propose_restart_service; the operator clicks "
-            "Apply, because this interrupts live DNS / DHCP / API traffic."
+            "Approve, because this interrupts live DNS / DHCP / API traffic."
         ),
         args_model=RestartServiceArgs,
         preview=_preview_restart_service,

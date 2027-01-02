@@ -9,6 +9,7 @@
 //
 // Gated by the ``ui.saved_views`` feature module: hidden entirely when
 // an operator turns it off.
+import { putBack } from "@/lib/putBack";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bookmark, ChevronDown, Star, Trash2 } from "lucide-react";
@@ -65,16 +66,16 @@ export function SavedViewsMenu<P extends Record<string, unknown>>({
     qc.invalidateQueries({ queryKey: ["saved-views", page] });
 
   const save = useMutation({
-    mutationFn: () =>
+    mutationFn: (sent: string) =>
       savedViewsApi.create({
         page,
-        name: name.trim(),
+        name: sent.trim(),
         payload: currentPayload,
       }),
-    onSuccess: () => {
-      setName("");
-      invalidate();
-    },
+    // #6914: emptied at the press, put back if refused.
+    onMutate: () => setName(""),
+    onSuccess: invalidate,
+    onError: (_e, sent) => setName(putBack(sent)),
   });
 
   const setDefault = useMutation({
@@ -175,7 +176,12 @@ export function SavedViewsMenu<P extends Record<string, unknown>>({
                 <button
                   type="button"
                   onClick={() => setDefault.mutate(v)}
-                  title={v.is_default ? "Default view" : "Set as default"}
+                  title={
+                    v.is_default
+                      ? "This is your default view, applied when you open the page. Click to stop that."
+                      : "Apply this view automatically when you open the page. Replaces your current default."
+                  }
+                  aria-label={v.is_default ? "Default view" : "Set as default"}
                   className="rounded p-1 hover:bg-background"
                 >
                   <Star
@@ -212,13 +218,13 @@ export function SavedViewsMenu<P extends Record<string, unknown>>({
                 className="w-full rounded-md border bg-background px-2 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && trimmed && !nameClashes)
-                    save.mutate();
+                    save.mutate(name);
                 }}
               />
               <button
                 type="button"
-                disabled={!trimmed || nameClashes || save.isPending}
-                onClick={() => save.mutate()}
+                disabled={!trimmed || nameClashes}
+                onClick={() => save.mutate(name)}
                 className="shrink-0 rounded-md bg-primary px-2.5 py-1 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
               >
                 Save

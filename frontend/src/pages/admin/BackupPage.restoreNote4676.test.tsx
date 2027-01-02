@@ -3,7 +3,7 @@
  *
  * The sign-in notice follows what the restore actually did (#4676). A 401 on
  * the restore POST means the session ended BEFORE Apply and nothing was
- * restored, so no "Restore applied" notice may be left behind. A dropped
+ * restored, so no restore notice may be left behind. A dropped
  * connection (no response) is the restore's own session loss and keeps it.
  */
 
@@ -14,6 +14,7 @@ import { RESTORE_IN_FLIGHT_KEY } from "@/lib/restoreInFlight";
 
 const previewManifest = vi.fn();
 const restore = vi.fn();
+const restorePreflight = vi.fn(async () => {});
 
 vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
@@ -24,6 +25,7 @@ vi.mock("@/lib/api", async (importOriginal) => {
       ...actual.backupApi,
       previewManifest,
       restore,
+      restorePreflight,
       lastRestore: () => Promise.resolve(null),
     },
   };

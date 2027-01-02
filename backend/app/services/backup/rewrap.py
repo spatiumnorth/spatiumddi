@@ -47,12 +47,18 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 import asyncpg
 import structlog
 from cryptography.fernet import Fernet, InvalidToken
+
+from app.core.safe_fetch import CREDENTIAL_MASK, mask_url_credentials
+from app.services.appliance.apt import mask_proxy_url, mask_source_uris
+from app.services.forward_secrets import url_display
 
 logger = structlog.get_logger(__name__)
 
@@ -71,6 +77,7 @@ ENCRYPTED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("acme_client_account", "id", "account_key_encrypted"),
     ("acme_client_account", "id", "eab_hmac_encrypted"),
     ("ai_provider", "id", "api_key_encrypted"),
+    ("api_token", "id", "successor_secret_encrypted"),
     ("appliance", "id", "desired_k3s_join_token_encrypted"),
     ("appliance", "id", "k3s_join_token_encrypted"),
     ("appliance", "id", "kubeconfig_encrypted"),
@@ -87,10 +94,12 @@ ENCRYPTED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("dhcp_server_group", "id", "ha_peer_credential_encrypted"),
     ("dns_server", "id", "api_key_encrypted"),
     ("dns_server", "id", "credentials_encrypted"),
+    ("ddi_mirror_target", "id", "password_encrypted"),
     ("dns_server_group", "id", "tsig_key_secret_encrypted"),
     ("dns_tsig_key", "id", "secret_encrypted"),
     ("docker_host", "id", "client_key_encrypted"),
     ("event_subscription", "id", "headers_encrypted"),
+    ("event_subscription", "id", "previous_secret_encrypted"),
     ("event_subscription", "id", "secret_encrypted"),
     ("firewall_feed", "id", "token_encrypted"),
     ("fortinet_firewall", "id", "api_token_encrypted"),
@@ -118,6 +127,7 @@ ENCRYPTED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("unifi_controller", "id", "block_sync_api_key_encrypted"),
     ("unifi_controller", "id", "block_sync_password_encrypted"),
     ("unifi_controller", "id", "block_sync_username_encrypted"),
+    ("vsphere_target", "id", "password_encrypted"),
     ("unifi_controller", "id", "password_encrypted"),
     ("unifi_controller", "id", "username_encrypted"),
     ('"user"', "id", "password_history_encrypted"),
@@ -330,7 +340,13 @@ def _rewrap_value(source: _KeyRing, dest: _KeyRing, ciphertext: bytes) -> tuple[
 # * ``acme_client_account.account_key_encrypted`` is NOT NULL and keeps the
 #   empty-bytea placeholder; the ACME orchestrator mints a new account key
 #   (and re-registers) when it finds one empty.
-SCRUB_OMITTED_TABLES: frozenset[str] = frozenset({"appliance_ca"})
+SCRUB_OMITTED_TABLES: frozenset[str] = frozenset(
+    {
+        "appliance_ca",
+        # #4738 — digests of a previous agent key; a restore drops them anyway.
+        "agent_psk_overlap",
+    }
+)
 
 SCRUB_NULLED_ENCRYPTED_COLUMNS: frozenset[tuple[str, str]] = frozenset(
     {
@@ -338,6 +354,9 @@ SCRUB_NULLED_ENCRYPTED_COLUMNS: frozenset[tuple[str, str]] = frozenset(
         ("appliance", "desired_k3s_join_token_encrypted"),
         ("appliance", "kubeconfig_encrypted"),
         ("pairing_code", "code_encrypted"),
+        # #4738 — optional rotation state; readers test for None.
+        ("api_token", "successor_secret_encrypted"),
+        ("event_subscription", "previous_secret_encrypted"),
     }
 )
 
@@ -353,6 +372,11 @@ SCRUB_CREDENTIAL_DIGEST_COLUMNS: dict[tuple[str, str], str] = {
     ("user", "hashed_password"): "null",
     ("appliance", "session_token_hash"): "null",
     ("api_token", "token_hash"): "unmatchable",
+    # #4738 — a fingerprint of the agent's pre-shared key; NULL reads as "not
+    # reported" until the next heartbeat.
+    ("dns_server", "agent_key_id"): "null",
+    ("dhcp_server", "agent_key_id"): "null",
+    ("looking_glass_collector", "agent_key_id"): "null",
     ("user_session", "refresh_token_hash"): "unmatchable",
     ("pairing_code", "code_hash"): "unmatchable",
     ("acme_account", "password_hash"): "unmatchable",
@@ -378,6 +402,156 @@ LEGACY_PLAINTEXT_SECRET_COLUMNS: frozenset[tuple[str, str]] = frozenset(
         ("event_subscription", "headers"),
     }
 )
+
+
+# Credentials an operator types INSIDE a value that is kept in clear: an
+# address (login, token in the path or query) or a header line, in a plain
+# column or a JSON config. Nothing above covers them, so the "exclude secrets"
+# scrub writes each through the mask its own reads use, or one like it: the
+# host stays readable, the credential part does not. A full archive is not
+# touched.
+#
+# A restored masked value is not the real address. What fetches or posts to the
+# five kinds an install authenticates by the address itself (blocklist feed,
+# webhook, calendar, ``https_put`` target, APT proxy / source) refuses it, see
+# :func:`app.services.forward_secrets.is_masked_address`.
+#
+# A new URL-like or header-like column goes here or into
+# :data:`HARMLESS_ADDRESS_COLUMNS`; ``test_backup_plain_values.py`` fails on one
+# that is in neither.
+
+# ``(value, row) -> masked``. ``value`` is the column's text, or the decoded
+# document when ``is_json``. ``row`` is the COPY row as column name -> raw text.
+# A ``None`` result is written as NULL.
+PlainMask = Callable[[Any, Mapping[str, str]], Any]
+
+
+@dataclass(frozen=True)
+class PlainCredential:
+    table: str
+    column: str
+    mask: PlainMask
+    is_json: bool = False
+
+
+def _mask_address(value: str, _row: Mapping[str, str]) -> str:
+    """Userinfo and credential-named query values; an address without them is
+    returned as written."""
+    return mask_url_credentials(value)
+
+
+def _host_only(value: str, _row: Mapping[str, str]) -> str:
+    """For an address whose path or query IS the credential."""
+    return url_display(value)
+
+
+def _mask_proxy(value: str, _row: Mapping[str, str]) -> str:
+    return mask_proxy_url(value)
+
+
+def _mask_apt_sources(value: Any, _row: Mapping[str, str]) -> Any:
+    return mask_source_uris(value) if isinstance(value, list) else value
+
+
+def _drop_if_credentialed(value: str, _row: Mapping[str, str]) -> str | None:
+    """A pending image download: with its credential masked it could only
+    fail, and the request is made again by scheduling it."""
+    return value if mask_url_credentials(value) == value else None
+
+
+def _mask_header_lines(value: str) -> str:
+    """``Name: value`` lines with every value masked, the names kept."""
+    out = []
+    for line in value.splitlines():
+        name, sep, rest = line.partition(":")
+        if not line.strip():
+            out.append(line)
+        elif sep:
+            out.append(f"{name}: {CREDENTIAL_MASK}" if rest.strip() else line)
+        else:
+            out.append(CREDENTIAL_MASK)
+    return "\n".join(out)
+
+
+# The keys of ``backup_target.config`` this masks; every other non-secret
+# field of a backup driver is a name, a path or a flag.
+BACKUP_CONFIG_ADDRESS_KEYS: frozenset[str] = frozenset({"url", "endpoint_url", "extra_headers"})
+
+
+def _mask_backup_config(value: Any, row: Mapping[str, str]) -> Any:
+    if not isinstance(value, dict):
+        return value
+    kind = row.get("kind")
+    out = dict(value)
+    for key in BACKUP_CONFIG_ADDRESS_KEYS:
+        text = out.get(key)
+        if not isinstance(text, str) or not text:
+            continue
+        if key == "extra_headers":
+            out[key] = _mask_header_lines(text)
+        elif kind == "https_put" and key == "url":
+            # A presigned or per-repository URL: path and query are the access.
+            out[key] = url_display(text)
+        elif kind == "git_repo" and not (
+            text.startswith(("http://", "https://")) or urlsplit(text).password
+        ):
+            # ``ssh://git@host/repo``: the user name is not a credential.
+            continue
+        else:
+            out[key] = mask_url_credentials(text)
+    return out
+
+
+PLAIN_CREDENTIAL_VALUES: tuple[PlainCredential, ...] = (
+    PlainCredential("acme_client_account", "directory_url", _mask_address),
+    PlainCredential("acme_order", "directory_url", _mask_address),
+    PlainCredential("ai_provider", "base_url", _mask_address),
+    PlainCredential("appliance", "desired_slot_image_url", _drop_if_credentialed),
+    PlainCredential("backup_target", "config", _mask_backup_config, is_json=True),
+    PlainCredential("dhcp_server", "desired_slot_image_url", _drop_if_credentialed),
+    PlainCredential("dhcp_server", "ha_peer_url", _mask_address),
+    PlainCredential("dns_blocklist", "feed_url", _mask_address),
+    PlainCredential("dns_server", "desired_slot_image_url", _drop_if_credentialed),
+    PlainCredential("docker_host", "endpoint", _mask_address),
+    PlainCredential("event_subscription", "url", _host_only),
+    PlainCredential("influxdb_target", "url", _mask_address),
+    PlainCredential("kubernetes_cluster", "api_server_url", _mask_address),
+    PlainCredential("meraki_org", "base_url", _mask_address),
+    PlainCredential("netbird_instance", "api_url", _mask_address),
+    PlainCredential("platform_settings", "app_base_url", _mask_address),
+    PlainCredential("platform_settings", "apt_proxy_http", _mask_proxy),
+    PlainCredential("platform_settings", "apt_proxy_https", _mask_proxy),
+    PlainCredential("platform_settings", "apt_sources", _mask_apt_sources, is_json=True),
+    PlainCredential("wol_calendar", "url", _host_only),
+)
+
+
+# URL-like or header-like by NAME, with why the value carries no credential.
+# Encrypted and legacy-plaintext columns are on their own lists above.
+HARMLESS_ADDRESS_COLUMNS: dict[tuple[str, str], str] = {
+    ("acme_client_account", "account_url"): "issued by the CA, not a credential",
+    ("acme_order", "order_url"): "issued by the CA, not a credential",
+    ("acme_order", "finalize_url"): "issued by the CA, not a credential",
+    ("alert_event", "delivered_webhook"): "a flag",
+    ("alert_rule", "notify_webhook"): "a flag",
+    ("appliance", "desired_k3s_server_url"): "the cluster address the control plane writes",
+    ("audit_forward_target", "webhook_flavor"): "an enum",
+    ("audit_forward_target", "smtp_security"): "an enum",
+    ("ddi_mirror_target", "base_url"): "the API refuses a credential, path or query in it",
+    ("dhcp_pxe_arch_match", "boot_file_url_v6"): "handed to every DHCP client that asks",
+    ("dns_blocklist", "feed_format"): "an enum",
+    ("dns_blocklist", "feed_wildcard_mode"): "an enum",
+    ("dns_blocklist", "feed_entries_are_wildcard"): "a flag",
+    ("dns_blocklist", "feed_parse_skipped"): "counters",
+    ("dnsbl_list", "homepage_url"): "a public home page",
+    ("network_device", "v3_security_name"): "an SNMPv3 user name",
+    ("network_device", "v3_security_level"): "an enum",
+    ("platform_settings", "latest_release_url"): "the public release page",
+    ("platform_settings", "audit_forward_webhook_enabled"): "a flag",
+    ("platform_settings", "apt_proxy_no_proxy"): "a list of host names",
+    ("platform_settings", "snmp_allowed_sources"): "a list of networks",
+    ("platform_settings", "trusted_proxy_cidrs"): "a list of networks",
+}
 
 
 def redactable_columns() -> tuple[tuple[str, str, str], ...]:

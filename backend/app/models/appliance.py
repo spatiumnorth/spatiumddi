@@ -654,6 +654,19 @@ class Appliance(Base):
     # reported state matches what was requested.
     desired_next_boot_slot: Mapped[str | None] = mapped_column(String(16), nullable=True)
     desired_default_slot: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # #6074 — set when ``desired_default_slot`` approves the running trial:
+    # ``{"version": <that slot's>, "boot_id": <stamped by the next heartbeat>}``.
+    # The approval ends with that trial, so it can never commit a later one.
+    # NULL = the pending default is not a trial approval.
+    trial_approval: Mapped[dict[str, str | None] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
+    # #5702 — the boot (``/proc/sys/kernel/random/boot_id``) during which a
+    # durable switch to a release without MetalLB ``frrk8s.external`` was
+    # accepted. ``desired_default_slot`` clears as soon as grub is updated,
+    # which is BEFORE the reboot, so this keeps the supervisor's
+    # ``external: false`` hold until the reported boot id changes.
+    frrk8s_hold_boot_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # Role assignment — #170 Wave C2. Operator picks a subset of
     # ``dns-bind9`` / ``dns-powerdns`` / ``dns-technitium`` / ``dhcp`` /
@@ -864,9 +877,12 @@ class Appliance(Base):
     # Issue #183 Phase 6 — k3s server-cert expiry + direct-kubeapi
     # firewall allowlist.
     #
-    # ``k3s_api_cert_expires_at`` is the supervisor-reported ``Not
-    # After`` of the local k3s serving cert. Drives the
-    # ``k3s_api_cert_expiring`` alert rule (30 / 7 day thresholds).
+    # ``k3s_api_cert_expires_at`` is the supervisor-reported EARLIEST ``Not
+    # After`` among THIS node's own k3s leaf certificates, the ones only a k3s
+    # start renews (#5368; the name is historical). It is not the certificate on
+    # port 6443, which is one shared, self-renewing certificate for the whole
+    # cluster. Drives the renewal grant and the ``k3s_api_cert_expiring`` alert
+    # rule (30 / 7 day thresholds).
     #
     # ``kubeapi_expose_cidrs`` is the operator-controlled list of
     # CIDRs allowed to reach the appliance's kubeapi on tcp/6443.
@@ -885,6 +901,23 @@ class Appliance(Base):
         default=list,
         server_default=sa.text("'[]'::jsonb"),
     )
+
+    # #5368 — automatic k3s certificate renewal. k3s issues one-year
+    # certificates and only renews them when it starts, so the control plane
+    # hands a node a grant once its reported expiry is inside the renewal
+    # window, one node at a time (``services/appliance/k3s_cert_rotation``).
+    # ``k3s_cert_rotate_requested_at`` is the open grant (NULL = none); it is
+    # closed by the node reporting a renewed certificate, by a reported
+    # failure, or by its timeout. ``k3s_cert_rotate_last_attempt_at`` drives
+    # the back-off after a failure; ``k3s_cert_rotate_last_error`` is what the
+    # last failed attempt reported (NULL once one succeeds).
+    k3s_cert_rotate_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    k3s_cert_rotate_last_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    k3s_cert_rotate_last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
     # ── #272 Phase 7 — control-plane cluster membership ──────────────
     # ``cluster_role`` is the appliance's settled role in the k3s
@@ -1007,8 +1040,10 @@ class Appliance(Base):
     # dead-node Replace. The seed treats the two differently: a Replace arms
     # #1059's CloudNativePG size hold until the replacement is promoted, and
     # a demote must never arm it — the slot is given up on purpose, so the
-    # control plane scales down to the committed count. Cleared with
-    # ``evict_requested``.
+    # control plane scales down to the committed count. Also True for a
+    # Replace of a member this cluster has no Node for, and for a row a
+    # restore takes out for the same reason (#6269): nothing is coming to fill
+    # that slot either. Cleared with ``evict_requested``.
     evict_after_demote: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa.text("false")
     )

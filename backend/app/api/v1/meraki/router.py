@@ -29,11 +29,13 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace, Subnet
 from app.models.meraki import MerakiOrg
 from app.models.panos import FirewallObject
+from app.services.firewall_mirror import readable_ranges
 from app.services.integration_ownership import release_integration_rows
 from app.services.meraki.client import MerakiClient, MerakiClientError
 
@@ -44,6 +46,20 @@ router = APIRouter(
 
 
 # ── Pydantic schemas ─────────────────────────────────────────────────
+
+
+def _clean_base_url(v: str) -> str:
+    v = v.strip().rstrip("/")
+    if not v.startswith(("http://", "https://")):
+        raise ValueError("base_url must start with http:// or https://")
+    return v
+
+
+def _clean_org_id(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("org_id is required")
+    return v
 
 
 class OrgBase(BaseModel):
@@ -65,18 +81,12 @@ class OrgBase(BaseModel):
     @field_validator("base_url")
     @classmethod
     def _strip_base(cls, v: str) -> str:
-        v = v.strip().rstrip("/")
-        if not v.startswith(("http://", "https://")):
-            raise ValueError("base_url must start with http:// or https://")
-        return v
+        return _clean_base_url(v)
 
     @field_validator("org_id")
     @classmethod
     def _strip_org(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("org_id is required")
-        return v
+        return _clean_org_id(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -118,6 +128,27 @@ class OrgUpdate(BaseModel):
     mirror_nat_rules: bool | None = None
     mirror_clients: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(MerakiOrg)
+
+    @field_validator("base_url")
+    @classmethod
+    def _strip_base_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_base_url(v)
+
+    @field_validator("org_id")
+    @classmethod
+    def _strip_org_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_org_id(v)
+
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _floor_interval(cls, v: int | None) -> int | None:
+        # Same floor as Create (#5384): an edit must not store an interval
+        # the create would refuse.
+        if v is not None and v < 30:
+            raise ValueError("sync_interval_seconds must be ≥ 30")
+        return v
 
     _check_api_key = field_validator("api_key")(header_secret)
 
@@ -186,6 +217,8 @@ class DriftReport(BaseModel):
     objects_unlinked: int
     subnets_uncovered: int
     subnets_uncovered_cidrs: list[str]
+    # True when some ranges are left out: the caller may not read the subnet.
+    subnet_ranges_withheld: bool = False
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -461,7 +494,7 @@ async def list_objects(org_pk: uuid.UUID, db: DB, _: CurrentUser) -> list[Firewa
 
 
 @router.get("/orgs/{org_pk}/drift", response_model=DriftReport)
-async def drift_report(org_pk: uuid.UUID, db: DB, _: CurrentUser) -> DriftReport:
+async def drift_report(org_pk: uuid.UUID, db: DB, current_user: CurrentUser) -> DriftReport:
     """Two-way drift between the org's policy objects and IPAM."""
     o = await db.get(MerakiOrg, org_pk)
     if o is None:
@@ -502,13 +535,15 @@ async def drift_report(org_pk: uuid.UUID, db: DB, _: CurrentUser) -> DriftReport
             select(Subnet.id, Subnet.network).where(Subnet.space_id == o.ipam_space_id)
         )
     ).all()
-    uncovered = [str(net) for sid, net in space_subnets if sid not in covered_subnet_ids]
+    uncovered = [(sid, str(net)) for sid, net in space_subnets if sid not in covered_subnet_ids]
+    ranges = readable_ranges(current_user, uncovered)
 
     return DriftReport(
         objects_total=int(total),
         objects_unlinked=int(unlinked),
         subnets_uncovered=len(uncovered),
-        subnets_uncovered_cidrs=uncovered[:200],
+        subnets_uncovered_cidrs=ranges[:200],
+        subnet_ranges_withheld=len(ranges) < len(uncovered),
     )
 
 

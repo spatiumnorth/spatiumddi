@@ -116,6 +116,7 @@ RUN echo "apk snapshot ${APK_SNAPSHOT}" >/dev/null \
       --repository https://dl-cdn.alpinelinux.org/alpine/v3.25/main \
       'kea=3.2.1-r1' 'kea-dhcp4=3.2.1-r1' 'kea-dhcp6=3.2.1-r1' 'kea-admin=3.2.1-r1' \
       'kea-hook-lease-cmds=3.2.1-r1' 'kea-hook-ha=3.2.1-r1' \
+      'kea-hook-subnet-cmds=3.2.1-r1' 'kea-hook-host-cmds=3.2.1-r1' \
  && setcap cap_net_bind_service,cap_net_raw=+ep /usr/sbin/kea-dhcp4 \
  && setcap cap_net_bind_service,cap_net_raw=+ep /usr/sbin/kea-dhcp6 \
  # radvd (issue #524) — opt-in IPv6 Router Advertisement daemon, started
@@ -148,6 +149,11 @@ RUN echo "apk snapshot ${APK_SNAPSHOT}" >/dev/null \
         | sort -u \
         | sed 's/^\([a-z0-9-]*\)-\([0-9].*\)$/\1=\2/'; \
     } > /etc/spatiumddi-versions
+
+# #6224 — the entrypoint has Kea wait with poll() through this variable, which
+# Kea does not document. Fail the build if a Kea bump no longer reads it,
+# instead of shipping an image that can lose a CPU core to a down interface.
+RUN grep -q KEA_EVENT_HANDLER_TYPE /usr/lib/libkea-util.so.*
 
 COPY --from=agent-build /install /usr/local
 COPY agent/dhcp/images/kea/kea-dhcp4.conf /etc/kea/kea-dhcp4.conf

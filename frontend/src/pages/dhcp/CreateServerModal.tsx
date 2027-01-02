@@ -16,7 +16,13 @@ import { useCredentialReask } from "@/hooks/useCredentialReask";
 import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
 import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import {
+  acknowledgeAsk,
+  GROUP_LEFT_WITHOUT_SERVER,
+} from "@/lib/acknowledge-409";
 import { FormError } from "@/components/ui/form-error";
+import { useTestResult } from "@/lib/testResult";
 
 type CreateServerModalProps = {
   server?: DHCPServer;
@@ -94,82 +100,124 @@ function ServerModalForm({
   const [fgCaBundle, setFgCaBundle] = useState("");
   const [fgClearCreds, setFgClearCreds] = useState(false);
 
-  const [testResult, setTestResult] = useState<{
-    ok: boolean;
-    message: string;
-  } | null>(null);
+  // A driver switch drops the stored credential, so the new driver has none.
+  const hasExistingCreds =
+    !!server?.has_credentials && server.driver === driver;
 
-  const hasExistingCreds = !!server?.has_credentials;
-
+  // The port WinRM will use: the typed one, else the default for TLS.
+  const winEffectivePort = (port: string, useTls: boolean) =>
+    parseInt(port, 10) || (useTls ? 5986 : 5985);
   // #4135 — a moved host / port needs the stored credential entered again
   // (or cleared).
   const reask = useCredentialReask(
-    { host, port },
-    server && { host: server.host, port: server.port },
+    {
+      host,
+      port,
+      ...(winSeed && driver === "windows_dhcp"
+        ? { winrmPort: winEffectivePort(winPort, winUseTLS) }
+        : {}),
+    },
+    server && {
+      host: server.host,
+      port: server.port,
+      ...(winSeed && driver === "windows_dhcp"
+        ? { winrmPort: winEffectivePort(winSeed.port, winSeed.useTls) }
+        : {}),
+    },
     () => {
       setFgToken("");
+      setWinUsername("");
       setWinPassword("");
     },
+    driver === "fortigate"
+      ? server && {
+          stored: { verifyTls: server.verify_tls ?? true },
+          verifyTls: fgVerifyTLS,
+          caBundle: fgCaBundle,
+        }
+      : winSeed && {
+          stored: winSeed,
+          useTls: winUseTLS,
+          verifyTls: winVerifyTLS,
+          transport: winTransport,
+        },
   );
   const mustEnterFgToken =
     driver === "fortigate" &&
     reask.asks(hasExistingCreds) &&
     !fgClearCreds &&
     !fgToken;
+  // The API returns neither half of the WinRM login, so both are asked.
+  const mustEnterWinUsername =
+    driver === "windows_dhcp" &&
+    reask.asks(hasExistingCreds) &&
+    !winClearCreds &&
+    !winUsername;
   const mustEnterWinPassword =
     driver === "windows_dhcp" &&
     reask.asks(hasExistingCreds) &&
     !winClearCreds &&
     !winPassword;
 
+  // What Test Connection uses; its answer is shown only while these hold.
+  const [testResult, setTestResult, startTest] = useTestResult<{
+    ok: boolean;
+    message: string;
+  }>({
+    driver,
+    host,
+    port,
+    winUsername,
+    winPassword,
+    winPort,
+    winTransport,
+    winUseTLS,
+    winVerifyTLS,
+    winClearCreds,
+    fgToken,
+    fgVdom,
+    fgVerifyTLS,
+    fgCaBundle,
+    fgClearCreds,
+  });
+
   const testMut = useMutation({
     mutationFn: () => {
-      // Two modes — mirrors the backend endpoints:
-      //  * Plaintext form values (pre-save probe before the user hits Save).
-      //  * server_id-only (use stored Fernet-encrypted creds; only makes
-      //    sense when editing a server that already has creds and the
-      //    user hasn't typed new ones).
+      // The settings as the dialog shows them. A blank secret (or WinRM user
+      // name) is left out, so the API fills it from the stored credential
+      // named by ``server_id``, and asks for the secret where that may not be
+      // sent to this address (#6300).
+      const stored =
+        editing && hasExistingCreds ? { server_id: server!.id } : {};
       if (driver === "fortigate") {
-        const useStored = editing && hasExistingCreds && !fgToken;
-        if (useStored) {
-          return dhcpApi.testFortigateCredentials({
-            host,
-            port: parseInt(port, 10) || 443,
-            server_id: server!.id,
-          });
-        }
         return dhcpApi.testFortigateCredentials({
           host,
           port: parseInt(port, 10) || 443,
           credentials: {
-            api_token: fgToken,
+            ...(fgToken ? { api_token: fgToken } : {}),
             vdom: fgVdom || "root",
             verify_tls: fgVerifyTLS,
             ...(fgCaBundle.trim() ? { ca_bundle_pem: fgCaBundle.trim() } : {}),
           },
+          ...stored,
         });
       }
-      const useStored =
-        editing && hasExistingCreds && !winPassword && !winUsername;
-      if (useStored) {
-        return dhcpApi.testWindowsCredentials({
-          host,
-          server_id: server!.id,
-        });
-      }
+      const creds: Partial<WindowsDHCPCredentials> = winrmSettingsPayload({
+        port: winPort,
+        transport: winTransport ?? "ntlm",
+        useTls: winUseTLS,
+        verifyTls: winVerifyTLS,
+      });
+      if (winUsername) creds.username = winUsername;
+      if (winPassword) creds.password = winPassword;
       return dhcpApi.testWindowsCredentials({
         host,
-        credentials: {
-          username: winUsername,
-          password: winPassword,
-          winrm_port: parseInt(winPort, 10) || 5985,
-          transport: winTransport,
-          use_tls: winUseTLS,
-          verify_tls: winVerifyTLS,
-        },
+        credentials: creds,
+        ...stored,
       });
     },
-    onSuccess: setTestResult,
+    onMutate: startTest,
+    onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({ ok: false, message: errMsg(e, "Test failed") }),
   });
@@ -179,8 +227,11 @@ function ServerModalForm({
     queryFn: dhcpApi.listGroups,
   });
 
+  // #7379 — set when the Save would leave the group without a server.
+  const [serviceLoss, setServiceLoss] = useState<string | null>(null);
+
   const mut = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (acknowledge: boolean) => {
       const data: Partial<DHCPServer> & {
         windows_credentials?: WindowsDHCPCredentials | Record<string, never>;
         cloud_credentials?: FortiGateCredentials | Record<string, never>;
@@ -272,7 +323,10 @@ function ServerModalForm({
       if (winCreds) diff.windows_credentials = winCreds;
       if (cloudCreds) diff.cloud_credentials = cloudCreds;
       if (Object.keys(diff).length === 0) return server!;
-      return dhcpApi.updateServer(server!.id, diff);
+      return dhcpApi.updateServer(server!.id, {
+        ...diff,
+        ...(acknowledge ? { acknowledge_service_loss: true } : {}),
+      });
     },
     onSuccess: (saved) => {
       // #3366 — the server page reads ["dhcp-server", id] on a 30 s poll and
@@ -296,7 +350,11 @@ function ServerModalForm({
       qc.invalidateQueries({ queryKey: ["dhcp-groups"] });
       onClose();
     },
-    onError: (e) => setError(errMsg(e, "Failed to save server")),
+    onError: (e) => {
+      const message = acknowledgeAsk(e, GROUP_LEFT_WITHOUT_SERVER);
+      setServiceLoss(message);
+      if (!message) setError(errMsg(e, "Failed to save server"));
+    },
   });
 
   const isWindows = driver === "windows_dhcp";
@@ -313,7 +371,7 @@ function ServerModalForm({
           e.preventDefault();
           setError("");
           try {
-            mut.mutate();
+            mut.mutate(false);
           } catch (err) {
             setError(formatApiError(err));
           }
@@ -348,9 +406,7 @@ function ServerModalForm({
               }}
             >
               <option value="kea">Kea</option>
-              <option value="windows_dhcp">
-                Windows DHCP (WinRM, read-only)
-              </option>
+              <option value="windows_dhcp">Windows DHCP (WinRM)</option>
               <optgroup label="Agentless (REST API)">
                 <option value="fortigate">FortiGate (FortiOS REST)</option>
               </optgroup>
@@ -520,7 +576,7 @@ function ServerModalForm({
                   className={inputCls}
                   value={fgToken}
                   onChange={(e) => setFgToken(e.target.value)}
-                  required={mustEnterFgToken}
+                  required={!editing || mustEnterFgToken}
                   placeholder={
                     mustEnterFgToken
                       ? reask.placeholder
@@ -528,7 +584,7 @@ function ServerModalForm({
                         ? "(unchanged)"
                         : "required"
                   }
-                  autoComplete="off"
+                  autoComplete="new-password"
                 />
               </Field>
               <Field label="VDOM" hint="Virtual domain (default: root)">
@@ -570,20 +626,18 @@ function ServerModalForm({
             >
               <button
                 type="button"
-                onClick={() => {
-                  setTestResult(null);
-                  testMut.mutate();
-                }}
+                onClick={() => testMut.mutate()}
                 disabled={
                   testMut.isPending ||
                   !host ||
+                  mustEnterFgToken ||
                   (!fgToken && !(editing && hasExistingCreds))
                 }
                 className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
               >
                 {testMut.isPending ? "Testing…" : "Test Connection"}
               </button>
-              {editing && hasExistingCreds && !fgToken && (
+              {editing && hasExistingCreds && !mustEnterFgToken && !fgToken && (
                 <span className="text-[11px] text-muted-foreground">
                   will use stored token
                 </span>
@@ -605,16 +659,23 @@ function ServerModalForm({
           <div className="rounded-md border border-amber-500/40 bg-amber-500/5 p-3 space-y-3">
             <div className="text-xs">
               <div className="font-medium text-amber-600 dark:text-amber-400">
-                Windows DHCP — read-only (Path A)
+                Windows DHCP — agentless (WinRM), reads and writes
               </div>
               <p className="mt-1 text-muted-foreground">
-                SpatiumDDI polls the DHCP server over WinRM and imports active
-                leases into DHCP + IPAM. Config management (scopes,
-                reservations) stays in Windows Server. Enable the schedule in{" "}
+                SpatiumDDI reads leases, scopes and reservations from this
+                server, and it also writes to it: saving or deleting a scope,
+                pool or reservation in SpatiumDDI changes the server at once,
+                and MAC blocks are written to its deny filter list. For a server
+                SpatiumDDI must not change, use an account that is only in{" "}
+                <span className="font-medium">DHCP Users</span>: Windows then
+                refuses every write.
+              </p>
+              <p className="mt-1 text-muted-foreground">
+                Enable the schedule in{" "}
                 <span className="font-medium">Settings → DHCP Lease Sync</span>{" "}
                 or click <span className="font-medium">Sync Leases</span> on the
-                server page for a one-shot. Credentials are stored Fernet-
-                encrypted and never returned by the API.
+                server page for a one-shot. Credentials are stored
+                Fernet-encrypted and never returned by the API.
               </p>
             </div>
 
@@ -665,17 +726,18 @@ function ServerModalForm({
 
                 <div>
                   <div className="font-medium text-foreground">
-                    4. Grant DHCP read rights
+                    4. Grant DHCP rights
                   </div>
                   <p>
                     Add the same account to the{" "}
-                    <code className="font-mono">DHCP Users</code> built-in group
-                    (read-only) — or{" "}
-                    <code className="font-mono">DHCP Administrators</code> if
-                    you plan to use Path B (full CRUD) later:
+                    <code className="font-mono">DHCP Administrators</code>{" "}
+                    built-in group, so SpatiumDDI can write what you save. An
+                    account only in{" "}
+                    <code className="font-mono">DHCP Users</code> can read, but
+                    Windows refuses its writes:
                   </p>
                   <pre className="mt-1 rounded bg-muted p-2 font-mono text-[11px] whitespace-pre-wrap">
-                    Add-LocalGroupMember -Group "DHCP Users"
+                    Add-LocalGroupMember -Group "DHCP Administrators"
                     {" -Member 'CORP\\dhcpreader'"}
                   </pre>
                 </div>
@@ -801,14 +863,21 @@ function ServerModalForm({
               <Field
                 label="Username"
                 hint={
-                  "CORP\\user   or   user@corp.local   or bare 'user' for a local account"
+                  mustEnterWinUsername
+                    ? reask.hint
+                    : "CORP\\user   or   user@corp.local   or bare 'user' for a local account"
                 }
               >
                 <input
                   className={inputCls}
                   value={winUsername}
                   onChange={(e) => setWinUsername(e.target.value)}
-                  placeholder={"CORP\\dhcpreader"}
+                  required={!editing || mustEnterWinUsername}
+                  placeholder={
+                    mustEnterWinUsername
+                      ? reask.placeholder
+                      : "CORP\\dhcpreader"
+                  }
                   autoComplete="off"
                 />
               </Field>
@@ -821,7 +890,7 @@ function ServerModalForm({
                   className={inputCls}
                   value={winPassword}
                   onChange={(e) => setWinPassword(e.target.value)}
-                  required={mustEnterWinPassword}
+                  required={!editing || mustEnterWinPassword}
                   placeholder={
                     mustEnterWinPassword
                       ? reask.placeholder
@@ -829,7 +898,7 @@ function ServerModalForm({
                         ? "(unchanged)"
                         : "required"
                   }
-                  autoComplete="off"
+                  autoComplete="new-password"
                 />
               </Field>
               <Field label="WinRM Port">
@@ -883,28 +952,34 @@ function ServerModalForm({
             >
               <button
                 type="button"
-                onClick={() => {
-                  setTestResult(null);
-                  testMut.mutate();
-                }}
+                onClick={() => testMut.mutate()}
                 disabled={
                   testMut.isPending ||
                   !host ||
-                  // Either the form has fresh creds, or we'll fall through
-                  // to server_id (which only exists for an already-saved
-                  // server with has_credentials=true).
-                  (!winUsername &&
-                    !(editing && hasExistingCreds && !winPassword))
+                  mustEnterWinPassword ||
+                  mustEnterWinUsername ||
+                  // Either the form has fresh creds, or the stored ones fill
+                  // the blanks (only for an already-saved server with
+                  // has_credentials=true).
+                  (!winUsername && !(editing && hasExistingCreds))
                 }
                 className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent disabled:opacity-50"
               >
                 {testMut.isPending ? "Testing…" : "Test Connection"}
               </button>
-              {editing && hasExistingCreds && !winUsername && !winPassword && (
-                <span className="text-[11px] text-muted-foreground">
-                  will use stored credentials
-                </span>
-              )}
+              {editing &&
+                hasExistingCreds &&
+                !mustEnterWinPassword &&
+                !mustEnterWinUsername &&
+                !(winUsername && winPassword) && (
+                  <span className="text-[11px] text-muted-foreground">
+                    {winUsername
+                      ? "will use the stored password"
+                      : winPassword
+                        ? "will use the stored user name"
+                        : "will use stored credentials"}
+                  </span>
+                )}
               {testResult && (
                 <span
                   role={testResult.ok ? "status" : "alert"}
@@ -924,9 +999,23 @@ function ServerModalForm({
         <Btns
           onClose={onClose}
           pending={mut.isPending}
-          disabled={mustEnterFgToken || mustEnterWinPassword}
+          disabled={
+            mustEnterFgToken || mustEnterWinPassword || mustEnterWinUsername
+          }
         />
       </form>
+      <ConfirmModal
+        open={serviceLoss !== null}
+        title="Leave a server group without a server?"
+        message={serviceLoss}
+        confirmLabel="Save anyway"
+        tone="destructive"
+        loading={mut.isPending}
+        // A refused re-send closes this and is the form's error.
+        error={null}
+        onConfirm={() => mut.mutate(true)}
+        onClose={() => setServiceLoss(null)}
+      />
     </Modal>
   );
 }

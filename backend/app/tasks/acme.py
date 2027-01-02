@@ -25,8 +25,9 @@ from typing import Any
 
 import httpx
 import structlog
-from sqlalchemy import or_, select, text
+from sqlalchemy import or_, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.celery_app import celery_app
 from app.core.task_lock import single_flight
@@ -41,6 +42,10 @@ _RENEW_WINDOW_DAYS = 30
 # Session-stable advisory-lock key so only one renewal sweep runs at a
 # time across api/worker replicas (released on connection close).
 _RENEW_LOCK_KEY = 0x53504D52454E  # "SPMREN"-ish
+# How long an order may be ``pending``, which is until a worker takes its job
+# (#7150). Longer than Redis keeps a job back whose worker died with it (an
+# hour), shorter than the 12 h between two renewals.
+_PENDING_LIMIT = timedelta(hours=6)
 
 
 @celery_app.task(
@@ -95,6 +100,7 @@ def renew_due_certificates(self: object) -> str:  # type: ignore[type-arg]
     meaningful sense, and a second issue deactivates the first, so keying on
     ``is_active`` alone left every DoT cert but the newest to expire.
 
+    First it ends the orders that no job will ever take up (#7150).
     Idempotent + advisory-locked. Creates a fresh ACMEOrder per due cert
     reusing THAT cert's issuance shape (#1529 — the challenge type,
     provider and domains of the successful order that produced it) and
@@ -114,6 +120,10 @@ async def _renew() -> str:
     from app.models.settings import PlatformSettings
 
     async with task_session() as db:
+        # Before the lock and the gates: one statement, right to run twice, and
+        # an order hangs in the console whether or not certificates are renewed.
+        await _end_orders_without_a_job(db)
+
         # Serialise across replicas — session-scoped lock, freed on close.
         got = (
             await db.execute(text("select pg_try_advisory_lock(:k)"), {"k": _RENEW_LOCK_KEY})
@@ -199,13 +209,16 @@ async def _renew() -> str:
                 allow_manual = False  # fully managed — plain dns-01 renewal
             if frozenset(domains) in inflight_domainsets:
                 continue  # already being (re)issued
+            # #7582 — at the CA that issued it, when its account is still here.
+            renew_with = await _issuing_account(db, cert, account)
             # #3061 — point the order at the cert it renews, so the
             # orchestrator rewrites THAT row in place: a DNS group's
             # ``tls_certificate_id`` keeps naming the live material, and a
             # DoT-only cert is not promoted to the Web UI cert on renewal.
             order = ACMEOrder(
-                account_id=account.id,
+                account_id=renew_with.id,
                 domains=domains,
+                directory_url=renew_with.directory_url,  # #5361
                 challenge_type=challenge_type,
                 dns_provider=dns_provider,
                 status="pending",
@@ -233,6 +246,45 @@ async def _renew() -> str:
     if skipped_manual:
         result += f" skipped_manual={skipped_manual}"
     return result
+
+
+async def _end_orders_without_a_job(db: AsyncSession) -> None:
+    """End every order that is ``pending`` for longer than ``_PENDING_LIMIT`` (#7150).
+
+    An order is stored before its job is sent. A send that failed, a process
+    that died in between, or a job that Redis lost would leave it ``pending``
+    for good, and the sweep would skip every certificate with its names. Now
+    the same run places a new order for one that is due.
+
+    Ended and not sent again: whoever asked for it may have asked again since,
+    and the late certificate would take the place of the newer one. A job that
+    comes after all finds its order ended and leaves it (``run_order``).
+    """
+    from app.models.acme_client import (  # noqa: PLC0415
+        ACME_ORDER_INVALID,
+        ACME_ORDER_PENDING,
+        ACMEOrder,
+    )
+
+    ended = await db.execute(
+        update(ACMEOrder)
+        .where(
+            ACMEOrder.status == ACME_ORDER_PENDING,
+            ACMEOrder.created_at < datetime.now(UTC) - _PENDING_LIMIT,
+        )
+        .values(
+            status=ACME_ORDER_INVALID,
+            last_error=(
+                "This order was never started: its job was not sent, or it was lost. "
+                "SpatiumDDI requests a renewal again by itself; request any other "
+                "certificate again."
+            ),
+        )
+        .returning(ACMEOrder.id)
+    )
+    for order_id in ended.scalars().all():
+        logger.warning("acme_client_order_without_a_job", order_id=str(order_id))
+    await db.commit()
 
 
 # ── #1529: per-certificate issuance shape + manual-renewal alert ────
@@ -275,6 +327,35 @@ async def _issuance_shape(db, cert, settings):  # type: ignore[no-untyped-def]
         )
     domains = list(settings.acme_domains or []) or list(cert.sans_json or [])
     return domains, settings.acme_challenge_type or "dns-01", settings.acme_dns_provider, False
+
+
+async def _issuing_account(db, cert, current):  # type: ignore[no-untyped-def]
+    """The account at the CA that issued ``cert``, else the current one (#7582).
+
+    ``current`` also serves a certificate whose order names no CA, and one
+    whose CA has no account any more because the account was re-pointed.
+    """
+    from app.models.acme_client import (  # noqa: PLC0415
+        ACME_ORDER_VALID,
+        ACMEClientAccount,
+        ACMEOrder,
+    )
+    from app.services.acme_client.directory import same_directory  # noqa: PLC0415
+
+    issued_at = (
+        await db.execute(
+            select(ACMEOrder.directory_url)
+            .where(ACMEOrder.certificate_id == cert.id, ACMEOrder.status == ACME_ORDER_VALID)
+            .order_by(ACMEOrder.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if issued_at is None or same_directory(issued_at, current.directory_url):
+        return current
+    rows = (
+        await db.execute(select(ACMEClientAccount).order_by(ACMEClientAccount.created_at.desc()))
+    ).scalars()
+    return next((r for r in rows if same_directory(r.directory_url, issued_at)), current)
 
 
 async def _emit_manual_renewal_alert(db, cert, domains, uncovered) -> None:  # type: ignore[no-untyped-def]

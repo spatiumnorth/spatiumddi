@@ -26,7 +26,11 @@ from app.services.backup.targets.base import (
 from app.services.backup.targets.git_repo import GitRepoDestination
 from app.services.backup.targets.secrets_config import REDACTED_SENTINEL
 
-pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git binary not installed")
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = [
+    pytest.mark.skipif(shutil.which("git") is None, reason="git binary not installed"),
+    pytest.mark.usefixtures("backup_confirmed"),
+]
 
 _NAME = "spatiumddi-backup-host-20260101-120000-abc123.zip"
 _KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n"

@@ -11,6 +11,8 @@ between processes.
 
 from __future__ import annotations
 
+import threading
+
 import httpx
 import pytest
 
@@ -48,6 +50,10 @@ def test_every_poll_of_one_process_carries_the_same_instance_id(
     loop._current_etag = "sha256:abc"
     # #2052 — the re-registration generation the poll compares against.
     loop._reauth_gen = sync.reauth_generation()
+    # #5596 — every poll is bracketed by _begin_fetch / _end_fetch.
+    loop._stop = threading.Event()
+    loop._fetch_lock = threading.Lock()
+    loop._fetching = False
     loop._client = lambda: httpx.Client(  # type: ignore[method-assign]
         base_url="http://cp", transport=httpx.MockTransport(answer)
     )
@@ -81,6 +87,9 @@ def test_a_duplicate_instance_refusal_backs_off_without_rebootstrapping(
     waits: list[float] = []
 
     class _Stop:
+        def is_set(self) -> bool:  # #5596 — read by _begin_fetch
+            return False
+
         def wait(self, timeout: float) -> bool:
             waits.append(timeout)
             return False
@@ -95,6 +104,8 @@ def test_a_duplicate_instance_refusal_backs_off_without_rebootstrapping(
     loop._current_etag = "sha256:abc"
     loop._reauth_gen = sync.reauth_generation()
     loop._stop = _Stop()  # type: ignore[assignment]
+    loop._fetch_lock = threading.Lock()  # #5596
+    loop._fetching = False
     loop._client = lambda: httpx.Client(  # type: ignore[method-assign]
         base_url="http://cp", transport=httpx.MockTransport(answer)
     )
@@ -130,7 +141,7 @@ def test_the_heartbeat_names_the_same_process(agent_cfg: AgentConfig, monkeypatc
             return httpx.Response(200, json={}, request=httpx.Request("POST", url))
 
     hb = HeartbeatClient(agent_cfg, ["tok"])
-    monkeypatch.setattr(hb, "_client", lambda: _Client())
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _Client())
     hb.send_once()
     assert seen and seen[0][sync.AGENT_INSTANCE_HEADER] == sync.AGENT_INSTANCE
     assert seen[0]["Authorization"] == "Bearer tok"

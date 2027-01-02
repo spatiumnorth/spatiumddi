@@ -1,17 +1,21 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
-import { authApi } from "@/lib/api";
+import { useAuth } from "@/hooks/useAuth";
+import { apiTokensApi, authApi, formatApiError } from "@/lib/api";
 import { setMustChangePassword } from "@/lib/authToken";
 import { evaluatePolicy, parsePasswordError } from "@/lib/password-policy";
 import { cn } from "@/lib/utils";
+import { EnvironmentBanner } from "@/components/layout/EnvironmentBanner";
+import { FormError } from "@/components/ui/form-error";
 import { PasswordInput } from "@/components/ui/password-input";
 
 const GENERIC_FAILURE = "Failed to change password — try again.";
 
 export function ChangePasswordPage() {
   const navigate = useNavigate();
+  const { logout } = useAuth();
   // Account's "Change password…" link says the change is the user's own
   // choice; a forced change arrives by redirect with no such state (#2441).
   const voluntary =
@@ -22,6 +26,18 @@ export function ChangePasswordPage() {
   const [error, setError] = useState("");
   const [policyErrors, setPolicyErrors] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
+  // #1359 — a password change does not revoke API tokens unless asked.
+  const [revokeTokens, setRevokeTokens] = useState(false);
+  // Set after a successful change that left live API tokens: the page then
+  // says so instead of navigating away.
+  const [tokensLeft, setTokensLeft] = useState<number | null>(null);
+  // The submit that held focus goes with the form, which would leave focus on
+  // the page body; the result step's heading takes it instead (#5811).
+  const doneHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (tokensLeft !== null) doneHeading.current?.focus();
+  }, [tokensLeft]);
+  const [revokeError, setRevokeError] = useState("");
 
   const { data: policy } = useQuery({
     queryKey: ["password-policy"],
@@ -64,8 +80,16 @@ export function ChangePasswordPage() {
 
     setLoading(true);
     try {
-      await authApi.changePassword(currentPassword, newPassword);
+      const outcome = await authApi.changePassword(
+        currentPassword,
+        newPassword,
+        revokeTokens,
+      );
       setMustChangePassword(false);
+      if (outcome && outcome.api_token_count > 0) {
+        setTokensLeft(outcome.api_token_count);
+        return;
+      }
       navigate("/dashboard");
     } catch (err) {
       // Three shapes reach here: the policy / history 400's
@@ -88,8 +112,66 @@ export function ChangePasswordPage() {
     }
   }
 
+  // The forced screen has no app frame, so no header to sign out from (#6526).
+  async function signOut() {
+    try {
+      await logout();
+    } catch {
+      // The session is over in this browser, whatever the server answered.
+    }
+    // Replaced, so Back does not show this screen again without a session.
+    navigate("/login", { replace: true });
+  }
+
+  async function revokeLeft() {
+    setRevokeError("");
+    try {
+      await apiTokensApi.revokeAll();
+      navigate("/dashboard");
+    } catch (err) {
+      setRevokeError(formatApiError(err, "Failed to revoke API tokens"));
+    }
+  }
+
+  if (tokensLeft !== null) {
+    return (
+      <Frame>
+        <div className="w-full max-w-sm space-y-4 rounded-lg border bg-card p-8 shadow-sm">
+          <h1
+            ref={doneHeading}
+            tabIndex={-1}
+            className="text-2xl font-bold tracking-tight outline-none"
+          >
+            Password changed
+          </h1>
+          <p role="status" className="text-sm text-muted-foreground">
+            Your other sessions were signed out. {tokensLeft} API token
+            {tokensLeft === 1 ? " is" : "s are"} still active: a password change
+            does not revoke them. If you changed your password because of a
+            compromise, revoke them too.
+          </p>
+          <FormError className="text-sm">{revokeError}</FormError>
+          <button
+            type="button"
+            onClick={revokeLeft}
+            className="w-full rounded-md border px-4 py-2 text-sm hover:bg-muted"
+          >
+            Revoke all my API tokens
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate("/dashboard")}
+            className="w-full rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+          >
+            Continue
+          </button>
+        </div>
+      </Frame>
+    );
+  }
+
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background">
+    <Frame>
       <div className="w-full max-w-sm space-y-6 rounded-lg border bg-card p-8 shadow-sm">
         <div className="space-y-1 text-center">
           <h1 className="text-2xl font-bold tracking-tight">Change Password</h1>
@@ -141,6 +223,21 @@ export function ChangePasswordPage() {
               <p className="text-sm text-destructive">Passwords do not match</p>
             )}
           </div>
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              type="checkbox"
+              className="mt-0.5"
+              checked={revokeTokens}
+              onChange={(e) => setRevokeTokens(e.target.checked)}
+            />
+            <span>
+              Also revoke all my API tokens
+              <span className="block text-xs text-muted-foreground">
+                A password change signs out your other sessions but leaves API
+                tokens working.
+              </span>
+            </span>
+          </label>
           {error && (
             <p role="alert" className="text-sm text-destructive">
               {error}
@@ -163,16 +260,38 @@ export function ChangePasswordPage() {
           >
             {loading ? "Updating…" : "Set New Password"}
           </button>
-          {voluntary && (
+          {voluntary ? (
             <Link
               to="/account"
               className="block w-full rounded-md border px-4 py-2 text-center text-sm hover:bg-muted"
             >
               Cancel
             </Link>
+          ) : (
+            <button
+              type="button"
+              onClick={signOut}
+              className="block w-full rounded-md border px-4 py-2 text-center text-sm hover:bg-muted"
+            >
+              Sign out
+            </button>
           )}
         </form>
       </div>
+    </Frame>
+  );
+}
+
+/** The screen stands outside the app frame, so it draws the environment
+ *  strip itself, as the sign-in page does (#6592). */
+function Frame({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="flex min-h-screen flex-col bg-background">
+      <EnvironmentBanner edge="top" />
+      <div className="flex flex-1 items-center justify-center p-4">
+        {children}
+      </div>
+      <EnvironmentBanner edge="bottom" />
     </div>
   );
 }

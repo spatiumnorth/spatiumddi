@@ -140,7 +140,10 @@ async def test_effective_member_without_networks_renders_the_clusters(
     kubeapi = [ln for ln in lines if 'comment "kubeapi-v4"' in ln]
     kubelet = [ln for ln in lines if 'comment "kubelet-v4"' in ln]
     assert len(kubeapi) == 1 and "tcp dport 6443 accept" in kubeapi[0]
-    for net in ("10.42.0.0/16", "10.43.0.0/16", "192.168.1.11/32"):
-        assert net in kubeapi[0], kubeapi[0]
+    assert "192.168.1.11/32" in kubeapi[0], kubeapi[0]
+    pods = [ln for ln in lines if 'comment "kubeapi-pods-v4"' in ln]
+    assert len(pods) == 1 and "tcp dport 6443 accept" in pods[0]
+    for net in ("10.42.0.0/16", "10.43.0.0/16"):
+        assert net in pods[0], pods[0]
     assert len(kubelet) == 1 and "tcp dport 10250 accept" in kubelet[0]
     assert "10.42.0.0/16" in kubelet[0] and "10.43.0.0/16" in kubelet[0]

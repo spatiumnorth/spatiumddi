@@ -455,7 +455,7 @@ class FortiGateDHCPDriver(AgentlessDHCPDriverBase):
         # atomic table replace, so shifting ids on a delete scrambles the
         # table (see ``_CHILD_TABLE_KEYS``).
         reserved: list[dict[str, Any]] = []
-        for i, st in enumerate(scope.statics, start=1):
+        for i, st in enumerate([x for x in scope.statics if x.mac_address is not None], start=1):
             reserved.append(
                 {
                     "id": i,
@@ -703,6 +703,22 @@ class FortiGateDHCPDriver(AgentlessDHCPDriverBase):
             # A 404 (already gone) is fine — the object we owned is absent.
             if resp.status_code != 404:
                 self._unwrap(resp)
+
+    async def _scope_enabled(self, server: Any, creds: dict[str, Any], subnet_cidr: str) -> bool:
+        net = ipaddress.ip_network(subnet_cidr, strict=False)
+        async with self._client(server, creds) as client:
+            names = {
+                iface["name"]
+                for iface in await self._list_interface_cidrs(client)
+                if ipaddress.ip_network(iface["cidr"], strict=False) == net
+            }
+            if not names:
+                return False
+            body = self._unwrap(await client.get("/cmdb/system.dhcp/server"))
+        return any(
+            srv.get("interface") in names and srv.get("status") != "disable"
+            for srv in body.get("results") or []
+        )
 
     async def _get_leases(self, server: Any, creds: dict[str, Any]) -> list[dict[str, Any]]:
         async with self._client(server, creds) as client:

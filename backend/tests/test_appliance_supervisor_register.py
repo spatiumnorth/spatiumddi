@@ -34,6 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.appliance import supervisor as supervisor_mod
+from app.config import settings
 from app.models.appliance import (
     APPLIANCE_STATE_PENDING_APPROVAL,
     Appliance,
@@ -306,12 +307,15 @@ async def test_register_capabilities_round_trip_every_known_flag(
 
 @pytest.mark.asyncio
 async def test_register_is_idempotent_for_same_pubkey(
-    db_session: AsyncSession, client: AsyncClient
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Crash-recovery shape — supervisor restarts before persisting
     its appliance_id, retries with the SAME pubkey. Endpoint must
     short-circuit to "you already exist" rather than refusing
     (because the code is now ``used_at != None``)."""
+    # Unsigned re-registration is refused by default since #4352; this test
+    # covers the idempotent path itself, so pin the legacy window.
+    monkeypatch.setattr(settings, "appliance_unsigned_register_allowed", "legacy")
     await _enable_supervisor_registration(db_session)
     await _make_pairing_code(db_session, code="33333333")
     await db_session.commit()
@@ -374,13 +378,16 @@ async def test_register_is_idempotent_for_same_pubkey(
 
 @pytest.mark.asyncio
 async def test_reregister_mints_token_for_certd_row(
-    db_session: AsyncSession, client: AsyncClient
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#411 — re-register-from-cache returns a FRESH session token even after
     the row has a cert (post-approval), so an approved supervisor that lost
     its token can recover it. Pre-#411 this returned "" for cert'd rows, which
     — once #400 C1 removed the approved-state heartbeat bypass — left such a
     box with no usable credential and 403'd every heartbeat."""
+    # Unsigned re-registration is refused by default since #4352; this test
+    # covers the idempotent path itself, so pin the legacy window.
+    monkeypatch.setattr(settings, "appliance_unsigned_register_allowed", "legacy")
     await _enable_supervisor_registration(db_session)
     await _make_pairing_code(db_session, code="55555555")
     await db_session.commit()
@@ -694,3 +701,30 @@ async def test_register_no_expiry_persistent_code_accepts(
         },
     )
     assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "code",
+    [
+        "\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668",  # Arabic-Indic
+        "\uff11\uff12\uff13\uff14\uff15\uff16\uff17\uff18",  # full width
+        "1234567\u00b2",  # superscript two
+    ],
+)
+async def test_non_ascii_digits_are_refused_as_malformed(
+    db_session: AsyncSession, client: AsyncClient, code: str
+) -> None:
+    """``str.isdigit`` accepts them and the ASCII hash then raised: a 500 from
+    an unauthenticated request (#6454)."""
+    await _enable_supervisor_registration(db_session)
+    await db_session.commit()
+    _priv, _der, pubkey_b64, _fp = _new_keypair()
+
+    resp = await client.post(
+        "/api/v1/appliance/supervisor/register",
+        json={"pairing_code": code, "hostname": "sup", "public_key_der_b64": pubkey_b64},
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert "Pairing code must be 8 decimal digits." in resp.text

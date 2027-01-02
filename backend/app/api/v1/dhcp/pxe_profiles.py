@@ -10,10 +10,12 @@ existing match list (mirrors how ``dhcp_pool`` / ``dhcp_static``
 PUT semantics work — operators get an atomic replace, not a
 partial patch). Saves a round-trip on rebuilds.
 
-Standard vendor-class strings:
-  * ``PXEClient``  — first-stage TFTP boot
-  * ``iPXE``       — chained iPXE config GET
+Standard vendor-class strings (DHCP option 60):
+  * ``PXEClient``  — PXE firmware, and iPXE loaded by it
   * ``HTTPClient`` — UEFI HTTP boot
+
+iPXE is told apart by its user class (option 77), not by option 60: a rule of
+the kind ``ipxe_chain`` answers it and nobody else (#6539).
 
 Standard arch-codes (DHCP option 93):
   0  BIOS / Legacy x86
@@ -42,7 +44,7 @@ from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
-from app.core.update_nulls import changed_keys, snapshot
+from app.core.update_nulls import audit_diff, snapshot
 from app.models.dhcp import (
     DHCPPXEArchMatch,
     DHCPPXEProfile,
@@ -54,7 +56,8 @@ from app.services.dhcp.class_refs import (
     pxe_pool_refs,
     trash_hint,
 )
-from app.services.dhcp.option_validation import check_vendor_class_match
+from app.services.dhcp.kea_limits import boot_file_problem, is_ipv4
+from app.services.dhcp.option_validation import check_vendor_class_match, pxe_vendor_class_match
 
 router = APIRouter(
     tags=["dhcp"],
@@ -235,6 +238,21 @@ def _selector(key: tuple[Any, ...]) -> tuple[Any, ...]:
     return key[1:4]
 
 
+def _match_summary(p: DHCPPXEProfile) -> list[dict[str, Any]]:
+    """The profile's boot rules as plain data, for the audit row's old -> new."""
+    return [
+        {
+            "priority": m.priority,
+            "match_kind": m.match_kind,
+            "vendor_class_match": m.vendor_class_match,
+            "arch_codes": m.arch_codes,
+            "boot_filename": m.boot_filename,
+            "boot_file_url_v6": m.boot_file_url_v6,
+        }
+        for m in sorted(p.matches, key=lambda x: (x.priority, str(x.id)))
+    ]
+
+
 def _replace_matches(
     p: DHCPPXEProfile, rows: list[ArchMatchInput]
 ) -> tuple[bool, list[DHCPPXEArchMatch]]:
@@ -377,11 +395,17 @@ async def refuse_if_pxe_pools_lose_class(
         )
 
 
-def _clients_selected(vendor_class_match: str | None, arch_codes: list[int] | None) -> Any:
+def _clients_selected(
+    vendor_class_match: str | None, arch_codes: list[int] | None, match_kind: str
+) -> Any:
     """Which clients a rule's rendered ``test`` matches
-    (``_build_pxe_match_expression``): the vendor class and the SET of arch
-    codes. ``match_kind`` and priority never reach the test."""
-    return (vendor_class_match or None, frozenset(arch_codes or ()))
+    (``_build_pxe_match_expression``): whether it is for iPXE only, the vendor
+    class and the SET of arch codes. Priority never reaches the test."""
+    return (
+        match_kind == "ipxe_chain",
+        pxe_vendor_class_match(vendor_class_match, match_kind),
+        frozenset(arch_codes or ()),
+    )
 
 
 def _reject_duplicate_selectors(
@@ -389,27 +413,54 @@ def _reject_duplicate_selectors(
 ) -> None:
     """422 on two rules selecting the same clients (#3388): Kea takes the boot
     fields from the first matching class, so the second rule never boots anything.
-    Two rules differing only in ``match_kind`` or priority still collide.
+    Two rules differing only in priority still collide; a first-stage and a
+    chain rule do not, since the chain rule answers iPXE only (#6539).
 
     A duplicate the profile already ``stored`` (saved before this check) is
     let through rather than failing every later Save of it (#3367); adding a
     new one is not."""
     allowed: dict[Any, int] = {}
     for m in stored or ():
-        sel = _clients_selected(m.vendor_class_match, m.arch_codes)
+        sel = _clients_selected(m.vendor_class_match, m.arch_codes, m.match_kind)
         allowed[sel] = allowed.get(sel, 0) + 1
     seen: dict[Any, int] = {}
     for r in rows:
-        sel = _clients_selected(r.vendor_class_match, r.arch_codes)
+        sel = _clients_selected(r.vendor_class_match, r.arch_codes, r.match_kind)
         seen[sel] = seen.get(sel, 0) + 1
         if seen[sel] > max(1, allowed.get(sel, 0)):
             raise HTTPException(
                 status_code=422,
                 detail=(
                     "Two boot rules in this profile select the same clients "
-                    "(same vendor class and architecture codes)"
+                    "(same match kind, vendor class and architecture codes)"
                 ),
             )
+
+
+def _reject_unservable(
+    next_server: str | None,
+    rows: list[ArchMatchInput],
+    stored: DHCPPXEProfile | None = None,
+) -> None:
+    """422 on a value Kea cannot be given (#6543, #6554). ``stored`` values sent
+    back unchanged pass, so an unrelated Save of an older profile still works;
+    the bundle leaves them out."""
+    if (
+        next_server is not None
+        and (stored is None or next_server != stored.next_server)
+        and not is_ipv4(next_server.strip())
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Next-server must be an IPv4 address; Kea takes nothing else, and "
+                f"'{next_server}' would never be sent to clients."
+            ),
+        )
+    kept = {m.boot_filename for m in stored.matches} if stored is not None else set()
+    for r in rows:
+        if r.boot_filename not in kept and (problem := boot_file_problem(r.boot_filename)):
+            raise HTTPException(status_code=422, detail=problem)
 
 
 # ── Endpoints ───────────────────────────────────────────────────────────────
@@ -454,6 +505,7 @@ async def create_profile(
         raise HTTPException(status_code=409, detail="A PXE profile with that name exists")
 
     _reject_duplicate_selectors(body.matches)
+    _reject_unservable(body.next_server, body.matches)
     # Construct the profile with its matches in one shot so SQLAlchemy
     # never lazy-loads ``matches`` on the just-added row (which would
     # try a sync DB read inside the async session and trip
@@ -555,8 +607,10 @@ async def update_profile(
         await refuse_if_pxe_pools_lose_class(db, prof, f"disable PXE profile '{prof.name}'")
     if matches_input is not None:
         _reject_duplicate_selectors(matches_input, list(prof.matches))
+    _reject_unservable(body.next_server, matches_input or [], prof)
 
     before = snapshot(prof, payload)
+    matches_before = _match_summary(prof)
     for k, v in payload.items():
         setattr(prof, k, v)
 
@@ -564,6 +618,11 @@ async def update_profile(
     if matches_input is not None:
         matches_changed, removed = _replace_matches(prof, matches_input)
         await _refuse_if_pool_bound(db, prof, removed, "remove that boot rule")
+    # #883 — the boot rules ride the audit row as old -> new when they changed.
+    payload_audit = dict(payload)
+    if matches_changed:
+        before["matches"] = matches_before
+        payload_audit["matches"] = _match_summary(prof)
 
     write_audit(
         db,
@@ -572,8 +631,7 @@ async def update_profile(
         resource_type="dhcp_pxe_profile",
         resource_id=str(prof.id),
         resource_display=prof.name,
-        changed_fields=changed_keys(before, payload) + (["matches"] if matches_changed else []),
-        new_value=body.model_dump(mode="json", exclude_none=True),
+        **audit_diff(before, payload_audit),
     )
     collect_wake(dhcp_group_channel(prof.group_id))
     await db.commit()

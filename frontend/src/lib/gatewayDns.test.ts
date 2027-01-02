@@ -49,9 +49,19 @@ describe("classifyIpDnsState", () => {
     );
   });
   it("normalises typed input the way the API will store it", () => {
-    for (const h of ["gateway", " gateway ", "Gateway", "GATEWAY.", "gateway."])
+    for (const h of ["gateway", " gateway ", "gateway."])
       expect(isDefaultGatewayHostnameInput(h)).toBe(true);
-    for (const h of ["gateway2", "my-gateway", "gateway.lab", "gw", "", null])
+    // #5335 — the API keeps the case as typed, and "Gateway" is published.
+    for (const h of [
+      "Gateway",
+      "GATEWAY.",
+      "gateway2",
+      "my-gateway",
+      "gateway.lab",
+      "gw",
+      "",
+      null,
+    ])
       expect(isDefaultGatewayHostnameInput(h)).toBe(false);
   });
   it("counts a stale-pending row as out of sync", () => {
@@ -75,6 +85,12 @@ describe("staleReasonText", () => {
   it("explains cname-at-label and keeps the address", () => {
     expect(staleReasonText("cname-at-label")).toMatch(/holds a CNAME/);
     expect(staleReasonKeepsAddress("cname-at-label")).toBe(true);
+  });
+  it("says an orphan address was deleted, not that it left its subnet", () => {
+    const t = staleReasonText("ip-orphan");
+    expect(t).toMatch(/was deleted \(marked as orphan\)/);
+    expect(t).not.toMatch(/managed subnet/);
+    expect(staleReasonKeepsAddress("ip-orphan")).toBe(true);
   });
   it("falls back to the code for an unknown reason", () => {
     expect(staleReasonText("brand-new")).toContain("brand-new");

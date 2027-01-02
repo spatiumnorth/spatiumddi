@@ -22,6 +22,10 @@ class KeaCtrlError(RuntimeError):
     pass
 
 
+class KeaCommandUnsupported(KeaCtrlError):
+    """The daemon does not know the command (result 2)."""
+
+
 def send_command(
     socket_path: Path,
     command: str,
@@ -40,7 +44,8 @@ def send_command(
     payload: dict[str, Any] = {"command": command}
     if arguments is not None:
         payload["arguments"] = arguments
-    data = json.dumps(payload).encode("utf-8")
+    # ``ensure_ascii=False``: Kea reads no ``\uXXXX`` above 00ff (#6543).
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(timeout)
@@ -62,7 +67,8 @@ def send_command(
         raise KeaCtrlError(f"non-JSON response from kea: {raw[:200]}") from e
     result = resp.get("result")
     if result is not None and result not in accept_results:
-        raise KeaCtrlError(
+        error = KeaCommandUnsupported if result == 2 else KeaCtrlError
+        raise error(
             f"kea command {command!r} failed: result={result} text={resp.get('text')!r}"
         )
     return resp
@@ -94,11 +100,11 @@ def config_hash_get(socket_path: Path) -> str | None:
 
 
 class KeaConfigRejected(KeaCtrlError):
-    """``kea-dhcp4 -t`` / ``kea-dhcp6 -t`` refused the config (exit 1)."""
+    """``kea-dhcp4 -T`` / ``kea-dhcp6 -T`` refused the config (exit 1)."""
 
 
 class KeaCheckUnavailable(RuntimeError):
-    """The ``-t`` preflight could not give a verdict at all.
+    """The ``-T`` preflight could not give a verdict at all.
 
     Binary missing, not executable, timed out, killed by a signal, or an
     exit code other than Kea's documented 0 / 1. Deliberately NOT a
@@ -133,12 +139,15 @@ def config_check(
 ) -> None:
     """Validate the config file Kea is about to reload, in a separate process.
 
-    Runs ``kea-dhcp4 -t <file>`` (``kea-dhcp6`` for ``daemon="dhcp6"``) —
-    the same check-only parse the ``config-test`` command does (#477), but
-    without sending anything to the running daemon. Kea 3.0.3's
+    Runs ``kea-dhcp4 -T <file>`` (``kea-dhcp6`` for ``daemon="dhcp6"``): the
+    check-only parse the ``config-test`` command does (#477), plus loading the
+    hook libraries, without sending anything to the running daemon. ``-T``
+    skips the hooks, so it passed a configuration the HA hook then refused at
+    reload, which left Kea without any (#7209). ``-T`` opens no socket, so an
+    address this host does not hold still gets past it. Kea 3.0.3's
     ``config-test`` leaves the running server's multi-threading manager in
     test mode, after which the HA hook's dedicated HTTP listener never binds
-    again (#1447, fixed upstream in Kea 3.0.4). A ``-t`` process exits and
+    again (#1447, fixed upstream in Kea 3.0.4). A ``-T`` process exits and
     takes that state with it.
 
     ``config_path`` is the file ``config-reload`` reads, so the check and
@@ -152,7 +161,7 @@ def config_check(
     log.info("kea_config_check_start", daemon=daemon, path=str(config_path))
     try:
         proc = subprocess.run(
-            [binary, "-t", str(config_path)],
+            [binary, "-T", str(config_path)],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -162,10 +171,10 @@ def config_check(
         )
     except subprocess.TimeoutExpired as e:
         log.warning("kea_config_check_timeout", daemon=daemon, timeout=timeout)
-        raise KeaCheckUnavailable(f"{binary} -t timed out after {timeout:g}s") from e
+        raise KeaCheckUnavailable(f"{binary} -T timed out after {timeout:g}s") from e
     except OSError as e:
         log.warning("kea_config_check_not_run", daemon=daemon, error=str(e))
-        raise KeaCheckUnavailable(f"{binary} -t could not run: {e}") from e
+        raise KeaCheckUnavailable(f"{binary} -T could not run: {e}") from e
 
     if proc.returncode == 0:
         log.info("kea_config_check_ok", daemon=daemon)
@@ -173,7 +182,7 @@ def config_check(
     reason = _check_reason(proc.stderr, proc.stdout)
     if proc.returncode == 1:
         log.warning("kea_config_check_rejected", daemon=daemon, reason=reason)
-        raise KeaConfigRejected(f"{binary} -t rejected the config: {reason}")
+        raise KeaConfigRejected(f"{binary} -T rejected the config: {reason}")
     log.warning(
         "kea_config_check_failed",
         daemon=daemon,
@@ -181,8 +190,27 @@ def config_check(
         reason=reason,
     )
     raise KeaCheckUnavailable(
-        f"{binary} -t exited with code {proc.returncode}: {reason}"
+        f"{binary} -T exited with code {proc.returncode}: {reason}"
     )
+
+
+def lease4_del(socket_path: Path, ip_address: str) -> bool:
+    """Delete one DHCPv4 lease by address (``lease_cmds`` hook, #1287).
+
+    Returns True when Kea deleted a lease, False when it had none at that
+    address (result 3, "empty") — already gone is the state the caller wants.
+    Raises :class:`ValueError` for a non-IPv4 address and :class:`KeaCtrlError`
+    for any other refusal.
+    """
+    import ipaddress
+
+    addr = ipaddress.ip_address(ip_address)
+    if addr.version != 4:
+        raise ValueError(f"lease4-del needs an IPv4 address, got {ip_address!r}")
+    resp = send_command(
+        socket_path, "lease4-del", {"ip-address": str(addr)}, accept_results=(0, 3)
+    )
+    return resp.get("result") == 0
 
 
 def version_get(socket_path: Path) -> str | None:

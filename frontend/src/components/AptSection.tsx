@@ -17,6 +17,8 @@ import {
   type AptValidateResponse,
   type PlatformSettings,
 } from "@/lib/api";
+import { StepUpSection } from "@/components/StepUpSection";
+import { useHostStepUp } from "@/components/useHostStepUp";
 import { SettingsRow } from "@/components/SettingsRow";
 import { Toggle } from "@/components/ui/toggle";
 import { cn } from "@/lib/utils";
@@ -91,6 +93,7 @@ export function AptSection({
   );
   const [touched, setTouched] = useState(false);
   const [saveErr, setSaveErr] = useState<string | null>(null);
+  const stepUp = useHostStepUp();
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [validation, setValidation] = useState<AptValidateResponse | null>(
     null,
@@ -145,8 +148,10 @@ export function AptSection({
           .filter(Boolean),
         apt_unattended_automatic_reboot: uuAutoReboot,
         apt_unattended_reboot_time: uuRebootTime.trim(),
+        ...stepUp.body,
       }),
     onSuccess: (updated) => {
+      stepUp.reset();
       qc.setQueryData(["settings"], updated);
       setGpgKeys(
         (updated.apt_gpg_keys || []).map((k) => ({
@@ -165,6 +170,10 @@ export function AptSection({
         })),
       );
       setSources(updated.apt_sources || []);
+      // A credential typed into a proxy URL reads back masked; sending it
+      // spelled out again would ask for the password on every later save.
+      setProxyHttp(updated.apt_proxy_http);
+      setProxyHttps(updated.apt_proxy_https);
       // #164 — re-sync the unattended policy fields from the server response
       // so backend normalisation (dropped-empty origins, stripped whitespace)
       // is reflected instead of the operator's raw textarea input.
@@ -180,7 +189,8 @@ export function AptSection({
     // formatApiError, not err.message: an AxiosError's message is only
     // "Request failed with status code 422", which hides the validator's
     // sentence naming the offending entry (#1384).
-    onError: (err: unknown) => setSaveErr(formatApiError(err)),
+    onError: (err: unknown) =>
+      setSaveErr(stepUp.asked(err) ? null : formatApiError(err)),
   });
 
   const validateMut = useMutation({
@@ -568,6 +578,7 @@ export function AptSection({
               />
               <input
                 className={cn(inputCls, "flex-1")}
+                autoComplete="new-password"
                 type="password"
                 placeholder={a.password_set ? "•••• (stored)" : "password"}
                 value={a.password}
@@ -716,6 +727,13 @@ export function AptSection({
             </p>
           ))}
         </div>
+      )}
+
+      {stepUp.needed && (
+        <StepUpSection
+          reason="This change decides what software the appliance hosts install. Confirm that it is you, then save again."
+          {...stepUp.fields}
+        />
       )}
 
       {/* ── Actions ── */}

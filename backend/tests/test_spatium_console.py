@@ -326,6 +326,37 @@ def test_health_screen_does_not_colour_a_quiet_lifetime_count(m, monkeypatch):
     assert "31m41" in hot_line
 
 
+@pytest.mark.parametrize("cols,rows", [(80, 25), (140, 40), (128, 48)])
+@pytest.mark.parametrize("events,restarted", [(0, 0), (12, 8)])
+def test_health_screen_keeps_a_failed_slot_change_on_screen(
+    m, monkeypatch, cols, rows, events, restarted
+):
+    """The page is taller than these consoles, and a terminal keeps its last
+    rows: the reason the Slot box sends the reader here for is among them."""
+    monkeypatch.setattr(m, "webui_selfcheck_status", lambda: None, raising=False)
+    monkeypatch.setattr(m, "slot_info", lambda: ("slot_b", "slot_a"))
+    monkeypatch.setattr(
+        m,
+        "slot_switch_failure",
+        lambda: {
+            "action": "set-default",
+            "slot": "slot_b",
+            "at": "2026-12-23T02:00:00Z",
+            "reason": "grubenv saved_entry is slot_a after the write, expected slot_b",
+        },
+    )
+    st = m.DashboardState({}, _FakeTail(), "/dev/tty1")
+    st.ps_rows = [_pod(f"pod-{i}", 3) for i in range(restarted)]
+    con = Console(width=cols, height=rows, file=io.StringIO(), color_system="standard")
+    m._render_health_screen(con, st, [f"event {i}" for i in range(events)], None)
+    lines = _ANSI.sub("", con.file.getvalue()).split("\n")
+    # The cursor stands on the line after the last one printed.
+    screen = "\n".join(lines[-rows:])
+    assert "Slot change failed" in screen
+    assert "Trial not committed" in screen
+    assert "grubenv saved_entry" in screen
+
+
 def _etcd_state(m, watch, failed, now):
     st = m.DashboardState({}, _FakeTail(), "/dev/tty1")
     st.etcd = {"has_leader": 1, "is_leader": 1, "proposals_failed": failed}

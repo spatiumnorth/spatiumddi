@@ -69,6 +69,7 @@ class CurrentStateArgs(BaseModel):
     ),
     args_model=CurrentStateArgs,
     category="ops",
+    tells_when_cut=True,  # the top of each kind
 )
 async def current_state(
     db: AsyncSession,
@@ -498,7 +499,7 @@ async def tls_cert_check(
         }
     try:
         info = await asyncio.to_thread(_fetch_cert_sync, args.host, args.port, timeout, connect_ip)
-    except (TimeoutError, OSError, ssl.SSLError) as exc:
+    except (TimeoutError, OSError, ssl.SSLError, UnicodeError) as exc:
         return {
             "host": args.host,
             "port": args.port,
@@ -551,6 +552,7 @@ _PERMISSION_RESOURCE_TYPES = [
     "audit_log",
     "alert",
     "conformity",
+    "handbook",
 ]
 _PERMISSION_ACTIONS = ["*", "read", "write", "admin"]
 

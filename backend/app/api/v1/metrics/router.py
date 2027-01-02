@@ -27,6 +27,9 @@ from sqlalchemy import func, select
 from app.api.deps import DB, CurrentUser
 from app.core.permissions import require_resource_permission
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
+from app.services.agents.metric_samples import counted_minute
+from app.services.ai.tools.scope import token_zone_ids
+from app.services.dns.zone_statistics import zone_statistics_series
 from app.services.feature_modules import require_module
 
 router = APIRouter()
@@ -89,6 +92,32 @@ class DNSTimeseries(BaseModel):
     points: list[DNSTimePoint]
 
 
+class DNSZonePoint(BaseModel):
+    t: datetime
+    covered_seconds: int
+    queries: int
+
+
+class DNSZoneStats(BaseModel):
+    zone_id: uuid.UUID
+    name: str
+    #: The view the zone is pinned to; null when it is served in every view.
+    view: str | None
+    queries: int
+    noerror: int
+    nxdomain: int
+    servfail: int
+    points: list[DNSZonePoint]
+
+
+class DNSZoneStatsSeries(BaseModel):
+    window: str
+    bucket_seconds: int
+    #: Zones with samples in the window; ``zones`` holds the busiest of them.
+    zone_total: int
+    zones: list[DNSZoneStats]
+
+
 class DHCPTimePoint(BaseModel):
     t: datetime
     #: Seconds of sampling this point actually covers — ``60 x`` the number
@@ -120,7 +149,7 @@ class DHCPTimePoint(BaseModel):
     receive_drop: int | None = None
     socket_drop: int | None = None
     #: #2889 — DHCPv4 requests Kea read and then evicted from its packet
-    #: queue under a burst; no Kea counter sees them. Same ``None`` rule.
+    #: queue under a burst. Same ``None`` rule.
     queue_evicted: int | None = None
 
 
@@ -184,7 +213,7 @@ async def dns_timeseries(
         func.sum(DNSMetricSample.recursion).label("recursion"),
         func.sum(DNSMetricSample.rate_dropped).label("rate_dropped"),
         func.sum(DNSMetricSample.rate_slipped).label("rate_slipped"),
-    ).where(DNSMetricSample.bucket_at >= since)
+    ).where(DNSMetricSample.bucket_at >= since, counted_minute(DNSMetricSample))
     if server_id is not None:
         stmt = stmt.where(DNSMetricSample.server_id == server_id)
     stmt = stmt.group_by(bucket_col).order_by(bucket_col)
@@ -205,6 +234,36 @@ async def dns_timeseries(
         for row in rows
     ]
     return DNSTimeseries(window=window, bucket_seconds=bucket_s, points=points)
+
+
+@router.get(
+    "/dns/zones",
+    response_model=DNSZoneStatsSeries,
+    dependencies=[
+        Depends(require_module("core.dns")),
+        Depends(require_resource_permission("dns_group")),
+    ],
+)
+async def dns_zone_statistics(
+    db: DB,
+    current_user: CurrentUser,
+    server_id: uuid.UUID | None = Query(None),
+    window: str = Query("24h"),
+    limit: int = Query(20, ge=1, le=100),
+) -> DNSZoneStatsSeries:
+    """Per-zone query counts of the zones with statistics on (#5974)."""
+    _validate_window(window)
+    bucket_s = _bucket_seconds_for(window)
+    data = await zone_statistics_series(
+        db,
+        since=_window_start(window),
+        bucket_seconds=bucket_s,
+        server_id=server_id,
+        # A zone-bound API token sees only its zone(s), as on the DNS routes.
+        zone_ids=token_zone_ids(current_user),
+        limit=limit,
+    )
+    return DNSZoneStatsSeries(window=window, bucket_seconds=bucket_s, **data)
 
 
 @router.get(
@@ -248,7 +307,7 @@ async def dhcp_timeseries(
         func.sum(DHCPMetricSample.receive_drop).label("receive_drop"),
         func.sum(DHCPMetricSample.socket_drop).label("socket_drop"),
         func.sum(DHCPMetricSample.queue_evicted).label("queue_evicted"),
-    ).where(DHCPMetricSample.bucket_at >= since)
+    ).where(DHCPMetricSample.bucket_at >= since, counted_minute(DHCPMetricSample))
     if server_id is not None:
         stmt = stmt.where(DHCPMetricSample.server_id == server_id)
     stmt = stmt.group_by(bucket_col).order_by(bucket_col)

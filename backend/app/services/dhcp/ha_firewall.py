@@ -37,13 +37,13 @@ precisely when Kea starts listening, and closes when a member leaves.
 
 from __future__ import annotations
 
-import ipaddress
 from urllib.parse import urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.address_text import parse_address
 from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
 from app.models.dhcp import DHCPServer, DHCPServerGroup
 from app.services.appliance.ownership import hostname_is_unambiguous, hostname_sql, norm_host
@@ -68,7 +68,7 @@ def _host_cidr(value: str | None) -> str | None:
     if not value:
         return None
     try:
-        addr = ipaddress.ip_address(value.strip().strip("[]"))
+        addr = parse_address(value.strip().strip("[]"))
     except ValueError:
         return None
     return f"{addr}/{128 if addr.version == 6 else 32}"

@@ -19,11 +19,16 @@ import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
 import { deletePolicyDescription } from "./devicePolicyCopy";
+import { mergeKeyed, mergeStringList } from "./dhcpOptionKeys";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { FormError } from "@/components/ui/form-error";
 
 const KEY_BASE = "dhcp-device-policies";
 const OBS_KEY = "dhcp-device-observations";
+
+// The column is a 32-bit integer, and the API refuses a number outside it.
+const PRIORITY_MIN = -2147483648;
+const PRIORITY_MAX = 2147483647;
 
 /**
  * Device Policies tab (issue #700) — fingerbank device classes compiled
@@ -113,9 +118,10 @@ export function DevicePoliciesTab({ groupId }: { groupId: string }) {
         </div>
       ) : (
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[54rem] text-sm">
+          <table className="w-full min-w-[58rem] text-sm">
             <thead>
               <tr className="border-b text-left text-xs uppercase text-muted-foreground">
+                <th className="px-3 py-2">Priority</th>
                 <th className="px-3 py-2">Name</th>
                 <th className="px-3 py-2">Device classes</th>
                 <th className="px-3 py-2">Lease</th>
@@ -125,8 +131,10 @@ export function DevicePoliciesTab({ groupId }: { groupId: string }) {
               </tr>
             </thead>
             <tbody>
+              {/* The API lists by priority, then name: the deciding order. */}
               {policies.map((p) => (
                 <tr key={p.id} className="border-b last:border-0">
+                  <td className="px-3 py-2 text-xs">{p.priority}</td>
                   <td className="px-3 py-2">
                     <div className="font-medium">{p.name}</div>
                     {p.description && (
@@ -188,7 +196,8 @@ export function DevicePoliciesTab({ groupId }: { groupId: string }) {
                     <div className="flex justify-end gap-1">
                       <button
                         type="button"
-                        title="Preview compiled match"
+                        title="Show the Kea match expression this policy compiles to, the signatures behind it and the devices it catches now. Changes nothing."
+                        aria-label="Preview compiled match"
                         onClick={() => setPreview(p)}
                         className="rounded p-1 hover:bg-muted"
                       >
@@ -263,6 +272,12 @@ type DevicePolicyModalProps = {
   onClose: () => void;
 };
 
+// Passive fingerprinting has no console switch: it is the DHCP agent's
+// environment (docs/features/DHCP.md, "Passive DHCP Fingerprinting").
+// The Helm charts and the appliance already grant NET_RAW to the Kea pod.
+const FINGERPRINT_HOWTO =
+  "It is turned on outside the console: set DHCP_FINGERPRINT_ENABLED=1 in the DHCP agent's environment (the container also needs the NET_RAW capability, which the Kea pods of the Helm charts and the appliance already have), then restart the agent. See Passive DHCP Fingerprinting in the DHCP docs.";
+
 // Edit reads the policy fresh on open and Save sends only what changed
 // (#3379): the clicked row comes from a list loaded earlier.
 export function DevicePolicyModal(props: DevicePolicyModalProps) {
@@ -294,6 +309,7 @@ function DevicePolicyForm({
   const [name, setName] = useState(policy?.name ?? "");
   const [description, setDescription] = useState(policy?.description ?? "");
   const [enabled, setEnabled] = useState(policy?.enabled ?? true);
+  const [priority, setPriority] = useState(String(policy?.priority ?? 100));
   const [selected, setSelected] = useState<string[]>(
     policy?.device_classes ?? [],
   );
@@ -309,6 +325,7 @@ function DevicePolicyForm({
   );
   const [optionsError, setOptionsError] = useState<string | null>(null);
   const [leaseError, setLeaseError] = useState<string | null>(null);
+  const [priorityError, setPriorityError] = useState<string | null>(null);
 
   const { data: obs, error: obsError } = useQuery({
     queryKey: [OBS_KEY, groupId],
@@ -331,10 +348,49 @@ function DevicePolicyForm({
   }, [obs, selected]);
 
   const mut = useMutation({
-    mutationFn: (body: Partial<DHCPDevicePolicy>) =>
-      isEdit
-        ? dhcpApi.updateDevicePolicy(policy!.id, body)
-        : dhcpApi.createDevicePolicy(groupId, body),
+    mutationFn: async (body: Partial<DHCPDevicePolicy>) => {
+      if (!isEdit) return dhcpApi.createDevicePolicy(groupId, body);
+      const diff = { ...body };
+      if (diff.options || diff.device_classes) {
+        // The API stores the options map and the class list as sent, so
+        // re-read the policy and apply only what the operator changed onto
+        // what is stored now (#5388, after #5178): an option or class
+        // another client changed while the dialog was open stays, and an
+        // option both changed refuses the Save (StaleEntriesError).
+        const stored = (await dhcpApi.listDevicePolicies(groupId)).find(
+          (p) => p.id === policy!.id,
+        );
+        // A policy deleted meanwhile is not found: send as is, and the API's
+        // own 404 is what the dialog shows.
+        if (!stored) return dhcpApi.updateDevicePolicy(policy!.id, diff);
+        const isMap = (v: unknown): v is Record<string, unknown> =>
+          typeof v === "object" && v !== null && !Array.isArray(v);
+        if (diff.options && isMap(diff.options)) {
+          const storedOpts = stored.options ?? {};
+          const merged = mergeKeyed<unknown>(
+            policy!.options ?? {},
+            diff.options,
+            storedOpts,
+          );
+          if (JSON.stringify(merged) === JSON.stringify(storedOpts))
+            delete diff.options;
+          else diff.options = merged;
+        }
+        if (diff.device_classes) {
+          const storedCls = stored.device_classes ?? [];
+          const merged = mergeStringList(
+            policy!.device_classes ?? [],
+            diff.device_classes,
+            storedCls,
+          );
+          if (JSON.stringify(merged) === JSON.stringify(storedCls))
+            delete diff.device_classes;
+          else diff.device_classes = merged;
+        }
+      }
+      if (Object.keys(diff).length === 0) return policy!;
+      return dhcpApi.updateDevicePolicy(policy!.id, diff);
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: [KEY_BASE, groupId] });
       onClose();
@@ -372,9 +428,25 @@ function DevicePolicyForm({
       lease = Number(leaseText);
     }
     setLeaseError(null);
+    // A number input reads as "" when what was typed is not a number. Refuse
+    // that and blank, rather than saving a number nobody typed (#6569).
+    const priorityText = priority.trim();
+    const priorityValue = Number(priorityText);
+    if (
+      !/^-?\d+$/.test(priorityText) ||
+      priorityValue < PRIORITY_MIN ||
+      priorityValue > PRIORITY_MAX
+    ) {
+      setPriorityError(
+        `Priority must be a whole number from ${PRIORITY_MIN} to ${PRIORITY_MAX}, e.g. 100.`,
+      );
+      return;
+    }
+    setPriorityError(null);
     const body = {
       name,
       description,
+      priority: priorityValue,
       enabled,
       device_classes: selected,
       lease_time: lease,
@@ -391,6 +463,7 @@ function DevicePolicyForm({
       {
         name: policy.name,
         description: policy.description ?? "",
+        priority: policy.priority,
         enabled: policy.enabled,
         device_classes: policy.device_classes ?? [],
         lease_time: policy.lease_time ?? null,
@@ -433,14 +506,39 @@ function DevicePolicyForm({
         </Field>
 
         <Field
+          label="Priority"
+          hint="When two policies match a device and set the same option, the lower number wins, then the name."
+        >
+          <input
+            type="number"
+            // Any step, so a decimal reaches the check in submit and gets the
+            // same message as the rest, not the browser's own.
+            step="any"
+            className={inputCls}
+            value={priority}
+            onChange={(e) => {
+              setPriority(e.target.value);
+              setPriorityError(null);
+            }}
+          />
+        </Field>
+        {priorityError && (
+          <div role="alert" className="text-xs text-destructive">
+            {priorityError}
+          </div>
+        )}
+
+        <Field
           label="Device classes"
           hint={
             obsError
               ? "Couldn't read the observed device classes, so the list below is not the network's."
               : obs && obs.total_devices === 0
                 ? override.trim()
-                  ? "No fingerprints collected yet — device classes have nothing to match until passive fingerprinting is enabled. The manual match expression below applies regardless."
-                  : "No fingerprints collected yet — enable passive fingerprinting first, or this policy will match nothing."
+                  ? "No fingerprints collected yet — device classes have nothing to match until passive fingerprinting is enabled. The manual match expression below applies regardless. " +
+                    FINGERPRINT_HOWTO
+                  : "No fingerprints collected yet — enable passive fingerprinting first, or this policy will match nothing. " +
+                    FINGERPRINT_HOWTO
                 : "Classes fingerbank has returned on this network, with device counts."
           }
         >

@@ -20,7 +20,8 @@ One write:
   always revoke their own session; only a superadmin can revoke
   someone else's.
   A row a refresh has rotated since the list was fetched is followed to
-  its live successor, which is what is revoked (#2941).
+  its live successor, which is what is revoked (#2941). When that cannot
+  be done the answer is a 409, never the 204 of an ended session.
 
 ``is_current`` marks the row the caller's own access token stands for,
 resolved through the refresh-rotation grace (#2941).
@@ -41,6 +42,7 @@ from app.api.deps import DB, CurrentUser
 from app.core.permissions import user_has_permission
 from app.core.session_idle import only_live_sessions
 from app.core.session_rotation import (
+    ChainOutcome,
     request_session_jti,
     resolve_live_session_id,
     revoke_session_chain,
@@ -173,7 +175,9 @@ async def revoke_session(
 ) -> None:
     """Force-logout a session. Owner can revoke their own; only a
     superadmin can revoke someone else's. Idempotent — already-revoked
-    rows return 204 without writing a duplicate audit row."""
+    rows return 204 without writing a duplicate audit row. A row that
+    cannot be followed to the session in use now is a 409 with an audit
+    row, and nothing is revoked."""
     session = await db.get(UserSession, session_id)
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Session not found")
@@ -188,10 +192,11 @@ async def revoke_session(
     # Follows a rotation to the live end of the chain (#2941): the row an
     # operator picked from the list may have been rotated since, and
     # revoking only it would leave its successor live, along with the
-    # rotated cookie's grace into it. None when nothing live is left.
-    revoked = await revoke_session_chain(db, session.id)
-    if revoked is None:
+    # rotated cookie's grace into it.
+    chain = await revoke_session_chain(db, session.id)
+    if chain.outcome is ChainOutcome.ENDED:
         return  # idempotent
+    revoked = chain.session
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -201,15 +206,29 @@ async def revoke_session(
             resource_type="user_session",
             resource_id=str(session.id),
             resource_display=f"{session.source_ip or '?'} ({session.auth_source})",
-            result="success",
+            result="success" if revoked is not None else "failure",
             new_value={
                 "target_user_id": str(session.user_id),
                 "is_self": is_self,
-                "revoked_session_id": str(revoked.id),
+                "revoked_session_id": str(revoked.id) if revoked is not None else None,
             },
         )
     )
     await db.commit()
+    if revoked is None:
+        logger.warning(
+            "session_revoke_chain_broken",
+            session_id=str(session.id),
+            target_user_id=str(session.user_id),
+            actor=current_user.username,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Nothing was revoked: this session could not be followed to the one "
+                "in use now. Reload the list and revoke this user's sessions shown there."
+            ),
+        )
     logger.info(
         "session_revoked",
         session_id=str(session.id),

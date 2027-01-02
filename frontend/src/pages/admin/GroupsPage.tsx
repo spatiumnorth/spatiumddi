@@ -16,8 +16,10 @@ import {
   type InternalGroup,
   type InternalGroupCreate,
   type InternalGroupUpdate,
+  tenantsApi,
 } from "@/lib/api";
 import { apiErrorStatus } from "@/lib/refusal";
+import { breakLongWords } from "@/lib/longWords";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
@@ -25,6 +27,7 @@ import { StepUpSection } from "@/components/StepUpSection";
 import { isStepUpRequired, stepUpBody } from "@/lib/stepup";
 import { TimeBoundGrantsPanel } from "./TimeBoundGrantsPanel";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
+import { useModuleOn } from "@/hooks/useModuleOn";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -166,6 +169,18 @@ function GroupForm({
   const [description, setDescription] = useState(group?.description ?? "");
   const [roleIds, setRoleIds] = useState<string[]>(group?.role_ids ?? []);
   const [userIds, setUserIds] = useState<string[]>(group?.user_ids ?? []);
+  // #4263 — binding a group to a tenant is a superadmin act, and the tenant
+  // list needs the Tenants module; anyone else is shown neither the field nor
+  // a way to unbind (the stored tenant rides along untouched).
+  const tenantsOn = useModuleOn("ipam.tenants");
+  const { isSuperadmin } = usePermissions();
+  const canBindTenant = tenantsOn && isSuperadmin;
+  const tenants = useQuery({
+    queryKey: ["tenants"],
+    queryFn: () => tenantsApi.list(),
+    enabled: canBindTenant,
+  });
+  const [tenantId, setTenantId] = useState<string>(group?.tenant_id ?? "");
   const [error, setError] = useState<string | null>(null);
   // #1412 — shown once the server says this change makes someone a
   // superadmin; the dialog cannot work that out itself.
@@ -181,6 +196,7 @@ function GroupForm({
           description,
           role_ids: roleIds,
           user_ids: userIds,
+          ...(canBindTenant && tenantId ? { tenant_id: tenantId } : {}),
         } as InternalGroupCreate);
       }
       // Only what changed; an untouched Save sends nothing (#4452).
@@ -190,8 +206,18 @@ function GroupForm({
           description: group.description,
           role_ids: group.role_ids,
           user_ids: group.user_ids,
+          tenant_id: group.tenant_id ?? null,
         },
-        { name, description, role_ids: roleIds, user_ids: userIds },
+        {
+          name,
+          description,
+          role_ids: roleIds,
+          user_ids: userIds,
+          // Not bindable by this caller: send the stored value, so no diff.
+          tenant_id: canBindTenant
+            ? tenantId || null
+            : (group.tenant_id ?? null),
+        },
       ) as InternalGroupUpdate;
       if (Object.keys(diff).length === 0 && !needsStepUp) return null;
       return groupsApi.update(group.id, {
@@ -238,6 +264,26 @@ function GroupForm({
           </Field>
         </div>
 
+        {canBindTenant && (
+          <Field
+            label="Tenant"
+            hint="Members of a group bound to a tenant work only inside that tenant's IP spaces."
+          >
+            <select
+              className={inputCls}
+              value={tenantId}
+              onChange={(e) => setTenantId(e.target.value)}
+            >
+              <option value="">— None (whole install) —</option>
+              {(tenants.data ?? []).map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+
         <div className="grid grid-cols-2 gap-4">
           <div>
             <p className="mb-1 text-xs font-medium text-muted-foreground">
@@ -273,7 +319,7 @@ function GroupForm({
 
         {needsStepUp && (
           <StepUpSection
-            reason="This change makes one or more members superadmins. Confirm it's you to save it."
+            reason="This change makes accounts superadmins: members of this group, or directory accounts that a group mapping brings into it when they sign in. Confirm it's you to save it."
             password={stepPassword}
             onPassword={setStepPassword}
             totp={stepTotp}
@@ -339,6 +385,14 @@ function DeleteModal({
       }
     },
   });
+  // #6831 — the delete also takes the sign-in mappings that point here.
+  const impact = useQuery({
+    queryKey: ["group-delete-impact", group.id],
+    queryFn: () => groupsApi.deleteImpact(group.id),
+    gcTime: 0,
+  });
+  const mappings = impact.data?.sign_in_mappings ?? [];
+  const grants = impact.data?.active_time_bound_grants ?? 0;
   return (
     <Modal title="Delete Group" onClose={onClose}>
       <div className="space-y-4">
@@ -347,6 +401,38 @@ function DeleteModal({
           ? Users will lose any permissions carried by this group's roles. This
           cannot be undone.
         </p>
+        {mappings.length > 0 && (
+          <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-700 dark:text-amber-400">
+            <p>
+              These sign-in mappings point at the group and are deleted with it.
+              People who sign in only through them will be refused at their next
+              sign-in.
+            </p>
+            <ul className="mt-1 max-h-32 list-disc overflow-y-auto pl-4">
+              {mappings.map((m) => (
+                <li
+                  key={`${m.provider_name}:${m.external_group}`}
+                  className="break-all"
+                >
+                  {m.provider_name} ({m.provider_type.toUpperCase()}):{" "}
+                  {m.external_group}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {grants > 0 && (
+          <p className="text-xs text-muted-foreground">
+            Its time-bound grants still in force ({grants}) are deleted with it.
+          </p>
+        )}
+        {impact.isError && (
+          <p className="text-xs text-amber-700 dark:text-amber-400">
+            Could not check for sign-in mappings. Any that point at the group
+            are deleted with it, and people who sign in only through them will
+            be refused.
+          </p>
+        )}
         {mutation.isError && apiErrorStatus(mutation.error) !== 404 && (
           <FormError className="text-xs text-destructive">
             {formatApiError(mutation.error)}
@@ -361,7 +447,7 @@ function DeleteModal({
           </button>
           <button
             onClick={() => mutation.mutate()}
-            disabled={mutation.isPending}
+            disabled={mutation.isPending || impact.isLoading}
             className="rounded-md bg-destructive px-3 py-1.5 text-sm text-destructive-foreground hover:bg-destructive/90 disabled:opacity-50"
           >
             {mutation.isPending ? "Deleting…" : "Delete"}
@@ -470,8 +556,20 @@ export function GroupsPage() {
                   key={group.id}
                   className="border-b last:border-0 hover:bg-muted/20"
                 >
-                  <td className="px-4 py-3 font-medium">{group.name}</td>
-                  <td className="px-4 py-3 text-muted-foreground">
+                  <td
+                    className={cn(
+                      "px-4 py-3 font-medium",
+                      breakLongWords(group.name),
+                    )}
+                  >
+                    {group.name}
+                  </td>
+                  <td
+                    className={cn(
+                      "px-4 py-3 text-muted-foreground",
+                      breakLongWords(group.description),
+                    )}
+                  >
                     {group.description || <span className="opacity-40">—</span>}
                   </td>
                   <td className="px-4 py-3">
@@ -487,7 +585,10 @@ export function GroupsPage() {
                         {(group.role_ids ?? []).map((rid) => (
                           <span
                             key={rid}
-                            className="rounded bg-primary/10 px-1.5 py-0.5 text-primary"
+                            className={cn(
+                              "rounded bg-primary/10 px-1.5 py-0.5 text-primary",
+                              breakLongWords(roleById.get(rid)?.name),
+                            )}
                           >
                             {roleById.get(rid)?.name ?? rid}
                           </span>

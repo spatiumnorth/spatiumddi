@@ -34,6 +34,7 @@ def test_auth_rbac_card_lists_every_builtin_role() -> None:
 def test_observability_card_and_docs_name_what_is_deleted() -> None:
     section = FACTORY_SECTIONS_BY_KEY["observability_logs"]
     assert "internal_error" in section.tables
+    assert "internal_error_occurrence" in section.tables  # #5067
     assert "dns_threat_mute" in section.tables
     desc = section.description.lower()
     assert "mute" in desc and "captured error" in desc

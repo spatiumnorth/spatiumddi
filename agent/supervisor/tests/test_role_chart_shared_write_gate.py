@@ -14,8 +14,9 @@ three-node rig a 3 -> 1 demote got ``dnsBind9.enabled: false``,
 and helm-controller deleted dns-bind9 and dhcp-kea on every node: DNS failed
 249 s of probes, until the seed's watchdog wrote the chart again. The same
 render ran in every other in-flight state too: a join before the runner
-reports ``ready``, a refused leave (``failed``, still a member), and a verdict
-the control plane consumed (the sidecar reads as nothing at all).
+reports ``ready``, a refused leave (``failed``, still a member, and read as one
+since #5632: test_refused_leave_stays_a_member_5632), and a verdict the control
+plane consumed (the sidecar reads as nothing at all).
 
 The contract, through ``apply_role_assignment`` against the fake kubeapi of
 ``test_role_chart_keeps_other_nodes_agents``: a member always writes; a
@@ -47,7 +48,8 @@ from .test_role_chart_keeps_other_nodes_agents import (
 )
 
 # Every join state a promoted appliance's sidecar can read that is not ``ready``.
-# ``None`` is the sidecar missing, or a ``failed`` verdict already consumed.
+# ``None`` is the sidecar missing, or a ``failed`` verdict already consumed. The
+# ``failed`` here is a failed join's: it carries no "leave refused" reason.
 NOT_READY = ("joining", "leaving", "failed", "left", None)
 
 

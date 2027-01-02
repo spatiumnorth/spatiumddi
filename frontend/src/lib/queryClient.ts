@@ -58,5 +58,11 @@ export const queryClient = new QueryClient({
       retry: shouldRetry,
       retryDelay,
     },
+    mutations: {
+      // #6920 — React Query's default ("online") holds a write made without a
+      // network and sends it when the network is back, even if its dialog was
+      // cancelled meanwhile. Send it at once and let it fail instead.
+      networkMode: "always",
+    },
   },
 });

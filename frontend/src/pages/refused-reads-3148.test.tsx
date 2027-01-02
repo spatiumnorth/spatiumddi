@@ -82,6 +82,10 @@ async function show(ui: React.ReactElement) {
       <MemoryRouter>{ui}</MemoryRouter>
     </QueryClientProvider>,
   );
+  // The permissions answer first, then the reads it allows (#6365).
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 50));
+  });
   await act(async () => {
     await new Promise((r) => setTimeout(r, 100));
   });
@@ -140,7 +144,7 @@ describe("refused reads are not shown as results (#3148)", () => {
         onClose={() => {}}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /^Stats/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Stats/ }));
     await act(async () => {
       await new Promise((r) => setTimeout(r, 100));
     });
@@ -181,7 +185,7 @@ describe("refused reads are not shown as results (#3148)", () => {
         onClose={() => {}}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /^Stats/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Stats/ }));
     await act(async () => {
       await new Promise((r) => setTimeout(r, 100));
     });

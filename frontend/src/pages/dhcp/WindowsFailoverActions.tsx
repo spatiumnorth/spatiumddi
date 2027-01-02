@@ -74,9 +74,11 @@ export function RelationshipModal({
 }) {
   const editing = !!relationship;
   const members = report.members;
-  // Windows applies a load-balance share and a hot-standby role to the server
-  // the cmdlet runs on, so an edit runs on — and shows the values of — one
-  // named side. For a create that side is the server it is created on.
+  // Windows applies a load-balance share to the server the cmdlet runs on, so
+  // an edit runs on — and shows the values of — one named side. For a create
+  // that side is the server it is created on. A hot-standby role is chosen at
+  // create and Windows keeps it: a change INTO hot standby does not take one,
+  // and the role of an existing hot-standby pair cannot be changed (#6175).
   const editSide = relationship?.sides[0];
   const currentMode = relationship?.mode as DHCPFailoverMode | undefined;
   const [name, setName] = useState(relationship?.name ?? "");
@@ -123,6 +125,9 @@ export function RelationshipModal({
     );
   });
 
+  const roleFixed = editing && currentMode === "HotStandby";
+  const switchingToStandby = editing && !roleFixed && mode === "HotStandby";
+
   const action = useFailoverAction(groupId, (r) => {
     onDone(r);
     onClose();
@@ -148,13 +153,13 @@ export function RelationshipModal({
       auto_state_transition: relationship!.auto_state_transition ?? false,
       state_switch_interval_seconds:
         relationship!.state_switch_interval_seconds,
-      server_role: editSide?.server_role ?? "Active",
       reserve_percent: editSide?.reserve_percent ?? 5,
       load_balance_percent: editSide?.load_balance_percent ?? 50,
     };
-    const perMode = ["server_role", "reserve_percent", "load_balance_percent"];
+    const perMode = ["reserve_percent", "load_balance_percent"];
     const body: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(t)) {
+      if (k === "server_role") continue;
       if (k === "shared_secret") {
         if (v) body[k] = v;
       } else if (modeChanged && perMode.includes(k)) body[k] = v;
@@ -314,18 +319,34 @@ export function RelationshipModal({
             </Field>
           ) : (
             <div className="grid grid-cols-2 gap-3">
-              <Field label={`${sideName}'s role`}>
-                <select
-                  className={inputCls}
-                  value={role}
-                  onChange={(e) =>
-                    setRole(e.target.value as "Active" | "Standby")
+              {switchingToStandby ? (
+                <p className="text-xs text-muted-foreground">
+                  Windows gives each server the role fixed when the relationship
+                  was created. To choose the roles, delete the relationship and
+                  create it again.
+                </p>
+              ) : (
+                <Field
+                  label={`${sideName}'s role`}
+                  hint={
+                    roleFixed
+                      ? "Windows cannot change it. Delete the relationship and create it again."
+                      : undefined
                   }
                 >
-                  <option value="Active">Active</option>
-                  <option value="Standby">Standby</option>
-                </select>
-              </Field>
+                  <select
+                    className={inputCls}
+                    value={role}
+                    disabled={roleFixed}
+                    onChange={(e) =>
+                      setRole(e.target.value as "Active" | "Standby")
+                    }
+                  >
+                    <option value="Active">Active</option>
+                    <option value="Standby">Standby</option>
+                  </select>
+                </Field>
+              )}
               <Field label="Reserve (%)">
                 <input
                   type="number"

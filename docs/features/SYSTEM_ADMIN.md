@@ -40,6 +40,16 @@ is operator-configurable via
 `PlatformSettings.soft_delete_purge_days` (Settings → Data Retention,
 see [§2.7](#27-audit-log-and-data-retention)).
 
+Restore, Delete-permanently and the nightly purge exclude each other
+([#7488](https://github.com/spatiumnorth/spatiumddi/issues/7488)). A Restore
+that is accepted stays. One that meets a permanent delete waits up to 20
+seconds: 404 once the row is gone, or 423 (try again) while the delete or the
+purge is still running, for instance behind a slow DNS provider. A row the
+purge has not reached yet can still be restored if it is a DNS zone; other
+expired rows wait for the run to end. A Restore of a deletion batch that
+meets the permanent delete of one of its rows is refused (409); restoring again
+brings back the rest.
+
 ### Platform Insights (`/admin/platform-insights`) — landed in `2026.04.26-1`
 
 Read-only diagnostic surface so operators can see what their
@@ -81,7 +91,16 @@ control plane is doing without standing up a separate Prometheus
   no results, and editing what a policy checks (`target_kind`,
   `target_filter`, `check_kind`, `check_args`) clears its last pass
   until it runs again. The conformity PDF reports the same set and
-  prints each policy's as-of time (#2278).
+  prints each policy's as-of time (#2278). **Latest results** on the
+  Conformity page and **Currently failing** on the Dashboard list the
+  same rows, the failures first (#6794); "Every evaluation" on the
+  Conformity page lists the history, in which a failure stays after it
+  was put right. A framework's pass rate is its passes out of what was
+  judged: pass, warn and fail. "Not applicable" is no part of it, and
+  where nothing was judged a dash stands in its place (#6796). The
+  number of "not applicable" results stands beside the rate. A check that
+  broke is counted there too: choose "Not applicable" in the list of
+  results, and its row says "check raised ...".
 - **Copilot Usage** — Operator Copilot token / cost observability.
 
 Backend at `app/api/v1/admin/postgres.py` (5 endpoints) +
@@ -286,7 +305,11 @@ Administration → Identity next to Auth Providers (#5071). It lists, uploads,
 generates CSRs for, issues from Let's Encrypt (when the `security.certificates`
 module is on), activates and deletes certificates, and is the same on Docker
 Compose, Kubernetes and the appliance. Activating a certificate as the Web UI
-certificate is appliance-only. The entry shows to anyone who can read
+certificate is appliance-only, and happens only when asked for: **Activate** on
+a stored certificate, or **Use it as this appliance's Web UI certificate**
+(off by default) when uploading, pasting a signed certificate or issuing from
+Let's Encrypt. An API call that omits `activate` on upload, import or issue
+still activates. The entry shows to anyone who can read
 `certificate_store` (or `appliance`); the module gates only the Let's Encrypt
 client inside the page. DNS server groups pick their DoT / DoH / DoQ
 certificate from this store. Appliance → Fleet → Web UI Certificate keeps a
@@ -331,13 +354,20 @@ Settings → Audit Event Forwarding; see [OBSERVABILITY.md §5.1](../OBSERVABILI
 A target is a syslog collector (UDP / TCP / TLS, RFC 5424 JSON / CEF / LEEF,
 RFC 3164 or JSON lines), a webhook (generic, Slack, Teams, Discord) or an SMTP
 relay, and several can run at once (for example a local Loki and a remote
-SIEM). Every target carries the audit log and alert events, filtered by
+SIEM). An email target with STARTTLS or SSL checks the relay's certificate and
+host name; give it a private CA in **CA Certificate** (OBSERVABILITY.md §5.1,
+including the upgrade note). Every target carries the audit log and alert events, filtered by
 minimum severity and resource type. A syslog target can additionally opt into:
 
 - the **DNS query log** (`stream_dns_query_log`), filtered by server group,
   server, response code and query type, with optional sampling;
 - the **DHCP activity log** (`stream_dhcp_activity_log`), filtered by server
   group, server and Kea message code.
+
+Each target shows its last delivery result (delivered, failing since when and
+why, not tried yet, or, for UDP syslog, cannot tell), and superadmins see a
+notice while an enabled target is failing. After an upgrade, press **Test** on
+each email target. Details: OBSERVABILITY.md §5.1, "Delivery status".
 
 Both streams are off by default. They forward the entries the DNS and DHCP
 agents already ship to the control plane, so they work the same on every
@@ -367,11 +397,14 @@ tables nothing prunes are tracked in
 [#2274](https://github.com/spatiumnorth/spatiumddi/issues/2274).
 
 **Data retention** (Settings → Application → Data Retention, #2273).
-Each window below is read by a nightly prune task, which deletes
-anything older. All are superadmin-only to change, and every change is
+Each window below is read by a prune task, which deletes anything
+older. The query / activity log window and the deleted-appliances
+window are pruned hourly (log entries at five past the hour); every
+other window is pruned once a day, between 02:45 and 04:10 UTC. All are superadmin-only to change, and every change is
 written to the audit log (`resource_type=platform_settings`,
 `resource_id=retention`) with the old and new values. Shortening a
-window deletes the older data on the next nightly run.
+window deletes the older data on the next run of its prune task (within the hour for the log and
+deleted-appliance windows, within a day for the rest).
 
 | Setting | Data | Default | Range |
 |---|---|---|---|
@@ -381,9 +414,11 @@ window deletes the older data on the next nightly run.
 | `soft_delete_purge_days` | Trash (soft-deleted IPAM / DNS / DHCP rows) | 30 days | 0–365 days (0 = never purge) |
 | `pcap_retention_days` | Finished packet captures and their `.pcap` files | 7 days | 1–90 days |
 | `appliance_revoked_retention_days` | Deleted (revoked) Fleet appliance rows | 30 days | 0–365 days (0 = keep until permanently deleted) |
+
+Terminal queue rows are aged out by the same hourly sweep on fixed windows (#1254): delivered / applied / acked `event_outbox`, `dns_record_op` and `dhcp_config_op` rows after 7 days; dead / failed ones after 30 days.
 | `e911_resolution_log_retention_days` | The E911 location-lookup trail (`e911_resolution_log`, #3514) | 90 days | 7–3650 days |
 
-`log_retention_hours` is capped at a week because the prune is a single
+`log_retention_hours` is capped at a week because the hourly prune is a single
 `DELETE`, and a longer window makes that one transaction larger;
 [#2185](https://github.com/spatiumnorth/spatiumddi/issues/2185) replaces
 it with partition drops and raises the cap. The agent ingest endpoints
@@ -402,25 +437,103 @@ Dashboard tiles showing platform-wide stats:
 - DNS query rates by server
 - Recent audit log summary (top actors, most-changed resources)
 
-Reports are on demand today: the `/reports` page (top subnets by
-utilization, owners by IP count, most-modified resources; #47), the
-auditor-facing change report `GET /api/v1/audit/export.pdf` (#48), the
-IPAM PDF export `GET /api/v1/ipam/export.pdf` (#82) and the conformity
-PDF. **There is no scheduled report delivery yet**: nothing builds a
-report on a schedule or sends one by email, webhook or object storage.
-That is tracked as a planned feature ([#4494](https://github.com/spatiumnorth/spatiumddi/issues/4494)).
+Reports are on demand in the console: the `/reports` page (top subnets by
+utilization, owners by IP count, most-modified resources, noisiest DNS
+clients; #47), the auditor-facing change report `GET /api/v1/audit/export.pdf`
+(#48), the IPAM PDF export `GET /api/v1/ipam/export.pdf` (#82) and the
+conformity PDF.
+
+**Scheduled delivery by email (#4494).** The four Top-N reports can also be
+mailed weekly or monthly. Reports → *Scheduled delivery* (or
+`/api/v1/reports/schedules`) takes a name, the report, a cadence (weekly on a
+weekday, or monthly on day 1 to 28, at an hour in UTC), the recipients, a
+format (a CSV attachment plus the table in the mail, or the table only) and
+the SMTP target to send through. There is no mail setup of its own: the host,
+credentials and sender are those of an SMTP target under Settings → Audit
+forwarding, and the recipients are the schedule's, not the target's. Nothing
+is sent until a schedule exists, and the mail goes only to the relay you
+configured ([PRIVACY.md](../PRIVACY.md)).
+
+Each run renders with the schedule owner's permissions at that moment: the
+user who last saved the schedule. The schedule needs `read` on the report's
+own resource when it is saved, and the owner must still hold it when it runs;
+a run whose owner has lost it, or was deleted, sends nothing and records
+`denied`. *Send now* sends the report at once to the same recipients and does
+not move the next run. The row shows the last run's outcome (`ok`, `failed`
+or `denied`) and its error, and every run, scheduled or manual, is an audit
+row. A beat task checks every 15 minutes and claims a due schedule atomically
+before it sends, so two beat replicas or a retry never mail twice; the price
+is at-most-once delivery, so a send that fails is not retried until the next
+occurrence (use *Send now*). Managing schedules takes the `report_schedule`
+permission ([PERMISSIONS.md](../PERMISSIONS.md)). Not included yet: PDF
+output, a per-schedule time zone (all times are UTC), and the audit summary,
+certificate and credential expiry reports, which have no Top-N endpoint to
+reuse.
 
 ### 2.9 Backup and Restore
 
 The Backup admin page (`/admin/backup`) ships four tabs: **Manual** (build-and-download / restore-from-file), **Destinations** (configured remote targets, scheduling, restore-from-destination), **Restore Drills** (scheduled proof that an archive is actually restorable), and **Factory Reset** (per-section wipe back to defaults). Everything described here is reachable from the UI; the same surface is exposed via REST under `/api/v1/backup`, `/api/v1/backup/targets`, and `/api/v1/backup/drills` so operators can drive it from automation.
 
-On Edit, an empty secret field keeps the stored secret while the destination stays where it is (it is what the console sends for a field left blank). An edit that moves the destination (host, port, server, URL or endpoint) or makes it less protected (FTPS to FTP, TLS verification or host-key checking off, a changed SCP `known_hosts`) must send the secret again, or `null` to take it away, or it is refused with a 422 naming the field. A secret is taken away by sending `null` for that field through the API, or by moving the destination to its other auth mode: setting an Azure `account_key` drops a stored `connection_string` (and the reverse), an SCP `password` drops a stored key and its passphrase (and the reverse), and `https_put` auth `none` drops the stored credential. Setting both modes of Azure or SCP in one request is refused with a 422, on Add as well as Edit, and Add with `https_put` auth `none` stores no credential. A destination saved with two modes before this rule stays editable: an edit that sets no new secret keeps what is stored, unless it moves the destination or makes it less protected (then the same 422). The audit row names any secret field an edit cleared (`config_fields_cleared`), never its value. Name (1 to 120 characters), description (500) and the other text fields hold the same bounds as Add.
+On Edit, an empty secret field keeps the stored secret while the destination stays where it is (it is what the console sends for a field left blank). An edit that moves the destination (host, port, server, URL or endpoint) or makes it less protected (FTPS to FTP, TLS verification or host-key checking off), or replaces the trusted host keys (a changed SCP or git `known_hosts`, even one that is stricter), must send the secret again, or `null` to take it away, or it is refused with a 422 naming the field. A secret is taken away by sending `null` for that field through the API, or by moving the destination to its other auth mode: setting an Azure `account_key` drops a stored `connection_string` (and the reverse), an SCP `password` drops a stored key and its passphrase (and the reverse), and `https_put` auth `none` drops the stored credential. Setting both modes of Azure or SCP in one request is refused with a 422, on Add as well as Edit, and Add with `https_put` auth `none` stores no credential. A destination saved with two modes before this rule stays editable: an edit that sets no new secret keeps what is stored, unless it moves the destination, makes it less protected or replaces the trusted host keys (then the same 422). The audit row names any secret field an edit cleared (`config_fields_cleared`), never its value. Name (1 to 120 characters), description (500) and the other text fields hold the same bounds as Add.
 
 **Factory Reset removes only what a section names.** A section never uses `TRUNCATE … CASCADE` (which would empty every table with a foreign key into the wiped one, whatever its `ON DELETE` rule — #1835). Tables nothing else references are truncated; the rest are deleted so `ON DELETE SET NULL` references are cleared and the referencing rows kept: a Tools reset leaves every IP address, DNS record and DHCP static in place. The one exception is a row that cannot exist without its parent (`ON DELETE CASCADE` — a DHCP scope without its subnet, a zone's DNSSEC keys): each section declares those, and the preview lists them as `<table> (cascade)` with the exact number of rows that go (an Integrations reset counts the records of integration-owned zones, not every record). The whole reset is one transaction, and a reset that a `RESTRICT` reference from a surviving row would break (IPAM while an integration, network device or multicast group still points at an IP space; Integrations while an operator's subnet sits under an integration-owned block) is refused with a 409 that names the referencing table and row count, and nothing is deleted.
 
+#### What asks you to confirm again
+
+These need the operator step-up as well as a superadmin: `stepup_password` (an
+account with a local password) or `stepup_totp_code` (an account without one,
+which must have enrolled two-factor). The console asks in the dialog.
+
+**Accounts that sign in through a directory or SSO** have no local password, so
+they must set up an authenticator (Account → Two-factor) before they can make
+any of these changes. Until they have, a local superadmin has to do it.
+
+| Call | How the answer is sent |
+|---|---|
+| `POST /backup/create-and-download` without `exclude_secrets` | form fields |
+| `POST /backup/restore` (check it first with `POST /backup/restore/preflight`, JSON) | form fields |
+| `POST /backup/targets/{id}/archives/restore` | JSON body |
+| `POST /backup/targets/{id}/archives/{filename}/download` and `…/latest/download` | JSON body; a `GET` is refused |
+| `POST /backup/targets` | JSON body |
+| `PATCH /backup/targets/{id}` that changes the address, path, login, secret, passphrase, passphrase hint or write-only mode, or turns the destination on | JSON body |
+| `POST /backup/pre-upgrade-snapshot/put-back` | JSON body |
+
+Turning a destination off, and changing its schedule, retention, name,
+description or restore-drill schedule, do not ask. The server compares each
+field with the stored value, so sending a setting back unchanged does not ask
+either, and one change from the list above makes the whole save ask. A
+passphrase or secret sent in the request always asks, even when it is the stored
+one (leave it out, or blank, to keep it). Note that
+a shorter retention removes older archives at the next run.
+
+An **Exclude secrets** archive, scheduled backups, **Run now**, **Test**,
+listing, manifest previews, restore drills and deleting do not ask. A refusal
+is written to the audit log.
+
+A script reads the password from a file only it can read and hands it to
+`curl` on standard input, so it is in neither the command line nor the shell
+history:
+
+```bash
+# /etc/spatium/password, mode 0600, holds the password with no newline.
+# A JSON body:
+jq -Rn '{stepup_password: input}' < /etc/spatium/password |
+  curl -sS -f -o backup.zip \
+    -H "Authorization: Bearer $SPATIUM_TOKEN" \
+    -H "Content-Type: application/json" --data-binary @- \
+    https://spatium.example/api/v1/backup/targets/$TARGET_ID/archives/latest/download
+
+# A form (a new full backup):
+curl -sS -f -o backup.zip \
+  -H "Authorization: Bearer $SPATIUM_TOKEN" \
+  -F "passphrase=</etc/spatium/passphrase" \
+  -F "stepup_password=</etc/spatium/password" \
+  https://spatium.example/api/v1/backup/create-and-download
+```
+
 #### What's in the archive
 
-A single `.zip` per backup, named `spatiumddi-backup-{hostname}-{YYYYMMDD-HHMMSS}.zip`:
+A single `.zip` per backup, named `spatiumddi-backup-{hostname}-{YYYYMMDD-HHMMSS}-{random}.zip` (an archive written for a destination also ends in an [owner tag](#which-archives-retention-deletes)):
 
 | Member | Role |
 |---|---|
@@ -443,10 +556,12 @@ An "exclude secrets" diagnostic archive blanks the leftover column along with th
 
 An "exclude secrets" archive removes every secret, not only the credentials an operator types in: the appliance CA private key, the k3s join tokens and the cluster kubeconfig, persistent pairing-code reveals, the ACME account key, and the stored digests of credentials (local password hashes, API-token, session, pairing-code and agent-token digests). Its `secrets.enc` carries no `SECRET_KEY` or `CREDENTIAL_ENCRYPTION_KEY`, only the archive metadata the passphrase check needs. Restoring one succeeds and leaves an install that regenerates what it can:
 
-- **Local sign-in.** Every local password is cleared, so sign in through an external provider or reset a password with the recipe in [Troubleshooting](../TROUBLESHOOTING.md#resetting-the-admin-password). API tokens and sessions no longer match anything; issue new tokens.
+- **Local sign-in.** Every local password is cleared, so sign in through an external provider or recover an account with the command in [Troubleshooting](../TROUBLESHOOTING.md#resetting-the-admin-password). API tokens and sessions no longer match anything; issue new tokens.
 - **Appliances.** The appliance CA is regenerated on the next approval, so appliances approved against the old one must be re-keyed. The supervisor re-reports the kubeconfig and the join token on its next heartbeat. Pairing codes cannot be claimed or revealed; create new ones.
 - **Agents** are refused on their next request and re-bootstrap from their pre-shared key.
 - **ACME.** The next certificate order mints a new account key and registers it with the CA.
+
+Some credentials are typed inside an address or a header line, which is kept in clear: a blocklist feed URL, the APT proxy and source URIs, a webhook URL, an `https_put` destination's URL and extra headers, a calendar URL, and the login or token in any other server URL. The archive masks them and keeps the host: `***` for a login or a credential-named query value, `/…` where the whole path and query go (webhook, calendar, `https_put`), and `Name: ***` for a header. A pending image download URL that carries a credential is left out. After a restore nothing is fetched from, posted to or sent through a masked blocklist, webhook, calendar, `https_put` destination or APT proxy / source: the row reports that the address was masked until you enter it again. Other server URLs come back with `***` for their login, so enter those again too. Audit rows are kept as stored, because they are hash-chained; a calendar row written before this release still holds its address.
 
 So treat an archive as the install itself. Keep it at a destination that restricts who can read it and, if the medium could leave your control, encrypts it at rest (S3 / Azure / GCS server-side encryption, an encrypted share). A removable disk on the appliance cannot be encrypted — see [Removable (USB) disks](#removable-usb-disks-on-the-appliance).
 
@@ -466,12 +581,12 @@ All eleven destination kinds register in the same driver registry; the UI's dest
 | `s3` | 1 | AWS S3 + S3-compatible (MinIO, Wasabi, Backblaze B2, Cloudflare R2, DigitalOcean Spaces) via the `endpoint_url` field |
 | `scp` | 1 | SSH password *or* PEM private key auth (`paramiko`); SFTP write/read; per-call connection lifecycle (no pooling) |
 | `azure_blob` | 1 | Azure Storage account via shared-key or full connection string |
-| `smb` | 2 | Windows / Samba shares (`smbprotocol`); NTLM auth, optional SMB3 encryption toggle |
-| `ftp` | 2 | Plain FTP / FTPS-explicit / FTPS-implicit; passive + active; `verify_tls` toggle for self-signed labs |
+| `smb` | 2 | Windows / Samba shares (`smbprotocol`); NTLM auth, optional SMB3 encryption toggle. Each operation signs in with the port, the user and the password of its own destination and closes the connection afterwards, so two destinations on one server keep to their own users, and a connection test tries the password that is saved |
+| `ftp` | 2 | Plain FTP / FTPS-explicit / FTPS-implicit; passive + active; `verify_tls` toggle for self-signed labs. With FTPS each data connection resumes the TLS session of the control connection, which vsftpd (`require_ssl_reuse`) and ProFTPD ask for unless they are told otherwise |
 | `gcs` | 2 | Google Cloud Storage; service-account JSON key (encrypted at rest) — no ADC by design |
-| `webdav` | 3 | WebDAV servers (Nextcloud, ownCloud, Apache `mod_dav`, IIS WebDAV, any RFC 4918 server) over `httpx` PUT / GET / PROPFIND / DELETE — no SDK dependency |
+| `webdav` | 3 | WebDAV servers (Nextcloud, ownCloud, Apache `mod_dav`, IIS WebDAV, any RFC 4918 server) over `httpx` PUT / GET / PROPFIND / DELETE — no SDK dependency. An upload, a delete and the archive list follow a redirect only on the same server and to the same file, so a redirect to a sign-in page is reported as a failure and not taken for a stored backup. A download may be served from anywhere, and what a redirect brings has to be an archive. Type the `https://` address yourself: with an `http://` one that the server sends on, the password and the archive cross the network in the clear first, the password goes along only from port 80 to 443, and some servers cut a large upload that they only redirect. The connection test names the address to type |
 | `nfs` | 2 | NFSv4 (default) / NFSv3 exports — a NAS (Synology / TrueNAS / QNAP) or a Linux file server. Speaks NFS in **userspace** via `libnfs`, so no kernel mount and no `CAP_SYS_ADMIN`; works identically on compose, Kubernetes and the appliance |
-| `https_put` | 3 | Any receiver that takes a `PUT` or `POST` — Artifactory / Nexus generic repositories, a presigned S3 URL, an internal receiver. **Write-only by construction**: no listing, no delete, no restore-from-destination, no drill |
+| `https_put` | 3 | Any receiver that takes a `PUT` or `POST` — Artifactory / Nexus generic repositories, a presigned S3 URL, an internal receiver. **Write-only by construction**: no listing, no delete, no restore-from-destination, no drill. Each connection test sends a file of 16 bytes under a name of its own (`spatiumddi-test-<date>-<time>-<random>.bin`), and it stays there. A rule of the receiver that keeps a number of files or versions counts it like an archive, so each test pushes one archive out: use a rule by age there, or remove the test files after a test. Look first at what goes with them, because Gitea's page removes a whole version with every archive in it |
 | `git` | 3 | A git repository you already run (Gitea, GitLab, GitHub, any server) — each run commits the archive as `<subdirectory>/<filename>` and pushes it, so the commit log is the backup history. HTTPS token **or** SSH deploy key; for SSH the host key is pinned to a `known_hosts` you supply and an unknown key is always refused. Restore-from-destination, drills and retention work. **The history only grows** — see below |
 
 **Git repository destination (#3211).** Create the repository first (private),
@@ -501,8 +616,24 @@ Three properties differ from every other destination, and the form says so:
   repository, and treat a leak of the repository as a leak of every archive pushed to it.
 * **Size limit, no LFS.** An archive over `max_archive_mb` (default 95) is refused before
   anything is pushed. GitHub rejects a file over 100 MB; Git LFS is not supported. Raise the
-  setting for a self-hosted server whose limit you control. TLS is always verified, so a
-  server with a private CA certificate must be reachable with the image's trust store.
+  setting for a self-hosted server whose limit you control.
+
+**A server with a private CA (#5701).** TLS is always verified and there is no switch to
+turn that off. For a server whose certificate your own CA signed (self-hosted Gitea or
+GitLab, for example), paste the CA's certificate into `ca_bundle` (**CA certificate
+(HTTPS, PEM)**). This needs no change to the image, so it works on the appliance too.
+
+* While `ca_bundle` is set, only its certificates are trusted for this destination, not the
+  image's trust store. Include every CA you need: during a CA rotation, the old and the new.
+* Saving accepts PEM certificates only. A private key, a certificate request or any other
+  text between the certificates is refused, as is a bundle in which no certificate is valid
+  today. A passing **Test connection** says until when the CA certificate is valid; the
+  expiry is not otherwise monitored.
+* Clear the field to go back to the system trust store. Adding, replacing or clearing it
+  asks for the token again, like a replaced `known_hosts`.
+* The certificate is public: it is shown in the clear, not stored encrypted, and is part of
+  the backup of the destination's configuration.
+* It applies to HTTPS URLs only; an SSH URL is verified by `known_hosts`.
 
 **Two export options decide whether NFS works at all.** SpatiumDDI's control
 plane runs as a non-root user with no `CAP_NET_BIND_SERVICE`, so it connects
@@ -551,7 +682,7 @@ API can wipe the backups with the same key that made them. Marking a target
 |---|---|
 | Retention sweep | Skipped entirely — retention becomes the destination's own policy |
 | `DELETE /backup/targets/{id}/archives/{filename}` | 409, naming the reason |
-| `GET .../archives/latest/download` (pull mode) | 409 — there is nothing to list |
+| `POST .../archives/latest/download` (pull mode) | 409 — there is nothing to list |
 | Connection test | A refused delete is tolerated and reported as `probe_retained` |
 | Restore drill | `cannot_drill`, and recovery readiness reports the target **unverified** — never healthy |
 
@@ -737,15 +868,22 @@ Enterprise backup tooling (Veeam, Bacula, Commvault, a cron `curl`) wants to
 
 ```bash
 # One archive, conditionally. The second run returns 304 and transfers nothing.
-curl -sS -f -o backup.zip -D headers.txt \
+# /etc/spatium/password (mode 0600) is the token owner's password.
+jq -Rn '{stepup_password: input}' < /etc/spatium/password |
+  curl -sS -f -o backup.zip -D headers.txt \
      -H "Authorization: Bearer $SPATIUM_TOKEN" \
+     -H "Content-Type: application/json" --data-binary @- \
      -H "If-None-Match: $(cat etag.txt 2>/dev/null || echo '\"none\"')" \
      https://spatium.example/api/v1/backup/targets/$TARGET_ID/archives/latest/download
 grep -i '^etag:' headers.txt | cut -d' ' -f2- > etag.txt
 ```
 
-Three things to know about this pull:
+Four things to know about this pull:
 
+* **It is a `POST` carrying the token owner's password** (or an authenticator
+  code, which a scheduled job cannot produce, so use a local account). A `GET`
+  is refused with `403` and `X-Stepup-Required: true`
+  ([what asks](#what-asks-you-to-confirm-again)).
 * **The token must be unrestricted** (no scopes), and its owner a superadmin,
   which the route requires. A `read` token is refused: reading the destination
   is outbound, which `read` never does, and no write scope covers `/backup`.
@@ -783,9 +921,39 @@ Each target carries:
 | Field | Behaviour |
 |---|---|
 | `schedule_cron` | 5-field UTC cron (`0 2 * * *` for "daily at 02:00 UTC"). Optional — leave blank for manual-only. |
-| `retention_keep_last_n` | Keep the N newest archives matching the archive-name regex. |
-| `retention_keep_days` | Drop archives whose mtime is older than N days. |
+| `retention_keep_last_n` | Keep the N newest archives [this destination made](#which-archives-retention-deletes). |
+| `retention_keep_days` | Drop archives [this destination made](#which-archives-retention-deletes) whose mtime is older than N days. |
 | `last_run_status` / `last_run_at` / `last_run_filename` / `last_run_bytes` / `last_run_duration_ms` / `last_run_error` | Surfaced inline on the target row. `last_run_status=in_progress` acts as a per-target mutex so a slow run can't double up on the next tick. |
+
+##### Which archives retention deletes
+
+A destination's retention counts and deletes only the archives that **this destination of this install** wrote. Their names end in `-own-` and 16 characters, derived from the destination, the install's `SECRET_KEY` and its database (the PostgreSQL cluster and the database in it). So two destinations, or two installs, can share a folder, bucket or repository without deleting each other's backups, and a server holding a restored copy of another's configuration leaves the original's archives alone.
+
+Every other archive is **kept**, however old:
+
+- backups written by a release before this one, including this destination's own;
+- another destination's or install's archives, a manual download you copied there, and renamed files;
+- this destination's older archives after `SECRET_KEY` is rotated, the database or its cluster is recreated (a new server, a PostgreSQL major upgrade), or the destination is deleted and created again.
+
+They no longer age out by themselves, so **check the storage after upgrading**. **Run now** says how many were left alone, and the destination's archive list marks each one "kept by retention". A write-only destination is pruned by the destination's own policy, as before.
+
+###### Deleting old backups
+
+For the backups with **no owner tag** (written before this release, or copied in by hand), the expanded archive list says how many there are and how large, and offers **Delete old backups…**. The dialog names every file before anything is deleted. Read it: these files carry nothing that says whose they are, so they may belong to another destination or another install using the same place. Only the files listed are deleted; one that appeared since stays.
+
+The button is disabled until the destination has a backup of its own there, so the clean-up can never remove the last backup: run one first. Archives tagged by another destination or install are never part of it (delete one with its own delete button if you know it is yours), and nor are safety dumps.
+
+The same is `POST /api/v1/backup/targets/{id}/archives/delete-unmarked` with `{"filenames": [...]}`, at most 100 a request. It answers `deleted`, `not_found`, `refused` or `failed` for each name, and each delete is audited. It is refused on a write-only destination, like a single delete.
+
+`pre-restore-*.zip` safety dumps in the install's own backup folder are pruned to the newest three after a restore, the untagged ones from an earlier release included. On a shared or remote destination an untagged dump is kept; each holds its install's `SECRET_KEY` under a public passphrase, so delete it there when you no longer want the rollback copy.
+
+An install still on an older release sweeps everything it finds, the new names included, so upgrade every install that writes to a shared place.
+
+One case cannot be told apart: a byte-for-byte clone of a whole machine (a copied VM), or a physical copy of the database (a base backup, a point-in-time or CloudNativePG recovery) run with the same `SECRET_KEY`, has the same key and the same database. Disable the backup destinations on the copy before it runs.
+
+The database cluster is read with `pg_control_system()`, which PostgreSQL lets every role execute by default. If it cannot be read, nothing is deleted: new archives are written without an owner tag and the destination's last-run line says retention could not run.
+
+`latest/download` and the restore drill take the newest archive this destination made, and the newest of the place only when it has made none there.
 
 Both must be at least 1 (0 is rejected), and retention never deletes the newest archive or the one a run has just written, whatever the setting; a stored 0 from an older release behaves as 1. A retention failure after a successful write leaves the run `success` and shows the problem on the target's last-run error line. Set exactly one of `retention_keep_last_n` / `retention_keep_days`, or neither for no auto-prune. A single Celery beat task (every 60 s) walks all enabled targets, checks each one against its `next_run_at`, and dispatches a one-off backup task per target that's due.
 
@@ -803,7 +971,7 @@ A failed run also writes a `backup_target_run_failed` audit row, which audit for
 | Test a configured target's connection | `POST /backup/targets/{id}/test` |
 | List archives at a configured target | `GET /backup/targets/{id}/archives` |
 | Restore from any archive at a target | `POST /backup/targets/{id}/archives/restore` |
-| Download an archive from a target through the proxy | `GET /backup/targets/{id}/archives/{filename}/download` |
+| Download an archive from a target through the proxy | `POST /backup/targets/{id}/archives/{filename}/download` |
 
 The proxy-download endpoint streams `driver.download(filename)` straight back to the operator's browser, so SCP / S3 / Azure / SMB / FTP / GCS / WebDAV archives can be pulled to a laptop without giving the operator the destination credentials.
 
@@ -812,15 +980,17 @@ The proxy-download endpoint streams `driver.download(filename)` straight back to
 Same code path is hit whether the archive comes from an upload or a destination download.
 
 1. **Pre-flight.** Validates archive shape, manifest `format_version` (1 or 2 currently), passphrase. The passphrase verify happens **before** any destructive step so a wrong passphrase is rejected up front.
-2. **Pre-restore safety dump.** The current state of the database is snapshotted to `/var/lib/spatiumddi/backups/pre-restore-{ts}.zip` (passphrase `pre-restore-safety`). If the apply fails for any reason, the operator can roll back from this dump. Only the newest three safety dumps are kept in that directory; older ones are deleted when a new one is written, because each carries the install's `SECRET_KEY` under that public passphrase.
+2. **Pre-restore safety dump.** The current state of the database is snapshotted to `/var/lib/spatiumddi/backups/pre-restore-{ts}.zip` (passphrase `pre-restore-safety`). If the apply fails for any reason, the operator can roll back from this dump. Only the newest three safety dumps are kept in that directory (another install's tagged ones on a shared volume are not counted); older ones are deleted when a new one is written, because each carries the install's `SECRET_KEY` under that public passphrase.
 3. **Connection pool teardown.** SQLAlchemy's engine is disposed and `pg_terminate_backend` kicks every other connection so the replay's drops don't deadlock against the worker / beat / agents.
 4. **Data replay.**
-   - Full restore: the schema is **cleared, then the archive replayed, in one transaction** (#1363). `psql --single-transaction --set=ON_ERROR_STOP=1` reads one script on stdin: first a block that drops every table, view, sequence, standalone type and routine in `public` (extension members excepted), then the archive's SQL. For a Phase 2+ archive (`dump_format: custom`) that SQL is `pg_restore --no-owner --no-acl --file=-`'s output, streamed rather than staged on disk. For a Phase 1 archive (plain SQL) it is the dump itself. If `pg_restore` fails part way, psql is killed before it reaches end of input, so it never commits. A replay counts as complete only when psql acknowledges the end of the script: a per-run token is `\echo`-ed after the archive's last statement, so a psql that left early with exit 0 is reported as a partial restore, not a success. Any failure before psql is given end of input (a bad statement, a `pg_restore` error, a timeout) rolls back and leaves the database exactly as it was. The one exception is a timeout after end of input, while psql may be committing. It is reported as an unknown outcome, not as a rollback, so check the database (or restore the pre-restore safety dump) before relying on it.
+   - Full restore: the schema is **cleared, then the archive replayed, in one transaction** (#1363). `psql --set=ON_ERROR_STOP=1` reads one script on stdin, between a `BEGIN` and a `COMMIT`: first a block that drops every table, view, sequence, standalone type and routine in `public` (extension members excepted), then the archive's SQL. For a Phase 2+ archive (`dump_format: custom`) that SQL is `pg_restore --no-owner --no-acl --file=-`'s output, streamed rather than staged on disk. For a Phase 1 archive (plain SQL) it is the dump itself. If `pg_restore` fails part way, psql is never given the `COMMIT`. A replay counts as complete only when psql acknowledges the end of the script: a per-run token is `\echo`-ed after the `COMMIT`, so a psql that left early with exit 0 is reported as a partial restore, not a success. Any failure before psql is given end of input (a bad statement, a `pg_restore` error, a timeout) rolls back and leaves the database exactly as it was, unless the archive's own SQL had already ended the transaction (see **Restore only archives you trust** below). After a timeout psql has been killed, so the answer says the state is not known rather than that nothing was applied, or that the archive was applied where the database says the transaction was committed.
+
+     The end of a failed replay is also asked of the database. The transaction's id (`pg_current_xact_id()`) is noted before the archive's first statement, and once psql is gone a new connection asks `pg_xact_status()` for it. A committed transaction is never reported as "nothing was applied", and an end that cannot be asked counts as not known. When psql did not stop by itself (a time limit, a lost connection, a killed process), its server session is ended first, so that the running statement does not go on holding every table (#7475).
 
      The clearing is what makes an archive **older than this install** restorable. The replay used to be `pg_restore --clean --if-exists`, and `--clean` drops only the objects the archive contains. Every table a later migration had added survived with its constraints. An archive from before `dns_agent_bundle` (every 2026.09.04-1 archive) then failed with a 400: `--clean` could not drop `dns_server_pkey` while `dns_agent_bundle_server_id_fkey` depended on it. A surviving table with no such dependency failed later instead, stopping the upgrade below on "already exists". Backups dump the whole database with no exclusions, so clearing loses nothing the archive does not recreate.
    - Selective restore (operator ticked specific sections) → `TRUNCATE … RESTART IDENTITY CASCADE` followed by `pg_restore --data-only --table=…`, over the **FK-cascade closure** of the selected sections' tables rather than the selection alone. `platform_internal` (alembic_version + oui_vendor) always rides along.
 
-     The emptying and the load run in **one transaction**, through the same streamed `psql --single-transaction` replay the full restore uses (#1693): `pg_restore --data-only --file=-` writes the closure's rows as a script, and psql runs it between a prelude and a postlude. Any failure rolls the emptying back with it and leaves the database as it was. They used to be two transactions, and the TRUNCATE committed first, so a load that failed left every table in the closure empty, `alembic_version` among them, which leaves the api not ready and the restore page out of reach.
+     The emptying and the load run in **one transaction**, through the same streamed `psql` replay the full restore uses (#1693): `pg_restore --data-only --file=-` writes the closure's rows as a script, and psql runs it between a prelude and a postlude. Any failure rolls the emptying back with it and leaves the database as it was. They used to be two transactions, and the TRUNCATE committed first, so a load that failed left every table in the closure empty, `alembic_version` among them, which leaves the api not ready and the restore page out of reach.
 
      It needs **no superuser**. The load used `--disable-triggers`, which emits `ALTER TABLE … DISABLE TRIGGER ALL`, and PostgreSQL refuses that to a non-superuser on any table with a foreign key. An appliance connects as the app role, which owns the tables but is not a superuser, so every selective restore there failed. Instead, the prelude drops the closure's foreign keys after the TRUNCATE, and the postlude adds them back from their own catalog definitions, which only ownership requires. No load order would do without that, since `ip_address` / `dns_record` / `nmap_scan` and `asn` / `provider` reference each other. Adding a key back checks every row it covers, which the disabled triggers never did: an archive whose rows point at something deleted since the backup, outside the restored sections, is **refused** with the constraint named, and nothing changes. Restore the missing section too, or do a full restore.
 
@@ -828,11 +998,14 @@ Same code path is hit whether the archive comes from an upload or a destination 
 
      Before anything is emptied, the prelude works the closure out again from the database's own foreign keys, and refuses the restore if the `CASCADE` would reach a table outside it (a key a migration created and no model declares). That table would otherwise be emptied and never reloaded.
 
+     A sequence that is set inside a transaction stays set when the transaction rolls back. So after a selective restore that failed, every sequence a table owns is set past the largest value its column holds, in a transaction of its own.
+
      The emptying holds its locks until the load commits, so a selective restore takes every table's lock up front, as the full restore does (#1648).
 
      The closure matters because `CASCADE` empties every table holding a foreign key into a truncated one, transitively — catalogued or not, ticked or not. Restoring only the ticked tables therefore *deleted* the difference: measured against the shipped catalog, selecting `auth` cascaded into 130 tables and refilled 11 (#781). `cascade_closure()` in `app/services/backup/sections.py` derives that reach from mapped metadata (the FK graph is what Postgres actually walks; a hand-maintained copy is one migration away from being wrong), and everything it reaches is restored from the same archive so the operation ends consistent. This is deliberately *wider* than what the operator ticked — the alternative was never "narrower", it was "emptied". The response's `cascade_widened_tables` lists exactly which tables were pulled in, and a warning repeats it in prose.
 
      Worth knowing for anyone revisiting this: classifying the unclassified tables — the fix originally sketched on #781 — would **not** have solved it, because `CASCADE` reaches them regardless of whether a section claims them. Classification only decides what an operator can *tick*.
+   The same transaction **drops the archive's one-time host requests** (#6151, `services/backup/host_intents.py`): a pending appliance OS upgrade, Boot once / set default, reboot, "clear failed upgrade" or etcd snapshot restore, and it marks a rolling upgrade held as `running` aborted. An archive records what was, not what to do now: without this, the pre-upgrade snapshot's put-back started the upgrade again. A selective restore does it only for the tables it reloads. The restore's `warnings` name what was dropped; if the drop fails, the restore still completes and the warning says so. **Control-plane cluster membership is not taken from the archive** (#6256): an appliance the install already has keeps its current role and any change under way; an appliance only the archive has loses its pending promote / demote / eviction, and its role too when the install has a formed cluster. With no cluster to compare with, the archive's members are then checked against the Kubernetes nodes of the cluster restored onto: one with no node there loses its role and is removed from the cluster as after a demote (its row is kept and named in `warnings`), and the appliance running the control plane is recorded as the seed when none is left (#6269, #6270). Supervisor heartbeats are answered 503 while the restore lock is held. The appliance guide has the detail.
 5. **Alembic upgrade-on-restore.** If the archive's `schema_version` is older than this install's expected head, `alembic upgrade head` runs against the freshly-restored database. Same head → no-op. An archive whose head is **not in this install's chain** — i.e. taken on a newer build — is **refused up front, before any data is replayed**, so a database this build cannot migrate is never written (#781); the operator is told to upgrade SpatiumDDI here first.
 
    That refusal is overridable with `allow_newer_schema=true`. It exists for the A/B-rollback case: an operator who rolled back *because* the newer build broke would otherwise be told to upgrade into the build they just escaped. The override also covers a subtler trap — `_is_ancestor` returns False on **any** exception, so a forked, squashed or renamed revision is indistinguishable from a genuinely newer one. It is superadmin-only (like every restore), recorded on the audit row, and the response leads with a warning that `alembic_version` may now be ahead of the running code: an api pod that starts or restarts on it stays unready, and one already serving keeps serving only while every table and column the build uses is still in the database (#2777). The head is taken from the manifest, falling back to the copy inside `secrets.enc`, so an archive that never recorded one in its manifest is still checked. The restore returns a `migration` block with `state` (`up_to_date` / `upgraded` / `auto_recovered` / `incompatible_newer` / `unknown` / `failed`), `source_head`, `local_head`, `migrations_applied`.
@@ -857,10 +1030,51 @@ Same code path is hit whether the archive comes from an upload or a destination 
    The two guards work differently because the two conventions do. `tests/test_rewrap_coverage.py` diffs `ENCRYPTED_COLUMNS` against the mapped metadata, which finds every `LargeBinary` column. That is structurally blind to the second convention — Fernet ciphertext stored as a *string* inside JSONB, which is neither `LargeBinary` nor named `*_encrypted` — so `tests/test_rewrap_jsonb.py` diffs `JSONB_ENCRYPTED_FIELDS` against the source instead: every `encrypt_str(...).decode(...)` call site in the app must be registered, that idiom being exactly the act of embedding ciphertext in a JSON-friendly field.
    A rewrap that dies part-way through is reported as such. Each column commits on its own, so an abort leaves the credential store genuinely half-migrated — some columns under the destination key, the rest under the source key. The walk absorbs its own failure and returns the accumulated counters with `aborted=true` plus how far it got, and raises an operator-facing warning. Previously the caller discarded those counters and substituted an empty result, so the audit row claimed `rewrapped_rows=0` on a half-migrated database — the one reading that makes an operator conclude nothing happened (#781).
 7. **Audit row.** Inserts a `backup_restored` row into the `audit_log` table on a fresh session — this row sits in the *restored* database (the trail of evidence survives the wipe), and carries the manifest, pre-restore safety path, migration counters, rewrap counters (including `aborted`), the selected sections, `cascade_widened_tables`, and whether `allow_newer_schema` was used.
+8. **The DNS servers write their zones** (#7319). The data replay has settled what that needs, in the same transaction. Each agent does it when it next asks for its configuration: see [DNS servers after a restore](#dns-servers-after-a-restore).
+
+##### Pre-restore safety dump
+
+A restore that failed and may have changed something ends its message with the path of the safety dump taken before **that** restore; the `backup_restore_failed` audit row holds it as `pre_restore_safety_path`. After such a failure the *Last restore* card on the Backup page is red and shows the reason and that path, also after you had to sign in again.
+
+To restore it, add a destination of the kind **Local volume** on `/var/lib/spatiumddi/backups` (Administration → Backup → Destinations), open its archives, and restore the file with the passphrase `pre-restore-safety`. Delete the destination afterwards if you do not want it to keep its own schedule.
 
 The restore endpoint is superadmin-only. Operators must type the literal phrase `RESTORE-FROM-BACKUP` server-side to confirm, so accidental drag-and-drops don't nuke the install. Selective restore is opt-in via the section checklist on the restore modal.
 
-A restore replaces the auth tables, so it revokes every session: the browser that applied it is signed out and the `POST /backup/restore` response (duration, pre-restore safety dump path, warnings) usually never reaches it. The restore's audit row (`backup_restored`, written after the replay) stores the same outcome, and `GET /backup/restore/last` (superadmin) returns it, with `performed_at` / `performed_by`, or `null` (200) when none is recorded. The sign-in page says a restore was applied, and **Administration → Backup** shows it as a *Last restore* card after you sign in again. The audit row holds the names of the archive's secret keys, never their values.
+**Restore only archives you trust.** A restore replaces the database with what the archive holds: its schema, its rows, its users, and any function or trigger in it. The passphrase shows that the archive's `secrets.enc` was written with that passphrase; it says nothing about the rest of the file.
+
+A plain-format dump is replayed in `psql`'s restricted mode, so a backslash command in it (other than the `\restrict` pair `pg_dump` writes) stops the restore, and the answer says the archive holds commands a SpatiumDDI backup never has. That covers `psql`'s own commands only. The dump's SQL still runs with all the rights of the database role SpatiumDDI connects as:
+
+- A superuser role (the default on Docker Compose and with the Helm chart's own PostgreSQL) can run programs on the database server from SQL.
+- A role with `CREATEROLE` (CloudNativePG and the appliance) can create other database logins.
+- Any role can leave behind rows, accounts, functions and triggers that act later, including ones that defeat the checks the restore runs after the dump.
+- The SQL can end the restore's transaction itself, so that part of it stays even though the rest fails. This cannot be prevented; it is detected, and the answer says part of the archive may have been applied. Restore the pre-restore safety dump if you see that. Output from the replay that is not short lines of text is treated the same way, because it could hide the sign. A restore says "nothing was applied" only when no such sign was seen, `psql` stopped by itself and the database says the transaction was not committed; if `psql` was killed or lost its connection, the answer and the audit log say that the archive was applied where the transaction was committed, and otherwise that the state is not known, and to check the data against the safety dump.
+
+A restore that fails or is refused after the archive was uploaded or fetched is recorded in the audit log as `backup_restore_failed`, with who asked, the destination, the archive's name, size and SHA-256, the reason, and the safety dump's path if one was written. If the row cannot be written at once, it is tried again for a few minutes.
+
+A restore replaces the auth tables, so it revokes every session: the browser that applied it is signed out and the `POST /backup/restore` response (duration, pre-restore safety dump path, warnings) usually never reaches it. The restore's audit row (`backup_restored`, written after the replay) stores the same outcome, and `GET /backup/restore/last` (superadmin) returns it, with `performed_at` / `performed_by`, or `null` (200) when none is recorded. A restore that failed after its safety dump was written is returned the same way, with `success: false` and the reason as `note`. The sign-in page says a restore signed you out, and **Administration → Backup** shows it as a *Last restore* card after you sign in again. The audit row holds the names of the archive's secret keys, never their values.
+
+**A restore does not shut you out (#7376).** `platform_settings` carries the Web UI and SSH source restrictions, which every appliance applies at its next heartbeat. When one of the archive's would not include the address you are restoring from, and the install's current one does, it is not applied: the install keeps its own, and the restore's `warnings` name both lists. To apply the archive's list, set it afterwards under Appliance → Firewall (Web UI) or Appliance → Fleet → Services → SSH, which check your address first. The restore dialogs say so beforehand, from the manifest preview's `access_warnings`. A restore onto another machine is treated the same way, so a restriction can be missing there until you set it. The check judges one address, the one the restore request came from; it cannot know where you SSH from. Restore drills write a scratch database and touch neither list.
+
+#### DNS servers after a restore
+
+The DNS servers go back to the restored records by themselves (#7319, `services/backup/dns_servers.py`). A record that was added, changed or deleted in SpatiumDDI since the backup is served again as it was when the backup was made. A selective restore does the same when it reloads zones or records. What the clients of a zone wrote there themselves since the backup is not taken back (see below).
+
+**A server with an agent** (BIND9, PowerDNS, Technitium) writes all its zones once from the restored database, when its agent next asks for its configuration. A server that was turned off or out of reach does so when it is back.
+
+- **Serials.** Each zone gets a later serial than the last one it was served at, so a secondary follows it. SpatiumDDI cannot know that serial for a zone that was deleted since the backup, for a zone that clients update themselves, and after a restore on another install. There it goes 100,000 further.
+- **Sync state.** A server counts as *not reported* until it says that it serves the restored zone, and the zone does not read as synced before that. Until then **Sync with server** refuses the zone, because it would copy the records from before the restore back into SpatiumDDI.
+- **Records that clients wrote themselves** (dynamic updates). What a client wrote since the backup stays: a name that it registered, or its new address. A name that a client took away since the backup stays away too, if one of the servers that had reported the zone when the backup was made has reported it since. Only a change to such a record that somebody made in SpatiumDDI is undone: an edit, another name, or a move to the trash. A record that was deleted for good there stays deleted until its client registers it again.
+- **A name that a client took away can be back.** SpatiumDDI only knows that a client did it while the same server goes on reporting the same zone. If the servers were replaced since the backup, if the zone was deleted (and perhaps made again), or if a backup was restored here since (also this one), all names that clients had at the time of the backup are back, next to what they wrote since. Delete those that no client uses any more.
+- **Views that changed since the backup.** What a client wrote since stays in its view, if the restored zone is served there. If the restored zone is in one view at most, it is served there. A name that a client registered since in a view that the backup does not have is missing where the restored zone is in several others, until the client registers it again. A name that is new since views were removed is answered in every view.
+- **A new installation** gets the clients' records of the backup, also when an older backup was tried on it first.
+
+**A server without an agent** (a hosted provider, Windows DNS, a Technitium server used through its API) is sent nothing. A restore must not delete at a provider what nobody asked it to delete there. The answer of the restore names these servers. They go on serving the records from before it, so do this for each of their zones, in this order:
+
+1. Open the **Drift** tab of the zone. It compares the server with SpatiumDDI.
+2. Delete at the server what the zone should not have.
+3. Use **Data → Sync with server**, which adds what is missing there. A zone that was deleted at the server since the backup has to be made there again first.
+
+Sync with server only adds, on both sides. Used first, it brings what was added since the backup back into SpatiumDDI. The scheduled sync (**Settings → Zone ↔ Server Reconciliation**) does the same by itself. After a restore it waits one full interval; turn it off until you are done. A change that waited for such a server when the backup was made is not sent any more, unless it still waits at the time of the restore.
 
 #### Confirmation phrase + selective restore
 
@@ -895,14 +1109,14 @@ Same-install restores return `{"same_install": true, ...counters all zero}`. The
 | DNS query log / DHCP activity log | Short-lived diagnostic data. Sectioned as `logs` (volatile). |
 | nmap scan history | Often huge, regenerable. Sectioned as `nmap_history` (volatile). |
 | Metric samples | Volatile, short retention. Sectioned as `metrics` (volatile). |
-| Agent ingest receipts (#1077) | Replay-dedupe state for spooled agent pushes, 35-day retention. Sectioned as `agent_ingest_receipts` (volatile). Restoring receipts without the rows they vouch for would make a replay of those batches read as duplicates, so an empty table is the safe post-restore state. |
+| Agent ingest receipts (#1077) | Replay-dedupe state for spooled agent pushes. The receipts of query-log and DHCP activity-log batches are kept for the log retention (at least 24 h) plus 2 days, the others for 35 days. Sectioned as `agent_ingest_receipts` (volatile). Restoring receipts without the rows they vouch for would make a replay of those batches read as duplicates, so an empty table is the safe post-restore state. |
 | Uploaded asset directory | Phase 2 polish — uploaded files (custom-field attachments, future logo overrides) aren't a separately-tracked path yet. |
 
 #### Restore drills (issue #702)
 
 A backup you have never restored is a hypothesis. The **Restore Drills** tab turns it into a fact: on its own schedule, SpatiumDDI downloads a target's newest archive, replays it into a throwaway database, runs a fixed assertion set against the result, and drops the throwaway database again.
 
-**The live database is never written to.** The scratch database name is generated from a fixed `spatiumddi_drill_` prefix plus random hex — never from operator input — and is checked against the live database name before anything runs. The drill deliberately does not reuse the operator-facing restore path, which takes a safety dump and disposes the live connection pool; those behaviours are right for a real restore and wrong for an unattended background check.
+**The live database is never written to.** The scratch database name is generated from a fixed `spatiumddi_drill_` prefix plus the creation time and random hex — never from operator input — and is checked against the live database name before anything runs. Each drill also gets a database account of its own, under the same name, which owns the scratch database and nothing else: the replay and the checks log in as it, so nothing in an archive's dump runs with the application's rights. Once they are connected, and before the replay reads anything from the archive, the account is set to `NOLOGIN`, so no further session can be opened as it. The account and the database are dropped together. A plain-format dump is replayed in `psql`'s restricted mode, so a backslash command in it fails the drill. The drill deliberately does not reuse the operator-facing restore path, which takes a safety dump and disposes the live connection pool; those behaviours are right for a real restore and wrong for an unattended background check.
 
 | Check | What a failure means |
 |---|---|
@@ -916,18 +1130,26 @@ A backup you have never restored is a hypothesis. The **Restore Drills** tab tur
 
 #### Requirements and costs
 
-Two things a drill needs that a backup doesn't, both checked up front so a drill that can't run says so plainly instead of failing obscurely (and both report as `error`, not `failed` — see below):
+Two things a drill needs that a backup doesn't, both checked up front so a drill that can't run says so plainly instead of failing obscurely:
 
-- **`CREATEDB` on the database role.** The scratch database has to be created. On Kubernetes and appliance installs the umbrella chart grants this via CloudNativePG's `managed.roles` (`postgresql.cnpg.appRoleCreateDb`, default `true`), which reconciles onto existing clusters as well as new ones — the role CNPG's `initdb` creates has no `CREATEDB` and superuser access is switched off, so without the grant drills cannot run at all. On docker-compose the default `POSTGRES_USER` is a superuser and nothing is needed; if you run SpatiumDDI as a restricted role, grant it with `ALTER ROLE <user> CREATEDB;`.
+- **The right to make the drill's account and database.** The role SpatiumDDI connects as must be a superuser, or hold `CREATEDB` and `CREATEROLE` on PostgreSQL 16 or later.
+  - **Docker Compose and the Helm chart's own PostgreSQL:** the default role is a superuser. Nothing to do.
+  - **CloudNativePG (Helm chart and appliance):** the chart grants both through `managed.roles` (`postgresql.cnpg.appRoleCreateDb`, default `true`), on existing clusters too. The operator applies it shortly after an upgrade; a drill that runs before that reports why, and the next one runs.
+  - **An external PostgreSQL, or a restricted role:** as a database superuser, run `ALTER ROLE <user> CREATEDB CREATEROLE;`. Before PostgreSQL 16 the role has to be a superuser.
+  - **A pooler or `pg_hba.conf` that admits named users only:** the drill's account has a new name each time and has to be able to log in.
+
+  Where this does not hold, the drill does not run at all: it is recorded as `cannot_drill` with the reason and the remedy, and recovery readiness reports the target **unverified** until a drill has run.
 - **Room for a second copy of the database.** The scratch database lands on the *same* Postgres instance, so a drill temporarily doubles the space the database occupies. Postgres offers no portable way to query the free space on its own data volume, so the risk is bounded from the other side: a drill refuses to run when the live database exceeds **20 GiB**. Raise `SPATIUM_DRILL_MAX_DB_BYTES` (bytes; `0` disables the guard) once you have confirmed the volume has room. Sizing this wrong is the one way a read-only verification job can cause a real outage — on the appliance's default 8Gi volume, a 6 GB install would fill it.
 
-Scratch databases are dropped when the drill finishes, whatever the verdict. If a worker is killed outright — pod eviction, OOM, node drain — the drop never runs, so the drill sweep also reaps any `spatiumddi_drill_*` database with no active connections on its next tick.
+A drill whose worker was killed leaves its history row `running`. Once the row is older than a drill can legitimately take (85 minutes) and nothing holds the row's liveness lock, which a running drill keeps for its whole life, the drill sweep (or **Run now** on that destination) stamps it `error` with the reason, writes an audit entry and releases the destination's claim (#6039). This covers disabled and unscheduled destinations too. It is an `error`, so it says nothing about the archive and opens no alert.
 
-**`failed` and `error` mean different things.** `failed` is a verdict about the archive — a real finding. `error` means the drill could not run at all (destination unreachable, missing `CREATEDB`, database over the size ceiling) and says nothing about the backup. Only `failed` opens the `restore_drill_failed` alert; an `error` leaves whatever the previous verdict was standing, which is the honest reading — you know no more than you did before.
+Scratch databases are dropped when the drill finishes, whatever the verdict. If a worker is killed outright — pod eviction, OOM, node drain — the drop never runs, so the drill sweep also reaps any `spatiumddi_drill_*` database with no active connections, and the drill accounts, on its next tick, once they are more than five minutes old (a drill's database is left alone while it is being set up). A statement the killed drill left running keeps its database in use; after the 30-minute replay limit the sweep ends it and drops both.
+
+**`failed` and `error` mean different things.** `failed` is a verdict about the archive — a real finding. `error` means the drill could not run at all (destination unreachable, database over the size ceiling) and says nothing about the backup. Only `failed` opens the `restore_drill_failed` alert; an `error` leaves whatever the previous verdict was standing, which is the honest reading — you know no more than you did before.
 
 Drills carry their own cron (`drill_enabled` / `drill_cron` on the backup target), separate from the backup schedule, because replaying a full dump costs far more than taking a backup. Weekly drills against nightly backups is the expected shape. The `restore_drill_failed` alert keys on the **target**, so a target failing every night holds one open event rather than opening a new one per drill, and auto-resolves when the target's next drill passes. It only considers enabled targets with drills scheduled — turning drills (or the target) off resolves an open event on the next tick, which is also the operator's way out if an ad-hoc drill against an unscheduled target ever fires one.
 
-Two Operator Copilot tools cover the surface: `find_restore_drills` (history, filterable by verdict) and `get_restore_drill_readiness` (the per-target rollup answering "can I restore this install right now, and how do I know?"), the latter sharing its computation with the `Restore Drills` tab and `GET /api/v1/backup/drills/readiness` so the UI and the assistant cannot disagree. A target that has never passed a drill reports as *unverified* rather than healthy — an untested backup is an unknown, not a pass — while a target whose most recent drill merely errored keeps its previous verdict, since an error disproves nothing.
+Two Operator Copilot tools cover the surface: `find_restore_drills` (history, filterable by verdict) and `get_restore_drill_readiness` (the per-target rollup answering "can I restore this install right now, and how do I know?"), the latter sharing its computation with the `Restore Drills` tab and `GET /api/v1/backup/drills/readiness` so the UI and the assistant cannot disagree. A target that cannot be drilled (write-only, or no drill account can be made) reports as *unverified* with the reason, whatever it passed before. A target that has never passed a drill reports as *unverified* rather than healthy — an untested backup is an unknown, not a pass — while a target whose most recent drill merely errored keeps its previous verdict, since an error disproves nothing.
 
 ---
 
@@ -982,6 +1204,10 @@ NotificationRule
   cooldown_minutes: int   -- don't re-notify for same event within N minutes
   is_enabled: bool
 ```
+
+### Appliance certificate alerts
+
+The `k3s_api_cert_expiring` rule ("k3s certificate expiring", warning, 30 days, enabled) is created by the migration that added automatic k3s certificate renewal (#5368), only when no rule of that type exists; a deleted rule stays deleted. The appliance supervisor renews a k3s certificate automatically from 60 days out, one node at a time (see [Appliance → k3s certificate renewal](../deployment/APPLIANCE.md#k3s-certificate-renewal-5368)), so this alert means the renewal did not happen, and its message names the last failure the node reported. Supervisor mTLS certificates renew on the heartbeat inside 30 days and are covered by `secret_expiring`.
 
 ### Email Configuration
 
@@ -1661,6 +1887,12 @@ sizes), `errors/internal-errors.json` (#123), `alerts/events.json`,
 flags), `agents/servers.json`, `system/` (environment, `/proc`), plus
 `containers/` and `logs/` where the deployment exposes them.
 
+`containers/` holds the last 500 lines of every container of every product
+pod. `<pod>.log` is the pod's main container; its other containers, init
+containers included, are `<pod>.<container>.log`, and a restarted
+container's earlier run is `….previous.log`. A log that could not be read is
+also listed under the preview's failed sections.
+
 `logs/install/` carries the disk installer's own logs on a box built from
 the ISO (#995 item 1) — `spatium-install` copies them off the live
 medium's tmpfs before it unmounts the target, which is the only reason
@@ -1743,19 +1975,25 @@ proactive: prove steady state and produce the auditor PDF.
   - `ot_device_crosses_purdue_boundary` — an OT device's Purdue level differs from the level its subnet is zoned for
   - `ot_zone_missing_purdue_level` — advisory; a subnet carrying OT devices but declaring no OT zone
   - `fragile_subnet_probed` — works *backwards* from the OT / DICOM / `bmc`-role registries: a subnet holding devices known to be probe-fragile that nobody marked do-not-probe
+  - `dhcp_single_system` — a subnet is answered by one DHCP system, not two uncoordinated ones (Kea + Windows, or either + a firewall mirroring leases); a failover pair counts as one (#4724)
   - `dicom_ae_default_title` — no DICOM AE is still on a vendor default title (`AE_TITLE`, `DICOM_SCP`, …)
   - `dicom_ae_title_convention` — AE Titles match an operator-supplied regex, so the estate's naming scheme is enforceable
   - `dicom_ae_outside_hipaa_scope` — AEs sit in subnets actually flagged `hipaa_scope`
   - `dicom_ae_no_tls` — AEs are recorded as TLS-enabled
+  - `lorawan_duplicate_gateway_eui` — no two LoRaWAN gateways share an EUI-64
+  - `lorawan_gateway_no_address` — advisory; LoRaWAN gateways with no IPAM address anchor
+  - `lorawan_block_outside_netid_prefix` — every DevAddr block sits inside the range its NetID owns
+  - `lorawan_devaddr_block_overlap` — no two DevAddr blocks overlap
+  - `lorawan_public_netid_reserved` — a NetID marked public is not one of the reserved private/experimental values
   - `e911_voice_subnet_unbound` — a voice subnet can reach an Emergency Response Location
   - `e911_erl_validated` — every in-use ERL carries a provider validation verdict, and not an old one
   - `e911_port_binding_evidence_fresh` — switch-port ERL bindings sit on devices that are still polled
 - 22 disabled seed policies covering PCI-DSS / HIPAA / SOC2 + the vertical registries: PCI dedicated VRF, PCI owner_assigned, PCI no admin ports, PCI alert coverage, PCI no stale IPs, HIPAA dedicated VRF, internet-facing alert coverage, voice-not-internet-facing, voice subnets reach an ERL, in-use ERLs provider-validated, switch-port ERL bindings on polled devices, multicast-collision-free, audit log immutable, no LAN-wide control-plane ports, AV flows in declared range, AV flows record PTP domain, one BBMD per subnet, unique BACnet device instances, plausible BACnet vendor ids, OT devices match subnet Purdue level, OT subnets declare a zone, fragile subnets marked do-not-probe
 - `pass→fail` transitions emit `AlertEvent` rows against the policy's wired alert rule when set, so conformity drift surfaces in the existing alerts dashboard
-- Append-only `ConformityResult` history indexed twice (by policy and by resource) so both natural drilldowns hit an index — answers "every result for this policy" + "every policy that touched this resource" in O(log n)
+- Append-only `ConformityResult` history indexed twice (by policy and by resource) so both natural drilldowns hit an index — answers "every result for this policy" + "every policy that touched this resource" in O(log n). `GET /conformity/results` answers with that history, newest first; with `?current=true` it answers with what holds now, each enabled policy's most recent evaluation, and `X-Total-Count` says how many results match before `limit` cuts the list (#6794)
 - Auditor-facing **PDF export** via `reportlab` — per-framework summary table, per-policy section with pass / warn / fail counts, enumerated failing rows with diagnostic JSON pretty-printed beneath, trailer with a SHA-256 hash over `(result_id, status)` tuples so the auditor can verify post-generation tampering. `GET /conformity/export.pdf` with optional `?framework=` filter
 - New `conformity` permission resource type plus two new built-in roles: **Auditor** (read-only) suitable for an external auditor account, **Compliance Editor** (admin) for the team that authors and tunes policies
-- Frontend `/admin/conformity` page with per-framework summary cards, policies table (toggle / re-eval / edit / delete inline), filterable results panel with diagnostic JSON drill-in. Platform Insights gains a Conformity card with deep-link
+- Frontend `/admin/conformity` page with per-framework summary cards, policies table (toggle / re-eval / edit / delete inline), filterable results panel (the latest evaluation, or every evaluation) with diagnostic JSON drill-in. Platform Insights gains a Conformity card with deep-link
 
 ### Soft-delete + 30-day Trash
 
@@ -1778,12 +2016,66 @@ full-system snapshot with passphrase-wrapped secrets and 10 destination kinds.
 - **Selective restore** — operators tick which sections to restore (IPAM only / DNS only / etc.) on both upload-restore and restore-from-destination flows. 21-section catalog mapping all 142 schema tables; volatile sections (DHCP leases, DNS query log, DHCP activity log, nmap scan history, metric samples) skipped by default. TRUNCATE … RESTART IDENTITY CASCADE + `pg_restore --data-only --table=…` in one transaction, with the closure's foreign keys set aside and checked on the way back, so it needs no superuser (#1693); `platform_internal` (alembic_version + oui_vendor) always rides along
 - **Cross-install secret rewrap** — restoring onto an install with a different `SECRET_KEY` rewraps every Fernet-encrypted column (22 columns across 16 tables + the `backup_target.config` JSONB blob). Same-install restores short-circuit. Closes the manual `SECRET_KEY` copy step that Phase 1 needed
 - **Alembic upgrade-on-restore + drift recovery** — restore detects schema-version skew and runs `alembic upgrade head` automatically when the source is on an older head. Drift-recovery branch handles the case where the dump's alembic_version row is stale relative to the dump's own schema (operator stamped head later, then restored an older backup): canonical "table already exists" error pattern is detected and recovered via `alembic stamp head`
-- **Exclude-secrets diagnostic mode** — checkbox on the build form switches to plain-format dump and post-processes the SQL text in memory to scrub every Fernet-encrypted column + `__enc__:`-prefixed JSONB field. Live database is never touched. For sharing snapshots with support / consultants without leaking integration credentials
-- **Restore from any archive at any destination** — pick destination → expand drawer → click Restore icon. Driver fetches the bytes via `download(filename)`; standard restore path takes over. Plus `GET /backup/targets/{id}/archives/{filename}/download` for proxy-download (operator pulls a remote archive without ever holding the destination's credentials) and `…/archives/latest/download` for one-shot "give me the newest" automation
+- **Exclude-secrets diagnostic mode** — checkbox on the build form switches to plain-format dump and copies it a row at a time, scrubbing every Fernet-encrypted column + `__enc__:`-prefixed JSONB field. Live database is never touched. For sharing snapshots with support / consultants without leaking integration credentials
+- **Restore from any archive at any destination** — pick destination → expand drawer → click Restore icon. Driver fetches the bytes via `download(filename)`; standard restore path takes over. Plus `POST /backup/targets/{id}/archives/{filename}/download` for proxy-download (operator pulls a remote archive without ever holding the destination's credentials) and `…/archives/latest/download` for one-shot "give me the newest" automation
 - **Audit + observability** — every backup creates / fails / restore-performed lands an audit row; `system.backup_completed` / `system.backup_failed` / `system.restore_performed` typed events fire via the existing webhook event-outbox + HMAC-signed POST + retry pipeline
 - **Restore drills** — scheduled proof that the archives are actually restorable, which is the failure nobody discovers until recovery day. A drill downloads a target's newest archive, replays it into a throwaway scratch database, runs a fixed assertion set (archive readable and a supported format version · the stored passphrase opens `secrets.enc` · the dump replays · the alembic head is one this build knows · core tables are populated · the audit chain verifies), then drops the scratch database. **The live database is never written to** — the scratch name is generated from a fixed prefix plus random hex, never from operator input, and is checked against the live database name before anything runs. Deliberately not built on the operator restore path, which takes a pre-restore safety dump and disposes the live engine's pool: correct for a deliberate restore, wrong for an unattended background check
   - Cadence is **separate from the backup schedule**, because replaying a full dump costs far more than taking a backup — weekly drills against nightly backups is the expected shape
   - Bounded and self-cleaning: a size ceiling (`SPATIUM_DRILL_MAX_DB_BYTES`, 20 GiB default) so a verification job can never fill the production volume, a stale-mutex escape so a killed worker can't stop a target drilling forever, and a reaper that drops orphaned scratch databases with no backend attached
   - `restore_drill_failed` alert fires only on a verdict *about the archive* — never on "the drill couldn't run at all", which would train operators to ignore the rule. A target with drills switched off reports as **unverified**, not healthy
   - Restore Drills tab on the Backup admin page, `GET/POST /backup/drills` (list · get · run-now · readiness), 2 Copilot tools
-- Endpoints: `POST /backup/create-and-download` · `POST /backup/restore` · `GET /backup/restore/last` · `POST /backup/targets` (CRUD + run-now + test) · `POST /backup/targets/{id}/archives/restore` · `GET /backup/targets/{id}/archives/{filename}/download` · `GET /backup/targets/{id}/archives/latest/download` · `GET /backup/drills`. UI lives at **Administration → Backup**
+- Endpoints: `POST /backup/create-and-download` · `POST /backup/restore` · `GET /backup/restore/last` · `POST /backup/targets` (CRUD + run-now + test) · `POST /backup/targets/{id}/archives/restore` · `POST /backup/targets/{id}/archives/{filename}/download` · `POST /backup/targets/{id}/archives/latest/download` · `GET /backup/drills`. UI lives at **Administration → Backup**
+
+### Self-service request portal (#696)
+
+Low-privilege users *ask* for an IP address, a subnet, a DNS record or a DHCP
+reservation that they cannot create themselves. Module `governance.requests`,
+**default-off**.
+
+- **A request provisions nothing on its own.** An approver, who must hold the
+  underlying operation's own permission, reviews it against that operation's
+  real preview, and approving it **runs it**, identically to a manual create.
+- **It is not a second state machine.** Portal rows reuse the approval spine
+  (see [PERMISSIONS.md](../PERMISSIONS.md)): the self-approval block, the stale
+  re-preview guard, apply-under-approver, and both user IDs in the audit row.
+- **Roles.** The `Requester` built-in role (`write` + `read` on
+  `provisioning_request`) is meant to be granted broadly, to a whole
+  department. A requester sees their own requests and nothing else.
+- **No estate inventory.** The block, subnet, zone and scope fields in the form
+  are searchable pickers filtered to the requester's own read grants, not raw
+  UUID boxes. A scoped requester sees exactly their row, never a listing of the
+  estate.
+
+### Diagnostics: captured uncaught exceptions
+
+Every uncaught Python exception across the API and the Celery workers lands in
+a queryable `internal_error` table, so a failure that nobody reported is still
+visible.
+
+- **Fingerprint dedup.** The fingerprint is a sha256 of the exception class
+  and the top two frames; a repeat bumps an occurrence counter and the
+  last-seen time instead of adding a row.
+- **Redaction.** Headers and secret-shaped payload fields are redacted, and the
+  `context_json` blob is capped at 16 KB.
+- **Admin viewer** at `/admin/diagnostics/errors`, with Acknowledge, Suppress
+  (the row's button suppresses for 24 hours; the API takes 1 to 720 hours), Delete, and **Submit bug**, which opens a
+  pre-filled GitHub issue template URL.
+- **Retention.** A daily prune sweep deletes rows older than the configured
+  retention window. The Observability logs section of
+  [Factory reset](#10-factory-reset) wipes this table.
+
+### Branding and the login banner, in one place
+
+The acceptable-use **login banner**, the uploaded **custom logo**, the coloured
+**DEV / TEST / PROD environment strip** and the browser and product title are
+all described in §6, §6.1 and §6.2. Four design points are easy to miss:
+
+- The banner's acknowledgement checkbox gates the SSO buttons too, because
+  otherwise the notice is skipped by signing in through the identity provider.
+- The logo is stored in Postgres rather than on a volume, so it survives a
+  multi-node control plane. It is validated as PNG by magic bytes only: an SVG
+  served same-origin would run script for anonymous visitors.
+- The environment strip warns when its two colours do not contrast.
+- All of it is readable before a session exists, through an unauthenticated
+  `GET /settings/public` allow-list. Writes are superadmin-only because the
+  values render to anonymous visitors.

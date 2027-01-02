@@ -67,7 +67,7 @@ def test_no_anchors_is_byte_identical(tmp_path: Path) -> None:
     without = _conf(tmp_path / "a", _bundle())
     empty = _conf(tmp_path / "b", _bundle(trust_anchors=[]))
     assert "trust-anchors" not in without
-    assert without == empty
+    assert without.replace(str(tmp_path / "a"), "X") == empty.replace(str(tmp_path / "b"), "X")
 
 
 def test_malformed_anchor_is_skipped_not_rendered(tmp_path: Path) -> None:

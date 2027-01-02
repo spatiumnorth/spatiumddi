@@ -64,15 +64,22 @@ async def test_readiness_probes_share_one_redis_client(
 
 
 @pytest.mark.asyncio
-async def test_readiness_still_fails_when_redis_is_down(
+async def test_readiness_reports_redis_down_as_degraded_not_unready(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from app.api import health  # noqa: PLC0415
+
+    async def schema_ok() -> tuple[str, str]:
+        return "ok", ""
+
+    monkeypatch.setattr(health, "_check_schema_ready", schema_ok)
     factory = _CountingFactory(fail=True)
     monkeypatch.setattr(redis_client, "make_async_redis", factory)
 
     for _ in range(2):
         resp = await client.get("/health/ready")
-        assert resp.status_code == 503
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "degraded"
         assert resp.json()["checks"]["redis"].startswith("error:")
     assert factory.built == 1
 

@@ -37,6 +37,9 @@ SUBNET_COLUMNS = [
     "vlan_id",
     "vxlan_id",
     "status",
+    "domain_name",
+    "dns_servers",
+    "tags",
     "total_ips",
     "allocated_ips",
     "utilization_percent",
@@ -59,9 +62,63 @@ ADDRESS_COLUMNS = [
     "hostname",
     "fqdn",
     "mac_address",
+    "duid",
     "description",
+    "icon",
+    "tags",
     "last_seen_at",
 ]
+
+
+# Prefix the CSV / XLSX exports put on a custom field column whose name would
+# otherwise read as a built-in column on import (a field called ``tags`` or
+# ``status``), so the file holds both and the importer tells them apart (#5617).
+CUSTOM_FIELD_PREFIX = "cf:"
+
+# What the importer reads as a built-in column besides the exported ones: the
+# header aliases it accepts. A custom field called any of these is prefixed.
+_COLUMN_ALIASES = frozenset(
+    {
+        "vlan",
+        "vlan_id",
+        "vxlan",
+        "vxlan_id",
+        "block_network",
+        "space_name",
+        "domain_name",
+        "ip",
+        "ip_address",
+        "mac",
+        "custom_fields",
+        "customfields",
+    }
+)
+
+
+# ``_csv_is_address_payload`` takes a CSV with a ``network`` column for subnets.
+_ADDRESS_RESERVED = frozenset({"network"})
+
+
+def _norm_column(name: str) -> str:
+    return name.strip().lower().replace(" ", "_")
+
+
+def _cf_header(key: str, builtin: list[str], reserved: frozenset[str] = frozenset()) -> str:
+    """The column header for custom field ``key``: bare, unless the importer
+    would read it as a built-in column or as an already prefixed one.
+    ``reserved`` names a column the file's reader keys on even though the sheet
+    does not carry it (``network``, which turns an address CSV into a subnet one)."""
+    norm = _norm_column(key)
+    if (
+        norm in builtin
+        or norm in reserved
+        or norm in _COLUMN_ALIASES
+        or norm in SUBNET_COMPUTED_COLUMNS
+        or norm in ADDRESS_COMPUTED_COLUMNS
+        or key.strip().lower().startswith(CUSTOM_FIELD_PREFIX)
+    ):
+        return CUSTOM_FIELD_PREFIX + key
+    return key
 
 
 @dataclass
@@ -159,6 +216,7 @@ async def _collect(
             "description": b.description,
             "utilization_percent": b.utilization_percent,
             "allocated_ips": b.allocated_ips,
+            "tags": b.tags or {},
             "custom_fields": b.custom_fields or {},
         }
         for b in blocks_raw
@@ -174,9 +232,12 @@ async def _collect(
             "vlan_id": s.vlan_id,
             "vxlan_id": s.vxlan_id,
             "status": s.status,
+            "domain_name": s.domain_name or None,
+            "dns_servers": [str(a) for a in s.dns_servers or []],
             "total_ips": _true_total_ips(s),
             "allocated_ips": s.allocated_ips,
             "utilization_percent": s.utilization_percent,
+            "tags": s.tags or {},
             "custom_fields": s.custom_fields or {},
         }
         for s in subnets
@@ -196,7 +257,12 @@ async def _collect(
                     "hostname": a.hostname,
                     "fqdn": current_fqdn(a.hostname, a.fqdn),
                     "mac_address": str(a.mac_address) if a.mac_address else None,
+                    "duid": a.duid,
                     "description": a.description,
+                    # #5022 — the explicit icon only; an automatic one is
+                    # derived on read and would pin on import.
+                    "icon": a.icon,
+                    "tags": a.tags or {},
                     "last_seen_at": _dt(a.last_seen_at),
                     "custom_fields": a.custom_fields or {},
                 }
@@ -261,6 +327,33 @@ def _xlsx_number(value: Any) -> Any:
     return value
 
 
+# XML has no U+FFFE and U+FFFF, and openpyxl does not look for them.
+_NOT_XML = {0xFFFE: " ", 0xFFFF: " "}
+
+
+def _xlsx_text(value: Any) -> Any:
+    """``value`` without the control characters a sheet cannot hold: openpyxl
+    refuses them, and one stored character failed the whole export. Tabs and
+    line breaks stay. CSV and JSON carry the value as stored."""
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE  # noqa: PLC0415
+
+    if isinstance(value, str):
+        return ILLEGAL_CHARACTERS_RE.sub(" ", value).translate(_NOT_XML)
+    return value
+
+
+def _col_cell(key: str, value: Any) -> Any:
+    """A fixed-column value as a CSV / XLSX cell. ``tags`` is an object, written
+    as compact JSON text (empty as a blank cell) that the importer decodes
+    (#5381); ``dns_servers`` is a list, written comma-separated; every other
+    column is a scalar."""
+    if key == "tags":
+        return custom_field_json(value) if value else None
+    if key == "dns_servers":
+        return _sanitize_cell(", ".join(value)) if value else None
+    return _sanitize_cell(value)
+
+
 def _cf_cell(value: Any) -> Any:
     """A custom-field value as a spreadsheet / CSV cell. A list or object (the
     API stores any JSON) is written as compact JSON text: openpyxl refuses to
@@ -276,6 +369,7 @@ def _cf_cell(value: Any) -> Any:
 # #2139), so the escape stays one rule rather than a copy per exporter.
 FORMULA_TRIGGERS = _FORMULA_TRIGGERS
 sanitize_cell = _sanitize_cell
+xlsx_text = _xlsx_text
 
 
 def unescape_cell(value: Any) -> Any:
@@ -305,13 +399,14 @@ def _addresses_to_csv(addresses: list[dict[str, Any]]) -> bytes:
             if k not in seen:
                 seen.add(k)
                 cf_keys.append(k)
-    headers = ADDRESS_COLUMNS + cf_keys
+    cf_headers = {k: _cf_header(k, ADDRESS_COLUMNS, _ADDRESS_RESERVED) for k in cf_keys}
+    headers = ADDRESS_COLUMNS + list(cf_headers.values())
     writer = csv.DictWriter(buf, fieldnames=headers, extrasaction="ignore")
     writer.writerow({h: _sanitize_cell(h) for h in headers})
     for row in addresses:
-        out = {k: _sanitize_cell(row.get(k)) for k in ADDRESS_COLUMNS}
+        out = {k: _col_cell(k, row.get(k)) for k in ADDRESS_COLUMNS}
         for k in cf_keys:
-            out[k] = _cf_cell((row.get("custom_fields") or {}).get(k))
+            out[cf_headers[k]] = _cf_cell((row.get("custom_fields") or {}).get(k))
         writer.writerow(out)
     return buf.getvalue().encode("utf-8")
 
@@ -336,13 +431,14 @@ def _to_csv(bundle: ExportBundle) -> bytes:
             if k not in seen:
                 seen.add(k)
                 cf_keys.append(k)
-    headers = SUBNET_COLUMNS + cf_keys
+    cf_headers = {k: _cf_header(k, SUBNET_COLUMNS) for k in cf_keys}
+    headers = SUBNET_COLUMNS + list(cf_headers.values())
     writer = csv.DictWriter(buf, fieldnames=headers, extrasaction="ignore")
     writer.writerow({h: _sanitize_cell(h) for h in headers})
     for row in bundle.subnets:
-        out = {k: _sanitize_cell(row.get(k)) for k in SUBNET_COLUMNS}
+        out = {k: _col_cell(k, row.get(k)) for k in SUBNET_COLUMNS}
         for k in cf_keys:
-            out[k] = _cf_cell((row.get("custom_fields") or {}).get(k))
+            out[cf_headers[k]] = _cf_cell((row.get("custom_fields") or {}).get(k))
         writer.writerow(out)
     return buf.getvalue().encode("utf-8")
 
@@ -377,29 +473,37 @@ def _to_xlsx(bundle: ExportBundle) -> bytes:
             if k not in seen:
                 seen.add(k)
                 cf_keys.append(k)
-    headers = SUBNET_COLUMNS + cf_keys
-    ws.append([_sanitize_cell(h) for h in headers])
+    headers = SUBNET_COLUMNS + [_cf_header(k, SUBNET_COLUMNS) for k in cf_keys]
+    ws.append([_xlsx_text(_sanitize_cell(h)) for h in headers])
     for row in bundle.subnets:
-        base = [_xlsx_number(_sanitize_cell(row.get(k))) for k in SUBNET_COLUMNS]
+        base = [_xlsx_number(_col_cell(k, row.get(k))) for k in SUBNET_COLUMNS]
         cf = row.get("custom_fields") or {}
-        ws.append(base + [_cf_cell(cf.get(k)) for k in cf_keys])
+        ws.append([_xlsx_text(v) for v in base + [_cf_cell(cf.get(k)) for k in cf_keys]])
 
     # Blocks sheet
     blocks_ws = wb.create_sheet("blocks")
     blocks_ws.append(
-        ["id", "parent_block_id", "network", "name", "description", "utilization_percent"]
+        [
+            "id",
+            "parent_block_id",
+            "network",
+            "name",
+            "description",
+            "utilization_percent",
+            "tags",
+        ]
     )
     for b in bundle.blocks:
-        blocks_ws.append(
-            [
-                b.get("id"),
-                b.get("parent_block_id"),
-                _sanitize_cell(b.get("network")),
-                _sanitize_cell(b.get("name")),
-                _sanitize_cell(b.get("description")),
-                b.get("utilization_percent"),
-            ]
-        )
+        row = [
+            b.get("id"),
+            b.get("parent_block_id"),
+            _sanitize_cell(b.get("network")),
+            _sanitize_cell(b.get("name")),
+            _sanitize_cell(b.get("description")),
+            b.get("utilization_percent"),
+            _col_cell("tags", b.get("tags")),
+        ]
+        blocks_ws.append([_xlsx_text(v) for v in row])
 
     # Addresses sheet — column order matches ADDRESS_COLUMNS so a
     # subnet XLSX export can be fed straight back into the importer.
@@ -412,11 +516,18 @@ def _to_xlsx(bundle: ExportBundle) -> bytes:
                 if k not in addr_seen:
                     addr_seen.add(k)
                     addr_cf_keys.append(k)
-        addr_ws.append([_sanitize_cell(h) for h in ADDRESS_COLUMNS + addr_cf_keys])
+        addr_ws.append(
+            [
+                _xlsx_text(_sanitize_cell(h))
+                for h in ADDRESS_COLUMNS
+                + [_cf_header(k, ADDRESS_COLUMNS, _ADDRESS_RESERVED) for k in addr_cf_keys]
+            ]
+        )
         for a in bundle.addresses:
-            base = [_sanitize_cell(a.get(k)) for k in ADDRESS_COLUMNS]
+            base = [_col_cell(k, a.get(k)) for k in ADDRESS_COLUMNS]
             cf = a.get("custom_fields") or {}
-            addr_ws.append(base + [_cf_cell(cf.get(k)) for k in addr_cf_keys])
+            values = base + [_cf_cell(cf.get(k)) for k in addr_cf_keys]
+            addr_ws.append([_xlsx_text(v) for v in values])
 
     buf = io.BytesIO()
     wb.save(buf)

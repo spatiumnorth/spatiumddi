@@ -427,6 +427,154 @@ describe("Edit Phone Profile (#5178)", () => {
   });
 });
 
+describe("Edit Phone Profile scopes (#5605)", () => {
+  const withScopes = (ids: string[]) =>
+    ({
+      id: "pp-1",
+      group_id: "g-1",
+      name: "Cisco",
+      description: "d",
+      enabled: false,
+      vendor: null,
+      vendor_class_match: "Cisco",
+      option_set: [],
+      scope_ids: ids,
+    }) as unknown as PhoneProfile;
+
+  function editScopes(opened: string[], stored: string[]) {
+    const set = vi.fn(() => Promise.resolve(withScopes([])));
+    answers.dhcpApi = {
+      listPhoneProfiles: sequence([withScopes(opened)], [withScopes(stored)]),
+      listVoipVendors: () => Promise.resolve([]),
+      listScopesByGroup: () =>
+        Promise.resolve(
+          ["a", "b", "c"].map((n) => ({
+            id: n,
+            subnet_id: n,
+            name: `scope-${n}`,
+          })),
+        ),
+      updatePhoneProfile: vi.fn(),
+      setPhoneProfileScopes: set,
+    };
+    answers.ipamApi = { listSubnets: () => Promise.resolve([]) };
+    open(
+      <PhoneProfileEditorModal
+        groupId="g-1"
+        profile={withScopes(opened)}
+        onClose={() => {}}
+      />,
+    );
+    return set;
+  }
+
+  it("keeps a scope another client attached while the dialog was open", async () => {
+    const set = editScopes(["a"], ["a", "c"]);
+    fireEvent.click(
+      (await screen.findByText("scope-b")).parentElement!.querySelector(
+        "input",
+      )!,
+    );
+    save();
+    await waitFor(() => expect(set).toHaveBeenCalled());
+    const ids = (set.mock.calls[0] as unknown[])[1] as string[];
+    expect([...ids].sort()).toEqual(["a", "b", "c"]);
+  });
+
+  it("does not attach again a scope another client detached", async () => {
+    const set = editScopes(["a", "b"], ["b"]);
+    fireEvent.click(
+      (await screen.findByText("scope-c")).parentElement!.querySelector(
+        "input",
+      )!,
+    );
+    save();
+    await waitFor(() => expect(set).toHaveBeenCalled());
+    const ids = (set.mock.calls[0] as unknown[])[1] as string[];
+    expect([...ids].sort()).toEqual(["b", "c"]);
+  });
+});
+
+describe("Edit Phone Profile scopes stale refusal (#5798)", () => {
+  const prof = (ids: string[]) =>
+    ({
+      id: "pp-1",
+      group_id: "g-1",
+      name: "Cisco",
+      description: "d",
+      enabled: false,
+      vendor: null,
+      vendor_class_match: "Cisco",
+      option_set: [],
+      scope_ids: ids,
+    }) as unknown as PhoneProfile;
+
+  function setup(set: (...a: unknown[]) => Promise<unknown>) {
+    answers.dhcpApi = {
+      listPhoneProfiles: sequence([prof(["a"])], [prof(["a", "c"])]),
+      listVoipVendors: () => Promise.resolve([]),
+      listScopesByGroup: () =>
+        Promise.resolve(
+          ["a", "b", "c"].map((n) => ({
+            id: n,
+            subnet_id: n,
+            name: `scope-${n}`,
+          })),
+        ),
+      updatePhoneProfile: vi.fn(),
+      setPhoneProfileScopes: set,
+    };
+    answers.ipamApi = { listSubnets: () => Promise.resolve([]) };
+    open(
+      <PhoneProfileEditorModal
+        groupId="g-1"
+        profile={prof(["a"])}
+        onClose={() => {}}
+      />,
+    );
+  }
+
+  it("sends the stored list as expected_scope_ids", async () => {
+    const set = vi.fn((..._a: unknown[]) => Promise.resolve(prof([])));
+    setup(set);
+    fireEvent.click(
+      (await screen.findByText("scope-b")).parentElement!.querySelector(
+        "input",
+      )!,
+    );
+    save();
+    await waitFor(() => expect(set).toHaveBeenCalled());
+    const args = set.mock.calls[0] as unknown[];
+    expect([...(args[2] as string[])].sort()).toEqual(["a", "c"]);
+  });
+
+  it("a 409 tells the operator the list changed", async () => {
+    const set = vi.fn((..._a: unknown[]) =>
+      Promise.reject({
+        response: {
+          status: 409,
+          data: {
+            detail: {
+              code: "SCOPE_ATTACHMENTS_CONFLICT",
+              message: "Another client changed this profile's scopes.",
+            },
+          },
+        },
+      }),
+    );
+    setup(set);
+    fireEvent.click(
+      (await screen.findByText("scope-b")).parentElement!.querySelector(
+        "input",
+      )!,
+    );
+    save();
+    expect(
+      await screen.findByText(/Another client changed this profile's scopes/),
+    ).toBeTruthy();
+  });
+});
+
 describe("merge helpers (#5178)", () => {
   it("a removal of an option another client edited is refused", () => {
     expect(() => mergeKeyed({ a: 1, b: 2 }, { b: 2 }, { a: 9, b: 2 })).toThrow(

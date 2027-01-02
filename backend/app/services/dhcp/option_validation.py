@@ -45,13 +45,14 @@ internal producers (#972) merge in at bundle time — is refused.
 
 from __future__ import annotations
 
-import ipaddress
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from functools import lru_cache
-from typing import Any
+from typing import Any, Protocol
 
+from app.core.address_text import parse_address
 from app.core.dns_names import contains_control_chars, validate_fqdn
+from app.core.json_equality import json_equal
 from app.drivers.dhcp.base import STANDARD_OPTION_NAMES
 from app.drivers.dhcp.kea import (
     _KEA_OPTION_NAMES,
@@ -139,7 +140,7 @@ def _check_ip_list(value: Any, version: int) -> None:
         if not isinstance(item, str):
             raise ValueError(f"{item!r} is not an IPv{version} address")
         try:
-            addr = ipaddress.ip_address(item.strip())
+            addr = parse_address(item.strip())
         except ValueError:
             raise ValueError(f"{item!r} is not an IPv{version} address") from None
         if addr.version != version:
@@ -604,6 +605,49 @@ def validate_class_test(expression: str, address_family: str) -> None:
             )
 
 
+# #54 — a test that reads the relay agent information option (option 82):
+# ``relay4[N]``, or the option itself by code or by Kea's name for it.
+_RELAY_AGENT_TOKENS = re.compile(r"\brelay4\b|\boption\s*\[\s*(?:82|dhcp-agent-options)\s*\]")
+
+
+class _ClassTest(Protocol):
+    @property
+    def match_expression(self) -> str | None: ...
+
+    @property
+    def address_family(self) -> str | None: ...
+
+
+def uses_relay_agent_info(expression: str | None) -> bool:
+    """Does a Kea class test read option 82 (#54)?
+
+    String literals are blanked first, as in :func:`validate_class_test`: a
+    test comparing against the text ``'relay4'`` does not use the token.
+    """
+    return bool(_RELAY_AGENT_TOKENS.search(_KEA_STRING.sub("''", expression or "")))
+
+
+def relay_info_retention(classes: Iterable[_ClassTest]) -> bool:
+    """Should the group's Kea keep each client's relay agent information (#54)?
+
+    True when any class rendered into Dhcp4 tests option 82. The relay is not
+    in the path of a unicast renewal, so the renewal carries no option 82.
+    Measured on kea-dhcp4 3.0.3: a lease from a pool restricted to such a class
+    is NAKed at every renewal unless BOTH ``stash-agent-options`` and
+    ``store-extended-info`` are on; either one alone still NAKs. The bundle
+    turns both on from this answer.
+
+    Takes ORM rows or ``ClientClassDef``s. A class built from a structured
+    match is covered as well, because it is stored compiled to
+    ``match_expression``.
+    """
+    return any(
+        (c.address_family or "ipv4") in ("ipv4", "dual")
+        and uses_relay_agent_info(c.match_expression)
+        for c in classes
+    )
+
+
 def validate_options(
     options: Mapping[str, Any],
     *,
@@ -637,7 +681,7 @@ def _changed_options(
     return [
         (str(key), value)
         for key, value in options.items()
-        if not (str(key) in prev and prev[str(key)] == value)
+        if not (str(key) in prev and json_equal(prev[str(key)], value))
     ]
 
 
@@ -893,6 +937,19 @@ def check_vendor_class_match(value: str | None) -> str | None:
             "it is rendered inside a Kea string literal"
         )
     return value
+
+
+def pxe_vendor_class_match(value: str | None, match_kind: str) -> str | None:
+    """The option 60 match a PXE rule's test holds, or ``None`` for none.
+
+    iPXE says it is iPXE in its user class (option 77), not in option 60, which
+    carries the same ``PXEClient:...`` as the firmware's. A chain rule tests the
+    user class, so ``iPXE`` typed as its vendor class (which the form's
+    placeholder used to suggest) adds nothing and would match nobody (#6539).
+    """
+    if match_kind == "ipxe_chain" and value and value.strip().lower() == "ipxe":
+        return None
+    return value or None
 
 
 def vendor_class_match_test(value: str) -> str:

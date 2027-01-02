@@ -53,7 +53,7 @@ async def _group_and_zone(
 
 
 def _pool_body() -> dict:
-    return {"name": "web", "record_name": "www", "record_type": "A"}
+    return {"name": "web", "record_name": "www", "record_type": "A", "hc_type": "none"}
 
 
 @pytest.mark.asyncio

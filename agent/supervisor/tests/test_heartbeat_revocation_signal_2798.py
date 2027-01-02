@@ -178,3 +178,20 @@ def test_an_expired_cert_refusal_is_logged_with_its_code(
     assert expired[0]["code"] == "supervisor_cert_expired"
     assert expired[0]["log_level"] == "error"
     assert not _events(logs, "supervisor.heartbeat.refused_not_revocation")
+
+
+@pytest.mark.parametrize("reason", ["revoked", "unknown"])
+def test_the_stated_reason_is_kept_for_the_console_and_the_recovery(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reason: str
+) -> None:
+    """#6738 — ``revoked`` keeps the node waiting for a Re-authorize;
+    ``unknown`` (deleted for good) lets it pair again."""
+    _drive(
+        monkeypatch,
+        tmp_path,
+        httpx.Response(403, json={"detail": "no"}, headers={_HEADER: reason}),
+    )
+
+    assert approval_state.read_reason(tmp_path) == reason
+    approval_state.record_success(tmp_path)
+    assert approval_state.read_reason(tmp_path) is None

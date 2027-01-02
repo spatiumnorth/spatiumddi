@@ -76,6 +76,7 @@ SECTIONS: tuple[Section, ...] = (
             "pointing at users that don't exist in the destination."
         ),
         tables=(
+            "tenant",
             "user",
             "group",
             "role",
@@ -83,6 +84,7 @@ SECTIONS: tuple[Section, ...] = (
             "group_role",
             "user_session",
             "api_token",
+            "agent_psk_overlap",
             "auth_provider",
             "auth_group_mapping",
         ),
@@ -117,6 +119,8 @@ SECTIONS: tuple[Section, ...] = (
             "custom_field_definition",
             "feature_module",
             "ipam_template",
+            # #5022 — operator overrides of the shipped default icons.
+            "icon_default",
             "alert_rule",
             "alert_event",
             "conformity_policy",
@@ -129,6 +133,8 @@ SECTIONS: tuple[Section, ...] = (
             # columns survive a cross-install restore but whose row does
             # not is the same silent failure from the other direction.
             "influxdb_target",
+            # #4494 — scheduled report email; operator config.
+            "report_schedule",
         ),
     ),
     Section(
@@ -189,21 +195,23 @@ SECTIONS: tuple[Section, ...] = (
             "nat_mapping",
             "ip_mac_history",
             "subnet_plan",
+            "subnet_hold",
         ),
     ),
     Section(
         key="verticals",
-        label="Vertical network awareness (multicast / AV / BACnet / OT / DICOM / E911)",
+        label="Vertical network awareness (multicast / AV / BACnet / OT / DICOM / E911 / LoRaWAN)",
         description=(
             "The multicast stream registry (groups + PIM domains + "
             "ports + memberships) and the vertical descriptors layered "
             "on it: AV-over-IP flow profiles + reserved ranges "
             "(Dante / AES67 / SMPTE 2110), BACnet/IP devices with "
             "their internetwork-unique device instance numbers and "
-            "BBMD tables, industrial-OT devices + Purdue zoning, and "
-            "the DICOM AE Title registry with its configured "
-            "peer-association map, and the E911 Emergency Response "
-            "Locations + their network bindings. "
+            "BBMD tables, industrial-OT devices + Purdue zoning, the "
+            "DICOM AE Title registry with its configured "
+            "peer-association map, the E911 Emergency Response "
+            "Locations + their network bindings, and the LoRaWAN "
+            "gateway + NetID + DevAddr-block registry. "
             "References IPAM (space / subnet / address) and VLANs. "
             "NOTE: E911 bindings reference network_interface / subnet / "
             "vlan / ip_address / site with ON DELETE CASCADE, so a "
@@ -220,6 +228,9 @@ SECTIONS: tuple[Section, ...] = (
             "av_flow_profile",
             "av_reserved_range",
             "bacnet_device",
+            "lorawan_gateway",
+            "lorawan_netid",
+            "lorawan_devaddr_block",
             "ot_device",
             "ot_zone",
             "dicom_ae",
@@ -252,6 +263,11 @@ SECTIONS: tuple[Section, ...] = (
             "dns_server_options",
             "dns_server_runtime_state",
             "dns_server_zone_state",
+            # #4732 — a secondary's own refresh / expiry state per zone;
+            # FKs into dns_server + dns_zone, so it restores with them.
+            "dns_secondary_zone_state",
+            # #4736 — the latest delegation health result per zone; FK into dns_zone.
+            "dns_delegation_check",
             # #2654 — each agent's last ingest report per dynamic zone; FKs
             # into dns_server + dns_zone, so it restores with them.
             "dns_ingest_snapshot",
@@ -269,11 +285,18 @@ SECTIONS: tuple[Section, ...] = (
             "dns_blocklist_exception",
             "dns_blocklist_group_assoc",
             "dns_blocklist_view_assoc",
+            "dns_content_filter_catalog",
+            "dns_content_filter_selection",
+            # #7245 — moves on every entry / exception write; travels with
+            # the entries it vouches for.
+            "dns_blocklist_revision",
             "dns_pool",
             "dns_pool_member",
             "dns_tsig_key",
             "dns_trust_anchor",
             "dns_record_op",
+            # #4830 — record changes held until a set time.
+            "dns_scheduled_change",
         ),
     ),
     Section(
@@ -288,6 +311,9 @@ SECTIONS: tuple[Section, ...] = (
         ),
         tables=(
             "dhcp_server_group",
+            # #1111 — the per-server stored config bundle; cascades from
+            # dhcp_server, so it restores and truncates with it.
+            "dhcp_agent_bundle",
             "dhcp_server",
             # #1110 — observed Windows failover relationships + per-server
             # scope presence. Re-read by the next topology poll, but they
@@ -296,6 +322,9 @@ SECTIONS: tuple[Section, ...] = (
             # (same placement as dns_server_zone_state in the DNS section).
             "dhcp_failover_relationship",
             "dhcp_server_scope_state",
+            # #7443 — the write-through counter a lease pull compares. No FK;
+            # listed so a restore of this section does not leave it behind.
+            "dhcp_windows_write_mark",
             "dhcp_scope",
             "dhcp_pool",
             "dhcp_static_assignment",
@@ -351,6 +380,7 @@ SECTIONS: tuple[Section, ...] = (
             "proxmox_node",
             "tailscale_tenant",
             "unifi_controller",
+            "vsphere_target",
             "network_device",
             "network_interface",
             "network_arp_entry",
@@ -359,6 +389,8 @@ SECTIONS: tuple[Section, ...] = (
             "router",
             "router_zone",
             "acme_account",
+            "ddi_mirror_target",
+            "ddi_mirror_object",
         ),
     ),
     Section(
@@ -394,7 +426,7 @@ SECTIONS: tuple[Section, ...] = (
             "Self-managed via daily prune; safe to skip on a "
             "diagnostic-snapshot backup."
         ),
-        tables=("internal_error",),
+        tables=("internal_error", "internal_error_occurrence"),
         volatile=True,
     ),
     Section(
@@ -406,7 +438,7 @@ SECTIONS: tuple[Section, ...] = (
             "retention via prune sweep). Excluded from default "
             "backup; tick to include for a diagnostic snapshot."
         ),
-        tables=("dns_query_log_entry", "dhcp_log_entry"),
+        tables=("dns_query_log_entry", "dns_query_log_counter", "dhcp_log_entry"),
         volatile=True,
     ),
     Section(
@@ -422,7 +454,7 @@ SECTIONS: tuple[Section, ...] = (
             "restore would start paging about hosts an operator already "
             "reviewed and cleared."
         ),
-        tables=("dns_client_window", "dns_threat_mute", "dns_rpz_hit"),
+        tables=("dns_client_window", "dns_threat_mute", "dns_rpz_hit", "dns_zone_transfer_event"),
     ),
     Section(
         key="metrics",
@@ -433,7 +465,12 @@ SECTIONS: tuple[Section, ...] = (
             "backup; restoring this only matters when you need "
             "historical chart data after a disaster recovery."
         ),
-        tables=("dns_metric_sample", "dhcp_metric_sample"),
+        tables=(
+            "dns_metric_sample",
+            "dns_zone_metric_sample",
+            "dhcp_metric_sample",
+            "dhcp_discover_rate",
+        ),
         volatile=True,
     ),
     Section(
@@ -443,7 +480,7 @@ SECTIONS: tuple[Section, ...] = (
             "Replay-dedupe receipts for spooled agent pushes (issue #1077): "
             "which agent batches have already been ingested, so a batch "
             "replayed after a lost response inserts nothing. Volatile — "
-            "35-day retention, and only the batch in flight at the moment a "
+            "kept a few days (log batches) or 35 days, and only the batch in flight at the moment a "
             "response was lost ever consults it. Excluded from default "
             "backup: restoring receipts WITHOUT the log / metric / lease rows "
             "they vouch for would make a replay of those batches read as "

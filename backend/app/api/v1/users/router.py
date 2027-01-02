@@ -7,16 +7,24 @@ from datetime import UTC, datetime
 import structlog
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, field_validator, model_validator
-from sqlalchemy import select, update
+from sqlalchemy import or_, select
 
 from app.api.deps import DB, SuperAdmin
 from app.api.stepup import require_operator_stepup
+from app.core.auth.name_fold import NAME_KEYED_TYPES
+from app.core.auth.user_sync import (
+    account_with_name,
+    lock_account_name,
+    name_keyed_accounts,
+)
 from app.core.demo_mode import forbid_in_demo_mode
+from app.core.line_text import is_storable
 from app.core.permissions import refuse_and_audit
+from app.core.request_meta import clean_user_agent, get_trusted_client_ip
 from app.core.security import hash_password
 from app.core.session_rotation import revoke_live_sessions
 from app.models.audit import AuditLog
-from app.models.auth import APIToken, User, UserSession
+from app.models.auth import User, UserSession
 from app.models.auth_provider import AuthProvider
 from app.models.settings import PlatformSettings
 from app.services.account_lockout import (
@@ -25,7 +33,13 @@ from app.services.account_lockout import (
 from app.services.account_lockout import (
     unlock as unlock_user,
 )
-from app.services.mfa import clear_pending_enrolment
+from app.services.api_token_revocation import (
+    count_live_api_tokens,
+    count_live_api_tokens_by_user,
+    revoke_user_api_tokens,
+)
+from app.services.api_token_scopes import token_write
+from app.services.mfa import clear_pending_enrolment, has_second_factor, reset_second_factor
 from app.services.password_policy import (
     PasswordPolicy,
     push_history,
@@ -55,6 +69,9 @@ class UserResponse(BaseModel):
     is_active: bool
     is_superadmin: bool
     force_password_change: bool
+    # Whether the account has an authenticator on (#7260): the console offers
+    # "Reset second factor" for it.
+    totp_enabled: bool = False
     auth_source: str
     # The provider an external account belongs to (#1235); null for a local
     # account, and for an external one not attributed to a provider, which
@@ -75,6 +92,9 @@ class UserResponse(BaseModel):
     # Regardless of ``is_active`` (#1412): a disabled role-only superadmin is
     # still one for the reset, and for the Role column.
     is_effective_superadmin: bool = False
+    # Live API tokens the account holds (#1359): active and unexpired. Filled
+    # by the list and by a single read; null elsewhere (unknown, not zero).
+    api_token_count: int | None = None
 
     model_config = {"from_attributes": True}
 
@@ -102,6 +122,8 @@ class UserResponse(BaseModel):
             # ``groups`` is selectin-loaded; never trigger an async lazy load
             # from this sync validator if a path skipped it.
             cols["is_effective_superadmin"] = loaded_user_holds_superadmin(data)
+            # #1359 — set by the list / single read; absent elsewhere.
+            cols["api_token_count"] = getattr(data, "api_token_count", None)
             return cols
         return data
 
@@ -209,6 +231,21 @@ class UpdateUserRequest(BaseModel):
 
 class LinkProviderRequest(BaseModel):
     auth_provider_id: uuid.UUID
+    # #1359 — opt in to revoking the account's API tokens with the link. Off
+    # by default, as on a password reset: tokens are not sessions.
+    revoke_api_tokens: bool = False
+    # The caller's step-up, needed only for an account that holds superadmin:
+    # the link hands the account to whoever the provider says it is.
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
+
+
+class TokenOutcome(BaseModel):
+    """What a password reset / token revocation did to the account's API
+    tokens (#1359): how many it revoked, and how many are still live."""
+
+    api_tokens_revoked: int = 0
+    api_token_count: int = 0
 
 
 class ResetPasswordRequest(BaseModel):
@@ -219,6 +256,10 @@ class ResetPasswordRequest(BaseModel):
     # passes every later step-up.
     stepup_password: str | None = None
     stepup_totp_code: str | None = None
+    # #1359 — opt in to revoking the account's API tokens with the reset. Off
+    # by default: tokens are not sessions, and revoking them silently would
+    # break the automation that runs on them.
+    revoke_api_tokens: bool = False
 
     @field_validator("new_password")
     @classmethod
@@ -241,10 +282,18 @@ class ResetPasswordRequest(BaseModel):
         return v
 
 
+class ResetMfaRequest(BaseModel):
+    # The caller's own step-up (password, or authenticator code for an account
+    # without one), always required.
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
+
+
 def _audit(actor: User, action: str, resource_id: str, summary: str) -> AuditLog:
     return AuditLog(
         user_id=actor.id,
         user_display_name=actor.display_name,
+        auth_source=actor.auth_source,
         action=action,
         resource_type="user",
         resource_id=resource_id,
@@ -253,7 +302,7 @@ def _audit(actor: User, action: str, resource_id: str, summary: str) -> AuditLog
 
 
 async def _refuse_last_superadmin(
-    db: DB, actor: User, request: Request, target: User, action: str
+    db: DB, actor: User, request: Request, target: User, action: str, detail: str
 ) -> None:
     await refuse_and_audit(
         db,
@@ -265,11 +314,45 @@ async def _refuse_last_superadmin(
         resource_display=f"{action} user {target.username}",
         reason="would leave no active superadmin",
         status_code=status.HTTP_409_CONFLICT,
-        detail=(
-            "This change would leave no active superadmin. Make another account a "
-            "superadmin first."
-        ),
+        detail=detail,
     )
+
+
+async def _refuse_taken_name(db: DB, username: str) -> None:
+    """409 when an account already has ``username`` in any letter case. Holds
+    the name until commit, so no sign-in creates it meanwhile."""
+    await lock_account_name(db, username)
+    held = await account_with_name(db, username)
+    if held is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Username already in use: '{held.username}' exists, and names that differ "
+                "only in letter case count as the same."
+            ),
+        )
+
+
+async def _refuse_second_link(db: DB, provider: AuthProvider, target: User) -> None:
+    """409 when ``provider`` is RADIUS / TACACS+ and linking ``target`` to it
+    would give one person there a second account: the name is the person,
+    whatever its letter case."""
+    if provider.type not in NAME_KEYED_TYPES:
+        return
+    await lock_account_name(db, target.username)
+    accounts = await name_keyed_accounts(
+        db, provider, f"{provider.id}:{target.username}", target.username
+    )
+    for other in accounts:
+        if other.id != target.id and other.auth_provider_id == provider.id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"'{other.username}' is already this person at {provider.name}: RADIUS "
+                    "and TACACS+ names are the same whatever their letter case. Delete one "
+                    "of the two accounts first."
+                ),
+            )
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
@@ -278,7 +361,11 @@ async def _refuse_last_superadmin(
 @router.get("", response_model=list[UserResponse])
 async def list_users(current_user: SuperAdmin, db: DB) -> list[User]:
     result = await db.execute(select(User).order_by(User.username))
-    return list(result.scalars().all())
+    users = list(result.scalars().all())
+    counts = await count_live_api_tokens_by_user(db)
+    for u in users:
+        u.api_token_count = counts.get(u.id, 0)  # type: ignore[attr-defined]
+    return users
 
 
 async def _enforce_policy(db: DB, password: str) -> tuple[PasswordPolicy, str]:
@@ -298,10 +385,12 @@ async def _enforce_policy(db: DB, password: str) -> tuple[PasswordPolicy, str]:
 
 @router.post("", response_model=UserResponse, status_code=status.HTTP_201_CREATED)
 async def create_user(body: CreateUserRequest, current_user: SuperAdmin, db: DB) -> User:
-    # Check uniqueness
-    existing = await db.execute(
-        select(User).where((User.username == body.username) | (User.email == body.email))
-    )
+    # Check uniqueness. A name the database cannot hold has no duplicate to find;
+    # a missing step-up below still writes its row (#7469).
+    taken = User.email == body.email
+    if is_storable(body.username):
+        taken = or_(taken, User.username == body.username)
+    existing = await db.execute(select(User).where(taken))
     # .first(), not scalar_one_or_none(): the username can belong to one row and
     # the email to another, and two matches must still be a 409, not a 500.
     if existing.scalars().first() is not None:
@@ -330,6 +419,9 @@ async def create_user(body: CreateUserRequest, current_user: SuperAdmin, db: DB)
             resource_id=body.username,
             resource_display=f"superadmin {body.username}",
         )
+
+    # After the step-up above, which commits and would release the name lock.
+    await _refuse_taken_name(db, body.username)
 
     if provider is not None:
         # #1291 — a pending external account: bound to the provider, no
@@ -407,6 +499,7 @@ async def get_user(user_id: uuid.UUID, current_user: SuperAdmin, db: DB) -> User
     user = await db.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    user.api_token_count = await count_live_api_tokens(db, user.id)  # type: ignore[attr-defined]
     return user
 
 
@@ -443,8 +536,8 @@ async def update_user(
         )
 
     # Disabling the account, or clearing its flag, must not leave the install
-    # without an active superadmin — only the CLI recovery recipe could then
-    # administer it. Checked before any field is touched.
+    # without an active superadmin — only ``app.core.recover_admin`` on the
+    # host could then bring it back. Checked before any field is touched.
     if body.is_active is False or body.is_superadmin is False:
         target_id = user.id
 
@@ -454,8 +547,8 @@ async def update_user(
             if body.is_superadmin is False:
                 model.flagged.discard(target_id)
 
-        if await leaves_no_active_superadmin(db, _change):
-            await _refuse_last_superadmin(db, current_user, request, user, "update")
+        if refusal := await leaves_no_active_superadmin(db, _change):
+            await _refuse_last_superadmin(db, current_user, request, user, "update", refusal)
 
     method = None
     if body.is_superadmin and not user.is_superadmin:
@@ -510,46 +603,12 @@ async def update_user(
         # none can be in honest use while the account is disabled. The owner
         # or an admin mints new ones.
         #
-        # The account row is locked first: ``create_token`` re-reads the
-        # owner's ``is_active`` under a share lock, so a mint racing a disable
-        # either commits before the SELECT below (and is revoked by it) or
-        # waits for this commit and is refused.
-        await db.execute(select(User.id).where(User.id == user.id).with_for_update())
-        live = (
-            await db.execute(
-                select(APIToken.id, APIToken.name).where(
-                    APIToken.user_id == user.id, APIToken.is_active.is_(True)
-                )
-            )
-        ).all()
-        if live:
-            await db.execute(
-                update(APIToken)
-                .where(APIToken.id.in_([tid for tid, _ in live]))
-                .values(is_active=False)
-            )
-        # One row per token as well, shaped like the token's own revoke
-        # (PATCH ``is_active: false``), so a token's history says why it
-        # went inactive.
-        for tid, name in live:
-            db.add(
-                AuditLog(
-                    user_id=current_user.id,
-                    user_display_name=current_user.display_name,
-                    auth_source=current_user.auth_source,
-                    action="update",
-                    resource_type="api_token",
-                    resource_id=str(tid),
-                    resource_display=name,
-                    result="success",
-                    changed_fields=["is_active"],
-                    new_value={
-                        "is_active": False,
-                        "reason": "owner_enabled" if body.is_active else "owner_disabled",
-                    },
-                )
-            )
-        changes["api_tokens_revoked"] = len(live)
+        # The shared revoker locks the account row first (see its docstring)
+        # and writes one audit row per token.
+        revoked = await revoke_user_api_tokens(
+            db, current_user, user.id, "owner_enabled" if body.is_active else "owner_disabled"
+        )
+        changes["api_tokens_revoked"] = revoked
         user.is_active = body.is_active
     if body.is_superadmin is not None:
         user.is_superadmin = body.is_superadmin
@@ -566,13 +625,13 @@ async def update_user(
     return user
 
 
-@router.post("/{user_id}/reset-password", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/{user_id}/reset-password", response_model=TokenOutcome)
 async def reset_password(
     user_id: uuid.UUID,
     body: ResetPasswordRequest,
     current_user: SuperAdmin,
     db: DB,
-) -> None:
+) -> TokenOutcome:
     forbid_in_demo_mode("Admin password reset is disabled")
     user = await db.get(User, user_id)
     if user is None:
@@ -634,14 +693,133 @@ async def reset_password(
     # else's account, so all of the target's sessions die. Same revocation
     # statement ``/auth/logout`` uses.
     await revoke_live_sessions(db, UserSession.user_id == user.id)
+    # #1359 — API tokens are NOT sessions and survive a reset unless the
+    # caller opts in; the response says how many are still live.
+    tokens_revoked = 0
+    if body.revoke_api_tokens:
+        tokens_revoked = await revoke_user_api_tokens(db, current_user, user.id, "password_reset")
     audit = _audit(
         current_user, "reset_password", str(user.id), f"Reset password for {user.username}"
     )
+    new_value: dict = {"api_tokens_revoked": tokens_revoked} if body.revoke_api_tokens else {}
     if method:
-        audit.new_value = {"stepup_method": method}
+        new_value["stepup_method"] = method
+    if new_value:
+        audit.new_value = new_value
     db.add(audit)
     await db.commit()
     logger.info("password_reset", target=user.username, by=current_user.username)
+    return TokenOutcome(
+        api_tokens_revoked=tokens_revoked,
+        api_token_count=await count_live_api_tokens(db, user.id),
+    )
+
+
+@router.post("/{user_id}/reset-mfa", status_code=status.HTTP_204_NO_CONTENT)
+@token_write("Removes a user's second factor and ends their sessions.")
+async def reset_mfa(
+    user_id: uuid.UUID,
+    body: ResetMfaRequest,
+    request: Request,
+    current_user: SuperAdmin,
+    db: DB,
+) -> None:
+    """Remove another user's second factor, for one who lost their
+    authenticator and recovery codes (#7260).
+
+    Superadmin only, behind the caller's step-up, and it ends the user's
+    sessions as a password reset does. API tokens are untouched. Not for the
+    caller's own account: ``POST /auth/mfa/disable`` asks for a current code,
+    and this would let a stolen session and password do without one. Applies to
+    external accounts too, whose authenticator is used for step-ups. The
+    two-person approval module covers deletes and feature modules only, and
+    the Operator Copilot has no tool for this, on purpose.
+    """
+    forbid_in_demo_mode("Resetting a second factor is disabled")
+    user = await db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if user.id == current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "You cannot reset your own second factor here. Turn it off under Account, "
+                "which asks for a current code, or ask another superadmin."
+            ),
+        )
+
+    def _nothing_to_reset(name: str) -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"'{name}' has no second factor to reset.",
+        )
+
+    # Before the step-up, so that asking costs nothing and writes no audit row.
+    if not has_second_factor(user):
+        raise _nothing_to_reset(user.username)
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="user.mfa_reset",
+        resource_type="user",
+        resource_id=str(user.id),
+        resource_display=f"reset second factor of {user.username}",
+    )
+    # Locked, so that a sign-in's second step (which locks the same row) cannot
+    # open a session with the old factor after the revocation below.
+    await db.refresh(user, with_for_update=True)
+    if not has_second_factor(user):
+        raise _nothing_to_reset(user.username)
+    was_enabled = user.totp_enabled
+    reset_second_factor(user)
+    sessions = await revoke_live_sessions(db, UserSession.user_id == user.id)
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            user_display_name=current_user.display_name,
+            auth_source=current_user.auth_source,
+            source_ip=get_trusted_client_ip(request),
+            user_agent=clean_user_agent(request.headers.get("user-agent")),
+            action="user.mfa_reset",
+            resource_type="user",
+            resource_id=str(user.id),
+            resource_display=user.username,
+            result="success",
+            changed_fields=["totp_enabled", "totp_secret_encrypted", "recovery_codes_encrypted"],
+            new_value={
+                "stepup_method": method,
+                "sessions_revoked": sessions,
+                "was_enabled": was_enabled,
+            },
+        )
+    )
+    await db.commit()
+    logger.info("mfa_reset", target=user.username, by=current_user.username)
+
+
+@router.post("/{user_id}/revoke-api-tokens", response_model=TokenOutcome)
+@token_write("Revokes every API token a user holds; a credential mutation.")
+async def revoke_api_tokens(user_id: uuid.UUID, current_user: SuperAdmin, db: DB) -> TokenOutcome:
+    """Revoke every API token the user holds (#1359). The account stays
+    active and its sessions are untouched; the user mints new tokens. User
+    management is superadmin-only, so this takes the same gate."""
+    user = await db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    revoked = await revoke_user_api_tokens(db, current_user, user.id, "admin_revoke_all")
+    audit = _audit(
+        current_user,
+        "revoke_api_tokens",
+        str(user.id),
+        f"Revoked {revoked} API token(s) of {user.username}",
+    )
+    audit.new_value = {"api_tokens_revoked": revoked}
+    db.add(audit)
+    await db.commit()
+    logger.info("api_tokens_revoked", target=user.username, by=current_user.username, n=revoked)
+    return TokenOutcome(api_tokens_revoked=revoked, api_token_count=0)
 
 
 @router.post("/{user_id}/unlock", status_code=status.HTTP_204_NO_CONTENT)
@@ -678,6 +856,7 @@ async def unlock_account(
 async def link_provider(
     user_id: uuid.UUID,
     body: LinkProviderRequest,
+    request: Request,
     current_user: SuperAdmin,
     db: DB,
 ) -> User:
@@ -693,7 +872,9 @@ async def link_provider(
     provider with the account's username claims it and records the
     provider's id for the subject. Only this administrator action
     authorises that username match. Every session the account holds is
-    revoked, so nothing opened under the previous identity survives it.
+    revoked, so no session opened under the previous identity survives it.
+    API tokens are not sessions and survive unless ``revoke_api_tokens`` is
+    set (#1359); the response's ``api_token_count`` says how many are live.
 
     A local account cannot be linked. It has a password, and linking it
     would hand it to whoever holds that username at the provider, which is
@@ -715,6 +896,32 @@ async def link_provider(
                 "the same username there would sign in as it."
             ),
         )
+    # As a password reset does: the next sign-in under this username at the
+    # chosen provider claims the account, superadmin and all. Regardless of
+    # ``is_active`` (#1412).
+    method: str | None = None
+    # Moving an account to a provider that is off, or that no longer maps a
+    # superadmin group, can take away the last superadmin sign-in (#7375).
+    target_id, provider_id = user.id, provider.id
+
+    def _change(model: SuperadminModel) -> None:
+        model.linked[target_id] = provider_id
+
+    if refusal := await leaves_no_active_superadmin(db, _change):
+        await _refuse_last_superadmin(db, current_user, request, user, "update", refusal)
+    if await holds_superadmin(db, user.id):
+        method = await require_operator_stepup(
+            db,
+            current_user,
+            password=body.stepup_password,
+            totp_code=body.stepup_totp_code,
+            action="user.provider_linked",
+            resource_type="user",
+            resource_id=str(user.id),
+            resource_display=f"link superadmin {user.username} to {provider.name}",
+        )
+    if user.auth_provider_id != provider.id:
+        await _refuse_second_link(db, provider, user)
     old = {
         "auth_source": user.auth_source,
         "auth_provider_id": str(user.auth_provider_id) if user.auth_provider_id else None,
@@ -728,6 +935,9 @@ async def link_provider(
     # Sessions opened under the old identity must not outlive that, the
     # same reasoning as the admin password reset above (#400).
     await revoke_live_sessions(db, UserSession.user_id == user.id)
+    tokens_revoked = 0
+    if body.revoke_api_tokens:
+        tokens_revoked = await revoke_user_api_tokens(db, current_user, user.id, "provider_linked")
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -743,11 +953,14 @@ async def link_provider(
                 "auth_source": provider.type,
                 "auth_provider_id": str(provider.id),
                 "auth_provider": provider.name,
+                **({"api_tokens_revoked": tokens_revoked} if body.revoke_api_tokens else {}),
+                **({"stepup_method": method} if method else {}),
             },
         )
     )
     await db.commit()
     await db.refresh(user)
+    user.api_token_count = await count_live_api_tokens(db, user.id)  # type: ignore[attr-defined]
     logger.info(
         "user_provider_linked",
         target=user.username,
@@ -779,10 +992,13 @@ async def delete_user(
         for members in model.group_members.values():
             members.discard(target_id)
 
-    if await leaves_no_active_superadmin(db, _change):
-        await _refuse_last_superadmin(db, current_user, request, user, "delete")
+    if refusal := await leaves_no_active_superadmin(db, _change):
+        await _refuse_last_superadmin(db, current_user, request, user, "delete", refusal)
 
-    db.add(_audit(current_user, "delete", str(user.id), f"Deleted user {user.username}"))
+    # The user's row goes first: a sign-in counts its wrong answers on that row
+    # and audits afterwards, so taking the audit lock first here could deadlock.
     await db.delete(user)
+    await db.flush()
+    db.add(_audit(current_user, "delete", str(target_id), f"Deleted user {user.username}"))
     await db.commit()
     logger.info("user_deleted", username=user.username, by=current_user.username)

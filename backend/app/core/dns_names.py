@@ -37,12 +37,16 @@ from __future__ import annotations
 import ipaddress
 import re
 import unicodedata
+from collections.abc import Iterable
+from typing import NamedTuple
 
 import dns.name
 import dns.rdata
 import dns.rdataclass
 import dns.rdatatype
 import idna
+
+from app.core.address_text import parse_address
 
 # RFC 1035 §2.3.4 / RFC 2181 §11 — a label is ≤ 63 octets; a name is ≤ 255
 # octets on the wire including the length prefixes, which works out to a
@@ -133,8 +137,11 @@ def _strip_root(name: str) -> tuple[str, bool]:
     return name, False
 
 
-def validate_host_label(label: str, *, field: str = "hostname") -> str:
+def validate_host_label(label: str, *, field: str = "hostname", preserve_case: bool = False) -> str:
     """Validate a single RFC 1123 host label; return it lower-cased.
+
+    ``preserve_case`` keeps the label's case as typed (#5335); DNS is
+    case-insensitive, so the rule it is held to is unchanged.
 
     Non-ASCII input is normalized to its IDNA A-label first, so a unicode
     label is accepted and canonicalized rather than rejected.
@@ -149,17 +156,20 @@ def validate_host_label(label: str, *, field: str = "hostname") -> str:
             f"{field} label '{ascii_label}' is not a valid host label "
             "(letters, digits and hyphens only; no leading or trailing hyphen)"
         )
-    return ascii_label.lower()
+    return ascii_label if preserve_case else ascii_label.lower()
 
 
-def validate_hostname(name: str, *, field: str = "hostname") -> str:
+def validate_hostname(name: str, *, field: str = "hostname", preserve_case: bool = False) -> str:
     """Validate a dotted RFC 1123 host name; return the normalized form.
 
     Accepts a single label (``web01``) or a multi-label host name
     (``web01.corp.example.com``). Internationalized labels are converted to
     their ``xn--`` A-label form and the whole name is lower-cased. A single
     trailing root dot is tolerated on input but stripped from the result.
-    Raises ``ValueError`` on anything that is not a legal host name.
+    ``preserve_case`` leaves the case as typed (#5335): IPAM and DHCP
+    reservation names use it, everything derived into DNS is folded where the
+    record is written. Raises ``ValueError`` on anything that is not a legal
+    host name.
     """
     raw = name.strip()
     if not raw:
@@ -167,11 +177,28 @@ def validate_hostname(name: str, *, field: str = "hostname") -> str:
     body, _ = _strip_root(raw)
     if not body:
         raise ValueError(f"{field} must not be the root domain")
-    labels = [validate_host_label(lbl, field=field) for lbl in body.split(".")]
+    labels = [
+        validate_host_label(lbl, field=field, preserve_case=preserve_case)
+        for lbl in body.split(".")
+    ]
     normalized = ".".join(labels)
     if len(normalized) > MAX_NAME_LEN:
         raise ValueError(f"{field} '{normalized}' exceeds {MAX_NAME_LEN} characters")
     return normalized
+
+
+def hostname_text(name: str | None) -> str:
+    """A host name as it is stored: no surrounding space, no root dot."""
+    return (name or "").strip().rstrip(".")
+
+
+def same_dns_name(a: str | None, b: str | None) -> bool:
+    """True when DNS cannot tell ``a`` and ``b`` apart: case and a final dot
+    aside. Two such spellings publish the same records, so renaming one to the
+    other is no DNS change, though IPAM and a reservation store the new
+    spelling (#5335). No name at all equals no name.
+    """
+    return hostname_text(a).lower() == hostname_text(b).lower()
 
 
 def validate_dns_label(label: str, *, field: str = "name", allow_wildcard: bool = False) -> str:
@@ -658,7 +685,8 @@ def bind_check_names_error(
     check_owner: bool = True,
     check_target: bool = True,
 ) -> str | None:
-    """Why BIND's default ``check-names`` would refuse this record, or None.
+    """Why BIND's default ``check-names``, or its zone loader, would refuse
+    this record, or None.
 
     *owner* is the record's full owner name (relative owner + zone), *value*
     its stored value and *origin* the zone's name. MX and SRV values may carry
@@ -680,6 +708,16 @@ def bind_check_names_error(
         too_long = name_length_error(_owner_absolute(owner, origin), field=f"{rtype} record name")
         if too_long is not None:
             return too_long + "; BIND refuses a zone that holds it."
+        # #6098 — a delegation cannot be a wildcard (RFC 4592 section 4.2).
+        # The only record type BIND refuses at a wildcard owner: its zone
+        # loader rejects the whole zone, and a dynamic update drops it silently.
+        if rtype == "NS" and owner.strip().split(".", 1)[0] == "*":
+            return (
+                f"NS record name '{_owner_absolute(owner, origin).rstrip('.')}' is a "
+                "wildcard, which an NS record cannot be (RFC 4592): BIND refuses "
+                "the whole zone that holds it. Delegate each child name with its "
+                "own NS record."
+            )
     if check_target and value is not None and rtype in _TARGET_LENGTH_TYPES:
         tokens_ = value.split()
         if tokens_:
@@ -755,6 +793,51 @@ def sanitize_host_label(raw: str | None) -> str:
     return s[:MAX_LABEL_LEN].strip("-")
 
 
+def host_of_fqdn(raw: str | None) -> str | None:
+    """The host label of a name a server reports fully qualified (#6196).
+
+    Windows DHCP reports a lease's ``HostName`` as ``host.domain``. IPAM holds
+    a host name and publishes it in the subnet's own zone, so only the first
+    label is kept, whatever the domain. An IP address is not a qualified name
+    and is left as it is.
+    """
+    name = (raw or "").strip().rstrip(".")
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        name = next((label for label in name.split(".") if label), "")
+    return name or None
+
+
+def reported_reservation_name(
+    reported: str | None, stored: str | None, domains: Iterable[str | None]
+) -> str:
+    """The name to hold for a reservation a Windows server reports (#6196).
+
+    Unlike a lease's, a reservation's name is free text an operator may have
+    typed, so only a domain is taken off it:
+
+    * Windows renames a reservation to the client's full name when the client
+      takes it. When that is just ``stored`` with a domain added (one of
+      ``domains``, or any with a dot in it), ``stored`` is kept.
+    * Otherwise a suffix that is one of ``domains`` (the scope's and subnet's
+      own) is cut off.
+    * A name in any other domain, or with other dots, is taken as reported.
+    """
+    name = (reported or "").strip().rstrip(".")
+    kept = (stored or "").strip().rstrip(".")
+    known = {d.strip().strip(".").lower() for d in domains if d and d.strip(". ")}
+    lowered = name.lower()
+    if kept and lowered.startswith(f"{kept.lower()}."):
+        suffix = lowered[len(kept) + 1 :]
+        if suffix in known or "." in suffix:
+            return kept
+    for domain in sorted(known, key=len, reverse=True):
+        if lowered.endswith(f".{domain}"):
+            return name[: -len(domain) - 1]
+    return name
+
+
 def sanitize_hostname(raw: str | None) -> str:
     """Fold a raw client hostname into a safe LDH host name (``""`` if empty).
 
@@ -776,6 +859,20 @@ def sanitize_hostname(raw: str | None) -> str:
     while labels and len(".".join(labels)) > MAX_NAME_LEN:
         labels.pop()
     return ".".join(labels)
+
+
+def sanitize_hostname_keep_case(raw: str | None) -> str:
+    """:func:`sanitize_hostname`, but a name that is already a legal host name
+    keeps its case (#5335).
+
+    For a reservation a DHCP server reports back: the server holds the name
+    the operator typed, and folding it would lower-case the reservation on the
+    next poll. Anything that needs repair is folded exactly as before.
+    """
+    name = (raw or "").strip()
+    if _is_host_name(name):
+        return name
+    return sanitize_hostname(raw)
 
 
 # ── Integration-mirrored names (#1459) ────────────────────────────────────
@@ -870,7 +967,9 @@ def structured_rdata_error(
     return None
 
 
-def validate_optional_hostname(v: str | None, *, field: str = "hostname") -> str | None:
+def validate_optional_hostname(
+    v: str | None, *, field: str = "hostname", preserve_case: bool = False
+) -> str | None:
     """An optional host name: ``None`` stays ``None``, blank becomes ``""``.
 
     A whitespace-only value is "no hostname", not a hostname of spaces: kept
@@ -882,7 +981,7 @@ def validate_optional_hostname(v: str | None, *, field: str = "hostname") -> str
         return None
     if v.strip() == "":
         return ""
-    return validate_hostname(v, field=field)
+    return validate_hostname(v, field=field, preserve_case=preserve_case)
 
 
 def host_in_zone_error(hostname: str, zone_name: str, *, field: str = "hostname") -> str | None:
@@ -964,6 +1063,106 @@ def publishable_host_owner_error(hostname: str | None) -> str | None:
 HOSTNAME_TARGET_RECORD_TYPES = frozenset({"CNAME", "NS", "PTR", "DNAME", "ALIAS"})
 
 
+# ── Stored and served form of a record (#6749) ───────────────────────────
+# Where the rdata holds a domain name. Everything else in a value is left
+# alone, so free text (TXT, a NAPTR regexp) keeps its letters.
+_WHOLE_VALUE_NAME_TYPES = HOSTNAME_TARGET_RECORD_TYPES
+_LAST_TOKEN_NAME_TYPES = frozenset({"MX", "SRV", "NAPTR"})
+_LAST_TOKEN_RE = re.compile(r"^(?P<head>(?:.*\s)?)(?P<name>\S+)(?P<tail>\s*)\Z", re.DOTALL)
+_SVCB_TARGET_RE = re.compile(r"^(?P<head>\s*\d+\s+)(?P<name>[^\s\"=]+)(?P<tail>.*)\Z", re.DOTALL)
+
+
+class RecordFields(NamedTuple):
+    value: str
+    priority: int | None
+    weight: int | None
+    port: int | None
+
+
+def _target_parts(record_type: str, value: str) -> tuple[str, str, str]:
+    """``(before, name, after)`` for the domain name in *value*; ``name`` is
+    empty when the type holds none."""
+    rtype = record_type.upper()
+    if rtype in _WHOLE_VALUE_NAME_TYPES:
+        name = value.strip()
+        start = value.find(name)
+        return value[:start], name, value[start + len(name) :]
+    pattern = None
+    if rtype in _LAST_TOKEN_NAME_TYPES:
+        pattern = _LAST_TOKEN_RE
+    elif rtype in ("SVCB", "HTTPS"):
+        pattern = _SVCB_TARGET_RE
+    m = pattern.match(value) if pattern else None
+    if m is None or m["name"].startswith('"'):
+        return value, "", ""
+    return m["head"], m["name"], m["tail"]
+
+
+def dns_form_target(record_type: str, value: str) -> str:
+    """*value* with the domain name it points at in DNS form (#6749).
+
+    A label holding a letter outside ASCII becomes its ``xn--`` form by the
+    same IDNA standard record names and zone names are held to. ASCII labels,
+    their case and a final dot (or the lack of one, which makes the name
+    relative) stay exactly as written. A name the codec refuses is returned
+    as it is: ``record_value_error`` refuses it on save, and a row stored
+    before is left as it was. The DNS agent has the same rule
+    (``spatium_dns_agent.dns_form``).
+    """
+    if value.isascii():
+        return value
+    rtype = record_type.upper()
+    before, name, after = _target_parts(rtype, value)
+    # Around a whole-value name there is only whitespace; a wide one (U+3000,
+    # pasted with the name) would be served as part of it.
+    if rtype in _WHOLE_VALUE_NAME_TYPES:
+        before = before if before.isascii() else ""
+        after = after if after.isascii() else ""
+    if name.isascii():
+        return f"{before}{name}{after}" if name else value
+    try:
+        name = ".".join(_to_ascii_label(label) for label in name.split("."))
+    except ValueError:
+        return value
+    return f"{before}{name}{after}"
+
+
+def _inline_number(token: str) -> int | None:
+    if token.isascii() and token.isdigit() and int(token) <= 65535:
+        return int(token)
+    return None
+
+
+def canonical_record_fields(
+    record_type: str,
+    value: str,
+    priority: int | None = None,
+    weight: int | None = None,
+    port: int | None = None,
+) -> RecordFields:
+    """A record's value and structured fields as they are stored and served.
+
+    The one helper every way of writing a record, and every reader of rows
+    stored before it, goes through. Idempotent.
+
+    An MX or SRV value may hold its numbers (``10 mail.example.com.``, as
+    many tools print it). They move to their fields (#6797), and they win over
+    a field that says otherwise, because that is what BIND9 and PowerDNS serve
+    for such a value. Left in place they were written twice.
+    """
+    rtype = record_type.upper()
+    tokens = value.split()
+    if rtype == "MX" and len(tokens) == 2:
+        if (number := _inline_number(tokens[0])) is not None:
+            value, priority = tokens[1], number
+    elif rtype == "SRV" and len(tokens) == 4:
+        numbers = [_inline_number(t) for t in tokens[:3]]
+        if None not in numbers:
+            value = tokens[3]
+            priority, weight, port = numbers
+    return RecordFields(dns_form_target(rtype, value), priority, weight, port)
+
+
 def record_value_error(
     record_type: str,
     value: str,
@@ -986,6 +1185,7 @@ def record_value_error(
       (:func:`structured_rdata_error`).
     """
     rtype = record_type.upper()
+    value = dns_form_target(rtype, value)
     if contains_control_chars(value):
         return (
             f"{rtype} record value contains a control character or newline, "
@@ -1001,11 +1201,14 @@ def record_value_error(
             return str(exc)
         return None
     if rtype not in ("A", "AAAA"):
+        target = _target_parts(rtype, value)[1]
+        if not target.isascii():
+            return f"{rtype} record target '{target}' is not a valid internationalized name"
         return structured_rdata_error(
             rtype, value, priority=priority, weight=weight, port=port, origin=origin
         )
     try:
-        parsed = ipaddress.ip_address(value.strip())
+        parsed = parse_address(value.strip())
     except ValueError:
         parsed = None
     if parsed is not None and (

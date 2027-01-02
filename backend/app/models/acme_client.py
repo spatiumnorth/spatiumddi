@@ -130,6 +130,12 @@ class ACMEOrder(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # entry is treated as the subject CN by the finalize CSR builder.
     domains: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
 
+    # The CA directory the order was placed under (#5361). The account's
+    # ``directory_url`` is editable, so ``run_order`` refuses an order whose
+    # account has since been re-pointed at another CA. NULL on orders that
+    # predate the column; ``run_order`` pins those on first run.
+    directory_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+
     # Challenge type. Phase 1 only solves ``dns-01``; the column gives
     # HTTP-01 / TLS-ALPN-01 a seam without a migration.
     challenge_type: Mapped[str] = mapped_column(

@@ -36,7 +36,10 @@ vi.mock("@/lib/api", async (importOriginal) => {
   };
 });
 
-import { RESTORE_IN_FLIGHT_KEY } from "@/lib/restoreInFlight";
+import {
+  RESTORE_IN_FLIGHT_KEY,
+  restoreClearedPasswords,
+} from "@/lib/restoreInFlight";
 
 const { BackupTargetsSection } = await import("./BackupTargetsSection");
 
@@ -93,7 +96,7 @@ async function openModal(p: BackupManifestPreviewResponse | Error) {
     ) as ReactElement,
   );
   fireEvent.click(await screen.findByTitle("Expand archives"));
-  fireEvent.click(await screen.findByTitle("Restore from this archive"));
+  fireEvent.click(await screen.findByLabelText("Restore from this archive"));
 }
 
 async function fillAndApply() {
@@ -114,10 +117,36 @@ describe("destination restore sign-in note (#4676)", () => {
       filename: NAME,
       duration_ms: 5,
       warnings: ["note"],
+      sessions_ended: 1,
     });
     await fillAndApply();
     await screen.findByText("Close");
     expect(sessionStorage.getItem(RESTORE_IN_FLIGHT_KEY)).not.toBeNull();
+  });
+
+  it("is cleared when the restore left the sessions alone (#6620)", async () => {
+    await openModal(preview("custom"));
+    restoreFromArchive.mockResolvedValue({
+      success: true,
+      filename: NAME,
+      duration_ms: 5,
+      warnings: ["note"],
+      sessions_ended: null,
+    });
+    await fillAndApply();
+    await screen.findByText("Close");
+    expect(sessionStorage.getItem(RESTORE_IN_FLIGHT_KEY)).toBeNull();
+  });
+
+  it("says from the press on that the passwords are gone (#6695)", async () => {
+    await openModal({ ...preview("plain"), secrets_excluded: true });
+    restoreFromArchive.mockReturnValue(new Promise(() => {}));
+    fireEvent.click(
+      await screen.findByLabelText(/I understand nobody can sign in/),
+    );
+    await fillAndApply();
+    await vi.waitFor(() => expect(restoreFromArchive).toHaveBeenCalled());
+    expect(restoreClearedPasswords()).toBe(true);
   });
 
   it("is cleared when the restore is refused", async () => {

@@ -120,6 +120,14 @@ operator-settable lifecycle values
 (`IP_STATUSES_OPERATOR_SETTABLE`) from integration-owned ones
 (`IP_STATUSES_INTEGRATION_OWNED`); an operator override stamps
 `user_modified_at` and locks the row from future reconciler overwrites.
+An override is a change of the host name, description, status, MAC or DUID
+by a person, however it is made (#6870): Edit address, Bulk edit, an address
+import or a NetBox / phpIPAM import with Overwrite, Populate from DNS, Mark as
+Orphan and its Restore. A write that changes none of those values, or only tags,
+custom fields, role or icon, locks nothing. A DHCP reservation that takes over a
+mirrored address locks it too, and releasing the reservation hands the address
+back to the mirror. A locked address an integration still mirrors is never freed
+to `available` by releasing a reservation: it reads `allocated`.
 
 ---
 
@@ -139,7 +147,7 @@ The core hierarchy is a strict containment tree:
 
 | Model | Table | Key FKs |
 |---|---|---|
-| `IPSpace` | `ip_space` | optional `vrf_id`, `asn_id`, `customer_id`, `dhcp_server_group_id` (all `SET NULL`) |
+| `IPSpace` | `ip_space` | optional `vrf_id`, `asn_id`, `customer_id`, `dhcp_server_group_id` (all `SET NULL`); optional `tenant_id` → `tenant` (`RESTRICT`, #4263) |
 | `IPBlock` | `ip_block` | `space_id` (`CASCADE`), `parent_block_id` → self (`CASCADE`), optional `vrf_id` / `asn_id` / `customer_id` / `site_id` / `ipam_template_id` |
 | `Subnet` | `subnet` | `space_id` (`RESTRICT`), `block_id` (`RESTRICT`), `router_zone_id` / `vlan_ref_id` (`SET NULL`) |
 | `IPAddress` | `ip_address` | `subnet_id` (`CASCADE`); optional `dns_zone_id` / `dns_record_id` (`SET NULL`), `nmap_scan_id` |
@@ -147,6 +155,9 @@ The core hierarchy is a strict containment tree:
 Notes:
 
 - `IPSpace.is_default` flags a single "simplified deployment" space.
+- `IPSpace.tenant_id` is the multi-tenancy boundary (#4263): blocks, subnets and
+  addresses belong to the tenant of their space. Space names are unique per tenant
+  (two partial unique indexes), install-wide among spaces with no tenant.
 - Block ↔ subnet overlap is enforced at the application layer using the
   PostgreSQL `cidr &&` operator (see IPAM.md); `IPAddress` is unique per
   `(subnet_id, address)`.
@@ -170,6 +181,25 @@ Supporting IPAM tables:
 | `SubnetUtilizationHistory` | `subnet_utilization_history` | append-only per-subnet utilization samples |
 | `IpMacHistory` | `ip_mac_history` | observed IP ↔ MAC sightings (arpwatch-style) |
 | `MACAllowlist` | `mac_allowlist` | known-MAC allowlist for new-device detection |
+
+### Subnet holds (#4492)
+
+`subnet_hold` (`models/subnet_hold.py`) is a claim on address space, not a
+subnet: it carries no gateway row, placeholder addresses, reverse zone or DHCP
+scope.
+
+| Column | Notes |
+|---|---|
+| `space_id` | `ip_space` (`CASCADE`) |
+| `block_id` | the block the CIDR sat in at creation (`SET NULL`); informational |
+| `network` | `CIDR`; no two active holds, and no hold and subnet, overlap in a space |
+| `reason` | free text, required on create |
+| `status` | `active` (blocks allocation) / `converted` / `released` |
+| `expires_at` | optional; an expired active hold keeps holding and is flagged `expired` |
+| `owner_user_id`, `owner_group_id`, `customer_id` | optional owners (`SET NULL`) |
+| `converted_subnet_id` | the subnet a `convert` created; no FK, so deleting the subnet leaves the history row |
+
+Registered in the backup IPAM section and the factory-reset IPAM section.
 
 ### VLAN / VXLAN
 
@@ -257,7 +287,7 @@ memfile.
 | Model | Table | Key FKs / constraints |
 |---|---|---|
 | `DHCPServerGroup` | `dhcp_server_group` | unique `name` |
-| `DHCPServer` | `dhcp_server` | `server_group_id` (`SET NULL`), optional `appliance_id` (`CASCADE`); unique `name`; unique `agent_id` |
+| `DHCPServer` | `dhcp_server` | `server_group_id` (`SET NULL`), optional `appliance_id` (`CASCADE`); unique `name` and unique `agent_id` among the servers that are not being removed (`removing_at`, #6977) |
 | `DHCPScope` | `dhcp_scope` | `group_id` + `subnet_id` (`CASCADE`); unique `(group_id, subnet_id)`; optional `pxe_profile_id` (`SET NULL`) |
 | `DHCPPool` | `dhcp_pool` | `scope_id` (`CASCADE`) |
 | `DHCPStaticAssignment` | `dhcp_static_assignment` | `scope_id` (`CASCADE`); unique `(scope_id, mac_address)` and `(scope_id, ip_address)` |
@@ -275,6 +305,7 @@ Supporting tables:
 | `DHCPPXEProfile` / `DHCPPXEArchMatch` | `dhcp_pxe_profile` / `dhcp_pxe_arch_match` | PXE / iPXE per-arch provisioning |
 | `DHCPPhoneProfile` / `DHCPPhoneProfileScope` | `dhcp_phone_profile` / `dhcp_phone_profile_scope` | VoIP phone option profiles |
 | `DHCPObservedResponder` / `DHCPResponderAllowlist` | `dhcp_observed_responder` / `dhcp_responder_allowlist` | rogue-DHCP detection |
+| `DHCPDiscoverRate` | `dhcp_discover_rate` | latest per-MAC / per-relay DISCOVER-rate reading from the agent DISCOVER watch (#4737) |
 | `DHCPFingerprint` | `dhcp_fingerprint` | passive fingerprint records (`dhcp_fingerprint.py`) |
 
 ---
@@ -347,8 +378,9 @@ Permission grammar: [PERMISSIONS.md](PERMISSIONS.md).
 
 | Model | Table | Notes |
 |---|---|---|
+| `Tenant` | `tenant` | multi-tenancy boundary (#4263): unique case-insensitive `name`, optional `customer_id` (`SET NULL`); referenced `RESTRICT` by `ip_space.tenant_id`, `group.tenant_id` and `api_token.tenant_id` |
 | `User` | `user` | unique `username` / `email`; nullable `hashed_password` (external-auth users) |
-| `Group` | `group` | membership container |
+| `Group` | `group` | membership container; optional `tenant_id` binds its members to a tenant (#4263); name unique per tenant |
 | `Role` | `role` | `is_builtin` flag; `permissions` JSONB (`{action, resource_type, resource_id?}`) |
 | `APIToken` | `api_token` | hashed token; `scope`, `allowed_paths`, coarse `scopes`; `user_id` (`CASCADE`), `created_by_user_id` (`RESTRICT`) |
 | `UserSession` | `user_session` | active session rows |
@@ -381,6 +413,7 @@ an endpoint cleans up its mirrored rows).
 | `KubernetesCluster` | `kubernetes_cluster` | nodes / services / LB IPs |
 | `DockerHost` | `docker_host` | container network IPs |
 | `ProxmoxNode` | `proxmox_node` | bridges / SDN VNets / guest IPs |
+| `VSphereTarget` | `vsphere_target` | vCenter VM guest IPs + ESXi hosts named by IP (#4740) |
 | `TailscaleTenant` | `tailscale_tenant` | tailnet device IPs |
 | `UnifiController` | `unifi_controller` | UniFi networks + clients |
 | `CloudEndpoint` | `cloud_endpoint` | AWS / Azure / GCP instance / public / LB IPs |
@@ -388,9 +421,17 @@ an endpoint cleans up its mirrored rows).
 
 The reconciler FKs live on the IPAM rows: e.g.
 `IPAddress.kubernetes_cluster_id`, `docker_host_id`, `proxmox_node_id`,
-`tailscale_tenant_id`, `unifi_controller_id`, `cloud_endpoint_id`,
+`tailscale_tenant_id`, `vsphere_target_id`, `unifi_controller_id`, `cloud_endpoint_id`,
 `opnsense_router_id` (all `CASCADE`), with parallel columns on `IPBlock`
 and `Subnet` where the mirror creates structure.
+
+The commercial-DDI mirror (#4729) is the exception to that last paragraph: it
+mirrors into its own store, never into IPAM. `DDIMirrorTarget`
+(`ddi_mirror_target`: source URL, Fernet-encrypted password, interval, last sync
+state and per-run report) owns `DDIMirrorObject` rows (`ddi_mirror_object`: kind,
+the source's own object ref, name, view, value, comment, extra data) through a
+`CASCADE` FK, unique on `(target_id, kind, source_ref)`. No IPAM / DNS / DHCP
+table carries a column for it.
 
 The NetBox importer (`models` provenance columns, not a continuous
 mirror) and the cloud DNS drivers are documented in
@@ -443,7 +484,12 @@ Files: [`conformity.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/ba
 A `ConformityPolicy` pass→fail transition can emit an `AlertEvent`
 against the policy's wired `AlertRule`. The two-person-rule governance
 flow (default-off `governance.approvals` module) gates the six delete
-handlers through `ChangeRequest` + `ApprovalPolicy`.
+handlers through `ChangeRequest` + `ApprovalPolicy`, and, since #717, the
+multi-row address delete (`POST /ipam/addresses/bulk-delete`) under a
+`bulk_delete:ip_address` policy whose `min_count` is compared with the number
+of ids sent. A request waiting for an approver opens a `change_request_pending`
+alert event (seeded rule, silent while the module is off), delivered by the
+rule's own syslog / webhook / SMTP channels.
 
 `change_request` carries **both** governance flows, split by `origin`:
 
@@ -532,6 +578,7 @@ Each row records *who* (`user_id`, `user_display_name`, `auth_source`,
 | `EventOutbox` | `event_outbox` | one delivery attempt: pending / in-flight / delivered / failed / dead; `subscription_id` (`CASCADE`) |
 | `AuditForwardTarget` | `audit_forward_target` | SIEM / syslog forward destination |
 | `InternalError` | `internal_error` | captured unhandled exceptions for the diagnostics surface |
+| `InternalErrorOccurrence` | `internal_error_occurrence` | one row per recorded occurrence of an `internal_error` (newest 50 per error; `occurrence_count` stays the exact total; FK cascade; #5067) |
 
 The log-entry and metric-sample tables are append-only operator-triage
 data (short retention) — longer history belongs in Loki / Prometheus per
@@ -553,6 +600,7 @@ OBSERVABILITY.md, not these tables.
 | `WolSchedule` / `WolRun` / `WolRunTarget` | `wol_schedule` / `wol_run` / `wol_run_target` | `wol_schedule.py` | Scheduled Wake-on-LAN (#586) — recurring cron/tag-targeted job + per-fire run history + per-host outcome. `wol_schedule.verify_method` picks the liveness source (`ping` / `tcp` / `seen` / `auto`, #596). `wol_run.verify_params` (JSONB, nullable) is the per-run verify+re-wake config snapshot for ad-hoc runs (`schedule_id IS NULL`, `trigger='adhoc'`), which have no parent schedule row to read it from; NULL on scheduled runs. `wol_schedule.verify_alert_enabled` mutes the `wol_wake_failed` alert per schedule; `wol_run_target.verify_evidence` (JSONB, nullable) is the ordered trail of every liveness source consulted on the final pass |
 | `WolCalendar` / `WolCalendarEvent` | `wol_calendar` / `wol_calendar_event` | `wol_schedule.py` | subscribed iCal/CalDAV calendar (Fernet password) whose flattened all-day spans gate scheduled wakes |
 | `TLSCertTarget` / `TLSCertProbe` | `tls_cert.py` | cert-expiry monitoring targets + probe results |
+| `CTWatchDomain` / `CTWatchCertificate` / `CTWatchAllowedIssuer` | `ct_watch.py` | scheduled Certificate Transparency watch (#4735): watched domains, logged certificates (unique per domain + issuer + serial), expected-issuer allow-list |
 | `FirewallPolicy` / `FirewallRule` / `FirewallAlias` / `FirewallApplyState` | `firewall.py` | per-appliance host firewall config |
 | `ACMEAccount` | `acme.py` | ACME DNS-01 *provider* account |
 | `ACMEClientAccount` / `ACMEOrder` / `ACMEHTTPChallenge` | `acme_client.py` | embedded ACME *client* (Let's Encrypt Web UI cert) |

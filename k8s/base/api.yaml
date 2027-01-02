@@ -51,6 +51,18 @@ spec:
         - name: api
           image: ghcr.io/spatiumnorth/spatiumddi-api:latest
           imagePullPolicy: Always
+          # #1250 — non-root, bounding set narrowed to the runtime default's
+          # NET_RAW + NET_BIND_SERVICE. NOT ``drop: [ALL]`` and NOT
+          # ``allowPrivilegeEscalation: false``: nmap / tcpdump carry FILE
+          # capabilities, which ``no_new_privs`` disables and a bounding set
+          # without them refuses to exec. Nothing is added, so Pod Security
+          # ``baseline`` still admits the pod.
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            capabilities:
+              drop: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "MKNOD", "SETFCAP", "SETGID", "SETPCAP", "SETUID", "SYS_CHROOT", "AUDIT_WRITE"]
           ports:
             - name: http
               containerPort: 8000
@@ -111,11 +123,13 @@ spec:
             # the sentinel:// URLs below. The URLs cannot live in the
             # ConfigMap: interpolation only expands in an env `value`,
             # and a ConfigMap must never carry a credential. Same
-            # wiring as the umbrella chart's commonEnv. REDIS_URL
-            # lists every Sentinel by its per-pod headless DNS name so
-            # one is reachable mid-failover; the Celery URLs go through
-            # the `redis-sentinel` Service (backend/app/core/
-            # redis_client.py, backend/app/celery_app.py).
+            # wiring as the umbrella chart's commonEnv. All three list
+            # every Sentinel by its per-pod headless DNS name, so that
+            # another one is asked when one does not answer. Celery
+            # wants a whole URL for each, joined with ";" (#7103);
+            # the `\` at the end of a line only wraps the value
+            # (backend/app/core/redis_client.py, backend/app/
+            # celery_app.py).
             - name: REDIS_PASSWORD
               valueFrom:
                 secretKeyRef:
@@ -136,9 +150,13 @@ spec:
             - name: REDIS_URL
               value: "sentinel://:$(REDIS_PASSWORD)@redis-0.redis-headless.spatiumddi.svc.cluster.local:26379,redis-1.redis-headless.spatiumddi.svc.cluster.local:26379,redis-2.redis-headless.spatiumddi.svc.cluster.local:26379/0"
             - name: CELERY_BROKER_URL
-              value: "sentinel://:$(REDIS_PASSWORD)@redis-sentinel:26379/1"
+              value: "sentinel://:$(REDIS_PASSWORD)@redis-0.redis-headless.spatiumddi.svc.cluster.local.:26379/1;\
+                sentinel://:$(REDIS_PASSWORD)@redis-1.redis-headless.spatiumddi.svc.cluster.local.:26379/1;\
+                sentinel://:$(REDIS_PASSWORD)@redis-2.redis-headless.spatiumddi.svc.cluster.local.:26379/1"
             - name: CELERY_RESULT_BACKEND
-              value: "sentinel://:$(REDIS_PASSWORD)@redis-sentinel:26379/2"
+              value: "sentinel://:$(REDIS_PASSWORD)@redis-0.redis-headless.spatiumddi.svc.cluster.local.:26379/2;\
+                sentinel://:$(REDIS_PASSWORD)@redis-1.redis-headless.spatiumddi.svc.cluster.local.:26379/2;\
+                sentinel://:$(REDIS_PASSWORD)@redis-2.redis-headless.spatiumddi.svc.cluster.local.:26379/2"
           # Liveness — "process responds to HTTP". Deliberately shallow:
           # a transient Postgres blip should not trigger a pod restart.
           #
@@ -150,6 +168,17 @@ spec:
           # saw it as recurring ~1 min windows of bare nginx 502s. Every other
           # workload in this chart already sets timeoutSeconds; the api was
           # the one omission.
+          #
+          # #6289 — neither probe below runs until the startup probe has
+          # passed once, so a start slowed by a busy node gets 10 minutes
+          # (5 s x 120) instead of being killed by liveness.
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: 8000
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 120
           livenessProbe:
             httpGet:
               path: /health/live
@@ -159,7 +188,7 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 4
           # Readiness — "can actually serve traffic". /health/ready
-          # checks DB + Redis connectivity, so an api pod that can't
+          # checks DB + schema (Redis is reported, not gated, #5634), so an api pod that can't
           # reach its dependencies is taken out of the LB rotation
           # instead of returning 5xx to clients.
           readinessProbe:

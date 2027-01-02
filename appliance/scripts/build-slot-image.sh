@@ -173,11 +173,16 @@ echo "→ Writing image-baseline /etc/fstab into slot…"
 # slot swap keeps every operator mount. ``nofail`` on STATE so an
 # appliance imaged before the #276 partition layout (no STATE
 # partition) still boots after a slot upgrade — it just runs without
-# the render service's STATE source.
+# the render service's STATE source. ``nofail`` on the ESP for the
+# same reason spatium-install gives it (#1027): on a mirror the label
+# ``ESP`` is on the first disk only, so without it a survivor that
+# booted from the second disk waits 90 s for that mount and then
+# drops into emergency mode (#5712). test_slot_image_fstab_5712.py
+# fails when the two files disagree.
 cat > "$WORK/slot-mnt/etc/fstab" <<'FSTAB'
 LABEL=var    /var                    ext4   defaults                              0 2
 LABEL=state  /var/lib/spatium-state  ext4   defaults,nofail                       0 2
-LABEL=ESP    /boot/efi               vfat   fmask=0133,dmask=0022,shortname=winnt 0 2
+LABEL=ESP    /boot/efi               vfat   fmask=0133,dmask=0022,shortname=winnt,nofail 0 2
 tmpfs        /tmp                     tmpfs  nosuid,nodev,noexec,mode=1777         0 0
 FSTAB
 mkdir -p "$WORK/slot-mnt/var/lib/spatium-state"

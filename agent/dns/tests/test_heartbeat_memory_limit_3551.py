@@ -47,7 +47,7 @@ def test_the_limit_rides_on_the_heartbeat(agent_cfg: AgentConfig, monkeypatch) -
     monkeypatch.setattr(hb_mod, "cgroup_memory_limit_bytes", lambda: 1 << 30)
     hb = HeartbeatClient(agent_cfg, ["tok"])
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(hb, "_client", lambda: _Client(sent, refuse=False))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _Client(sent, refuse=False))
     hb.send_once()
     assert sent[0]["memory_limit_bytes"] == 1 << 30
 
@@ -56,7 +56,7 @@ def test_no_limit_is_reported_as_null(agent_cfg: AgentConfig, monkeypatch) -> No
     monkeypatch.setattr(hb_mod, "cgroup_memory_limit_bytes", lambda: None)
     hb = HeartbeatClient(agent_cfg, ["tok"])
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(hb, "_client", lambda: _Client(sent, refuse=False))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _Client(sent, refuse=False))
     hb.send_once()
     assert "memory_limit_bytes" in sent[0]
     assert sent[0]["memory_limit_bytes"] is None
@@ -69,7 +69,7 @@ def test_an_older_control_plane_that_refuses_the_field_still_gets_heartbeats(
     hb = HeartbeatClient(agent_cfg, ["tok"])
     hb.pending_acks.append({"op_id": "a", "result": "ok"})
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(hb, "_client", lambda: _Client(sent, refuse=True))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _Client(sent, refuse=True))
 
     hb.send_once()
     assert "memory_limit_bytes" in sent[0]

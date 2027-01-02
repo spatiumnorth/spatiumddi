@@ -40,7 +40,11 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import HTTPException
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel
+
+from app.core.json_equality import json_equal
+from app.services.audit_redact import is_secret_field_name, redact_audit_value
 
 
 def resolve_update_changes(
@@ -74,6 +78,26 @@ def resolve_update_changes(
             ),
         )
     return {k: v for k, v in changes.items() if v is not None or k in clearable_set}
+
+
+def apply_clear_list(body: BaseModel, clear: Collection[str]) -> None:
+    """Turn a ``clear`` list into explicit nulls on ``body`` (#1211).
+
+    A generated client cannot send ``null`` for an optional property (swift-
+    openapi-generator encodes a ``nil`` optional by omitting the key, which the
+    ``exclude_unset`` handlers read as "unchanged"), and #907 publishes the
+    nullable fields as plain scalars anyway. So an update schema offers
+    ``clear: ["ttl", ...]``, a plain string array. Called from the schema's
+    ``model_validator``: each named field becomes ``None`` and is marked as set,
+    exactly as if the client had sent the explicit null, so every handler's
+    existing null handling applies unchanged. Naming a field in ``clear`` AND
+    giving it a value is contradictory, a 422 rather than a guess.
+    """
+    both = sorted(k for k in clear if getattr(body, k) is not None)
+    if both:
+        raise ValueError(f"{', '.join(both)}: cannot both be given a value and listed in clear")
+    for k in clear:
+        setattr(body, k, None)
 
 
 class _Empty:
@@ -121,7 +145,7 @@ def _same(old: Any, new: Any, *, unordered: bool) -> bool:
     a, b = _norm(old), _norm(new)
     if unordered and isinstance(a, list) and isinstance(b, list):
         return sorted(map(repr, a)) == sorted(map(repr, b))
-    return bool(a == b)
+    return json_equal(a, b)
 
 
 def snapshot(obj: Any, keys: Iterable[str]) -> dict[str, Any]:
@@ -155,4 +179,66 @@ def changed_keys(
     ]
 
 
-__all__ = ["changed_keys", "resolve_update_changes", "snapshot"]
+# A single audited value longer than this is cut (a long TXT / DKIM record, a
+# big option blob) so one edit cannot bloat the append-only audit table.
+AUDIT_VALUE_MAX_CHARS = 2048
+
+
+def audit_value(value: Any) -> Any:
+    """``value`` as JSON-safe data, with every long string cut to the cap."""
+    value = jsonable_encoder(value)
+    if isinstance(value, str):
+        if len(value) > AUDIT_VALUE_MAX_CHARS:
+            return f"{value[:AUDIT_VALUE_MAX_CHARS]}...[truncated, {len(value)} chars]"
+        return value
+    if isinstance(value, dict):
+        return {k: audit_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [audit_value(v) for v in value]
+    return value
+
+
+def audit_diff(
+    before: Mapping[str, Any],
+    changes: Mapping[str, Any],
+    *,
+    unordered: Collection[str] = (),
+    secret: Collection[str] = (),
+) -> dict[str, Any]:
+    """``AuditLog`` kwargs for an update: the changed names plus old -> new (#883).
+
+    ``changed_fields`` is ``changed_keys``; ``old_value`` / ``new_value`` hold
+    the previous and the new value of exactly those fields (the IPAM update
+    shape), which is what a later revert or field-history view reads. A key
+    in ``secret``, or one whose NAME looks like a credential, is never
+    recorded by value: ``new_value`` gets ``<key>_set`` (whether it now holds
+    a value) and ``old_value`` gets nothing. A key absent from ``before``
+    (one the handler added) has a new value only. Spread into ``AuditLog(...)``.
+    """
+    keys = changed_keys(before, changes, unordered=unordered)
+    old: dict[str, Any] = {}
+    new: dict[str, Any] = {}
+    for k in keys:
+        if k in secret or is_secret_field_name(k):
+            new[f"{k}_set"] = changes[k] not in (None, "")
+            continue
+        if k in before:
+            old[k] = audit_value(before[k])
+        new[k] = audit_value(changes[k])
+    # A value that nests a credential under an innocent top-level name (an
+    # option dict, free-form tags, a URL carrying user:pass@) never reaches the
+    # table: the stored row is also forwarded to syslog / webhooks verbatim.
+    return {
+        "changed_fields": keys,
+        "old_value": redact_audit_value(old) if old else None,
+        "new_value": redact_audit_value(new) if new else None,
+    }
+
+
+__all__ = [
+    "apply_clear_list",
+    "audit_diff",
+    "changed_keys",
+    "resolve_update_changes",
+    "snapshot",
+]

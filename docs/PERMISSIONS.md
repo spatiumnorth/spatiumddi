@@ -48,6 +48,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `manage_domains`  | Domain registration tracking (registrar / expiry / NS drift) |
 | `dns_zone`        | DNS zones (forward and reverse)                       |
 | `dns_record`      | DNS records within a zone                             |
+| `icon`            | The default-icon mappings (`/api/v1/icons/defaults`, #5022). `read` is open to every signed-in user, because everyone must be able to see icons; `write` / `delete` change a mapping for the whole install and are held by Superadmin only (no built-in role is granted them). Setting an icon on an address or record needs no new permission: it is the `write` the row already takes. The catalog (`/api/v1/icons/catalog`) is read-only |
 | `dns_group`       | DNS server groups, servers, views, ACLs, trust anchors |
 | `server`          | Server logs on the **Logs** page (Windows event log, DHCP audit, DNS queries, DHCP activity) and DNS threat analytics. For the agent-log reads (DNS Queries, DHCP Activity) the grant may be scoped: a `resource_id` of a server id reads that server, a DNS or DHCP server-group id reads every server in that group, and group / "all" reads are narrowed to those servers (#2120). Unlike most types, the `resource_id` may name a server group as well as a server: `server` is a surface, not a table, and a group grant is how one delegate reads a load-balanced group. The Windows event-log and DHCP-audit reads, DNS threat analytics and the Copilot log tools still need it unscoped (the tools do narrow a resource-bound API token the same way) |
 | `dns_blocklist`   | Response Policy Zones / blocking lists                |
@@ -76,9 +77,9 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `overlay_network` | SD-WAN overlay topology + sites (#95)                 |
 | `routing_policy`  | Per-overlay declarative routing policies (#95). Creating, editing or deleting a policy needs this type **and** `overlay_network`; listing them needs only `overlay_network` |
 | `application_category` | SaaS application catalog used by `match_kind=application` (#95) |
-| `looking_glass_collector` | BGP Looking Glass receive-only GoBGP collectors — register / CRUD + learned-route reads (#566) |
-| `bgp_lg_peer`     | BGP Looking Glass configured peer sessions within a collector (#566) |
+| `bgp_lg_peer`     | The whole BGP Looking Glass: collectors, their peer sessions and the learned routes (#566), and the routers it accepts BMP from (#4625) |
 | `proxmox_node` | Proxmox VE integration targets (`/proxmox`) |
+| `vsphere_target` | VMware vSphere (vCenter) integration targets (`/vsphere`) |
 | `unifi_controller` | UniFi Network controllers (`/unifi`) |
 | `kubernetes_cluster` | Kubernetes cluster integrations (`/kubernetes`) |
 | `docker_host` | Docker host integrations (`/docker`) |
@@ -90,18 +91,22 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `fortinet_firewall` | Fortinet FortiGate firewalls (`/fortinet`) |
 | `netbird_instance` | NetBird management instances (`/netbird`) |
 | `firewall_feed` | Firewall block-list feeds (`/firewall-feeds`) |
+| `ddi_mirror_target` | Commercial DDI mirror sources — Infoblox live mirror + cutover rehearsal (`/migration/ddi-mirror`) |
 | `conformity`      | Conformity policies + results + auditor PDF export (#106) |
-| `manage_packet_capture` | On-demand packet capture (tcpdump) — start / read / download / delete captures (#59). High-sensitivity (captured bytes can contain plaintext creds/PII); granted to `Network Editor`, not `Viewer`. Download is audited. |
+| `handbook`        | The network handbook (#6031): outline and PDF / Markdown export. Each chapter also needs its own reads |
+| `manage_packet_capture` | On-demand packet capture (tcpdump) — start / read / download / delete captures (#59). High-sensitivity (captured bytes can contain plaintext creds/PII); granted to `Network Editor`, not `Viewer`. Every use needs a superadmin (the `is_superadmin` flag or a `*` / `*` role) or a grant that names `manage_packet_capture` itself: a wildcard resource type, such as the Viewer's `read` on `*`, does not reach it, over REST or the Copilot tools. Download is audited. |
 | `manage_block_sync` | Active block sync / write-back enforcement (#601) — create/lift SpatiumDDI-owned IP/MAC blocks, arm per-target OPNsense/UniFi enforcement + write-scoped creds, reveal + reconcile. High blast-radius (pushes a real firewall/gateway block that can lock devices out); granted to `Network Editor`, not `Viewer`. Every push is audited and eligible for two-person approval (`admin:manage_block_sync`). |
 | `manage_firewall_enforcement` | Arming the *off-prem / broad-blast-radius* firewall write-back targets (#605 / #606) — Palo Alto Dynamic Address Group tag register (User-ID API) and Meraki per-client `Blocked` device policy (cloud Dashboard API). Required **in addition to** `manage_block_sync`. Unlike an OPNsense alias or a UniFi L2 quarantine, these push through a vendor cloud / User-ID surface with a separate write-scoped credential, so it is deliberately granted to **no built-in role** — Superadmin bypasses, and any other grant must be made on purpose. |
-| `address_set`     | Named IP range within a subnet carrying its own RBAC scope — delegates edit of a slice without subnet-wide write (#103). Creating a set / resizing its range additionally requires write on the parent subnet. |
+| `address_set`     | Named IP range within a subnet carrying its own RBAC scope — delegates edit of a slice without subnet-wide write (#103). Creating a set / resizing its range additionally requires write on the parent subnet. A caller sees the sets of the subnets it may `read`; one holding only `write` / `delete` sees the sets those grants name. The Copilot / MCP tools `find_address_sets` and `count_address_sets` follow the same rule |
 | `change_request`  | Queued two-person-approval change requests (#62) — `approve` + `read` for the second-person decision (the underlying operation's permission is *also* required server-side). |
 | `provisioning_request` | Self-service request portal (#696) — `write` submits a request for an IP / subnet / DNS record / DHCP reservation, `read` sees your own. Deliberately confers **no** provisioning ability: submitting skips the underlying operation's permission (that inversion is the feature), and the request only becomes a change when a *different* operator who **does** hold that permission approves it. Submitting also needs `read` on the resource the request names (the subnet, block, zone or scope); one the requester cannot read is refused exactly like an id that does not exist, the same filter the request form's picker applies. Approving runs the operation under the approver, with the REST create's own per-resource gate: an address needs `write` on its subnet, or on an address set covering it. Deciding a portal request reuses `approve,change_request`. |
-| `wol_schedule`    | Scheduled Wake-on-LAN jobs + run history (#586) — recurring, tag-targeted, calendar-gated fleet wake. Every `/wake-scheduler` schedule and run route admits this type **or** `use_network_tools` |
+| `report_schedule` | Scheduled report email (#4494) — `/reports/schedules` CRUD and "send now". The report itself also needs its own read grant (`subnet`, `customer`, `audit_log` or `server`), checked when the schedule is saved and again for the schedule owner at every run |
+| `wol_schedule`    | Scheduled Wake-on-LAN jobs + run history (#586) — recurring, tag-targeted, calendar-gated fleet wake. Every `/wake-scheduler` schedule and run route admits this type **or** `use_network_tools`. A run wakes a host only if its principal also holds `write` on `subnet` |
 | `wol_calendar`    | Subscribed iCal / CalDAV calendars whose all-day spans gate scheduled wakes (#586). Every `/wake-scheduler/calendars` route admits this type **or** `use_network_tools`; listing calendars also admits `wol_schedule` (the schedule editor's picker) |
 | `av_flow`         | AV-over-IP flow descriptors + operator-declared reserved multicast ranges (#540) — the Dante / AES67 / SMPTE 2110 layer over the multicast registry |
 | `bacnet_device`   | BACnet/IP device registry (#541) — internetwork-unique device instance numbers, vendor/model metadata, BBMD flag + BDT/FDT snapshots |
 | `dicom_ae`        | DICOM Application Entity registry (#723) — institution-wide-unique AE Titles, their host/port bindings, and the configured AE→AE association map. Network identity only; this permission never grants access to imaging data, which SpatiumDDI does not store |
+| `lorawan_gateway` | LoRaWAN registry (#4747) — gateways anchored to an IPAM address, operator-assigned 24-bit NetIDs, and the DevAddr blocks carved out of each one's Type-derived prefix range (LoRa Alliance Backend Interfaces TS002). One permission type spans all three tables, the same way `multicast` and `av_flow` do for their own registries. No DevEUI/device rows, no root or session keys |
 | `tls_cert`        | TLS certificate *monitoring* (#118) — probe targets and the chains other hosts present (`/api/v1/tls-certs/`). Watching someone else's expiry dates; it confers nothing on `certificate_store`, which holds our own private keys, and vice versa |
 | `ot_device`       | Industrial / OT device inventory + Purdue zoning (#542) — read-only identification; this permission never grants control-protocol access, which is out of scope entirely |
 | `appliance`       | The SpatiumDDI OS appliance on a node — TLS certificate upload and ACME, releases catalogue, slot apply / rollback, container control and logs, host network and firewall, maintenance mode, diagnostic bundle (#134). Fleet management stays superadmin (see `Appliance Operator` below) |
@@ -115,7 +120,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `dnsbl`           | DNS blocklist (DNSBL) reputation checks — the `/api/v1/dnsbl/` routes, behind the `security.dnsbl` module |
 | `e911_location`   | E911 dispatchable location (#972) — Emergency Response Locations, bindings, resolver lookups and the HELD / provisioning surfaces (`/api/v1/e911/`), behind the `network.e911` module |
 | `e911_resolution_log` | The E911 lookup trail (#3598) — who looked up which device's location, and what they were told (`/api/v1/e911/resolution-log`, the Trail tab, the `find_e911_resolutions` copilot tool). Per-person location history, so it is **separate from `e911_location`** and granted to no builtin role. Reading it needs a superadmin or a grant that names `e911_resolution_log` itself: a wildcard `read` on `*` (the Viewer) does not reach it, because the trail holds per-call location history. Read-only; every read is audited |
-| `use_network_tools` | The Tools page (ping / traceroute / dig / whois and the rest), plus Wake-on-LAN sends and, alongside `wol_schedule` / `wol_calendar`, the Wake Scheduler |
+| `use_network_tools` | The Tools page (ping / traceroute / dig / whois and the rest), plus Wake-on-LAN sends and, alongside `wol_schedule` / `wol_calendar`, the Wake Scheduler. Waking a host, by hand or by schedule, also takes `write` on `subnet` |
 | `*`               | Wildcard — match any resource type                    |
 
 ## Evaluation rules
@@ -134,6 +139,10 @@ Two paths grant superadmin-level access (#190):
 - **RBAC wildcard** — the user is a member of a group whose role
   carries a `{action: "*", resource_type: "*"}` permission (the
   built-in `Superadmin` role or any clone of it).
+
+Giving a group full rights asks for the confirmation (the step-up) also when a
+directory group is mapped into it, even while it has no member (see
+[Authentication](features/AUTH.md)).
 
 Both pass `require_permission` gates identically. For endpoints with
 `Depends(require_superadmin)` (or an inline `is_effective_superadmin`
@@ -183,16 +192,22 @@ on inactive.
    effective DNS / DHCP / fields, network context, next-IP preview, probe
    policy, reconciliation, utilization history), `PUT /ipam/subnets/{id}`,
    `POST /ipam/subnets/{id}/addresses`, and the subnet list, which is
-   narrowed to the granted subnets. Through the scoped grant the holder may
-   not point the subnet at another resource (block, customer, site, VLAN,
+   narrowed to the granted subnets. It also reaches the address routes that
+   name an address by its own id (#5338): `PUT` / `DELETE
+   /ipam/addresses/{id}` (the delete also needs `delete` on the subnet), the
+   address's aliases, and `POST /ipam/addresses/bulk-edit` / `bulk-delete`,
+   each checked against the address's own subnet. An address the holder can
+   neither read nor write answers there as an unknown id does: `404 IP
+   address not found`, or `not_found` in a bulk result. Through the scoped
+   grant the holder may not point the subnet at another resource (block, customer, site, VLAN,
    DHCP server group, DNS server groups, DDNS domain), nor name a DNS zone,
    on the subnet or on an address, that the subnet does not already publish
    into unless they hold `write` on that `dns_zone`. A collision warning
-   on an address create says that a hostname or MAC is in use but not
+   on an address create or edit says that a hostname or MAC is in use but not
    where, when the row is in a subnet the holder cannot read. Spaces,
    blocks, other subnets, the DNS drift report, NAT mappings, delete /
-   resize / split / merge / next-IP / bulk / DNS-sync, and editing or
-   deleting an existing address stay refused unless a type-level grant
+   resize / split / merge / next-IP / bulk / DNS-sync, and the other
+   address routes (profile, wake) stay refused unless a type-level grant
    covers them.
    **IPAM spaces and blocks, customers, sites and providers (#3039).** A
    `read` / `write` grant scoped to one IP space, one IP block, one customer,
@@ -256,6 +271,17 @@ on inactive.
    Group membership synced from an identity provider at sign-in is not bounded
    by this: it follows the provider group mappings, which only a superadmin
    configures.
+
+   A group bound to a [tenant](#tenant-users-4263) is narrower still: only a
+   superadmin may remove a member from it or delete it, because either ends
+   that member's confinement. A sign-in keeps the membership of a bound group
+   that no mapping of the provider names.
+
+   Work done for somebody who is not signed in to the request at that moment (a
+   scheduled record change, a wake schedule's timed run or its preview, a
+   portal request's preview) reads the same two, as they are at that moment: a
+   live time-bound grant counts, and one that has run out or was revoked, a
+   group the user has left and a disabled account do not.
 6. **At least one active superadmin.** Any change that would leave no active
    superadmin — through the `is_superadmin` flag or a `{*, *}` role — is refused
    with 409 and a `denied` audit row: disabling, un-flagging or deleting a user;
@@ -284,7 +310,7 @@ A route missing from the map admits no type-level grant at all, and
 | `/addresses/{id}` reads, address search, stale-IP / hygiene / vendor reports | `ip_address` |
 | Address writes: create, next-IP, bulk-allocate, edit, delete, aliases, bulk edit / delete, profile, wake, stale-IP deprecate, address import | `subnet` (the action of the method; the handler also checks the row's subnet, or an address set covering the address, #103) |
 | `/nat-mappings…` | `nat_mapping` |
-| `/templates…` | `manage_ipam_templates`; applying one (`/apply`, `/reapply-all`) also needs `write` on the block or subnet it is stamped onto, and on `subnet` when it carves child subnets |
+| `/templates…` | `manage_ipam_templates`; applying one (`/apply`, `/reapply-all`) also needs `write` on the block or subnet it is stamped onto, and on `subnet` when it carves child subnets. Applying follows the same rules as editing: a grant scoped to that one block or subnet cannot stamp a binding or DNS zone that the edit would refuse. Creating or editing a template holds the values it names or changes to those rules too: without `write` on every `subnet` (subnet template) or `ip_block` (block template), an editor cannot set, change or clear its DNS server group, DHCP server group or DDNS domain. In a subnet template, such an editor needs `write` on each DNS zone they add and each one they remove, and on the old and the new main zone when they change or clear it (also when the template names that zone among its additional zones), and cannot make a template that left DDNS at its defaults start setting it. In a block template, they cannot change the DNS zones or the DDNS settings; adding or changing its child layout also needs `write` on `subnet`. A value left as it was passes |
 
 A route whose answer carries several types needs each of them:
 
@@ -299,12 +325,15 @@ A route whose answer carries several types needs each of them:
 values a subnet inherits from its block and space are part of how the subnet
 behaves. A `read` on `subnet` reaches that subnet's addresses through its own
 routes, as a grant scoped to one subnet does (#2438); the address routes that
-are not under a subnet (by id, search, reports) need `ip_address`.
+are not under a subnet (by id, search, reports) need `ip_address`. The console's
+**Find IP addresses** button is disabled without it.
 
 An API token bound to subnets (#374) is checked against its owner's grants
 this way, and is narrowed to its subnets (and their blocks and spaces) as
 before: its `subnet` grant lets it through on `ip_space`, `ip_block` and
-`ip_address` too, and the route then answers for its subnets only.
+`ip_address` too, and the route then answers for its subnets only. Each grant's
+action holds on its own row: `read` on one subnet and `write` on another writes
+only the second (see [`features/AUTH.md`](features/AUTH.md)).
 
 The Copilot / MCP IPAM tools follow the same rule: `list_ip_spaces` needs
 `ip_space`, `list_ip_blocks` `ip_block`, the subnet tools `subnet` and the
@@ -360,7 +389,9 @@ A route whose answer carries several types needs each of them:
 | A server's pending record ops | `dns_group` and `dns_record` |
 
 The import previews and commits and sync-with-server, which answer with the
-zone's existing records, also need `read` on `dns_record`.
+zone's existing records, also need `read` on `dns_record`. Where sync-with-server
+would take over a zone that is live at a hosted provider, it also needs `write`
+on `dns_group`.
 
 An API token bound to DNS zones (#374) is checked against its owner's grants
 this way, and narrowed to its zones: its `dns_zone` grant lets it through on
@@ -368,7 +399,9 @@ this way, and narrowed to its zones: its `dns_zone` grant lets it through on
 only. A route keyed on a server group or a server (`{group_id}`,
 `{server_id}`) admits the token only for a group one of its zones sits in, and
 `GET /groups` lists only those groups; before #3073 such a token read every
-group's servers, views, ACLs and TSIG key names. Grants scoped to one zone keep working where a handler checks
+group's servers, views, ACLs and TSIG key names. A write under a group or server that names no zone of the
+token's (a new zone, a view, a TSIG key) is refused. Grants scoped to one zone
+keep working where a handler checks
 the zone itself (the IPAM subnet DNS pinning, for one).
 
 The Copilot / MCP DNS tools follow the same rule: the server-group, server,
@@ -377,7 +410,8 @@ the zone DNSSEC / update-ACL tools `dns_zone`, and the record tools
 (`query_dns_records`, `list_dns_records`) `dns_record`. A tool whose REST
 twin needs several types checks each of them: `export_dns_zone_records` needs
 `dns_zone` and `dns_record`, `find_dns_zone_drift` all three, and
-`find_zone_update_acls` `dns_zone` and `dns_group`. The DNS server traffic chart
+`find_zone_update_acls` and `find_dns_secondary_health` `dns_zone` and
+`dns_group`. The DNS server traffic chart
 (`/metrics/dns/timeseries`) needs `read` on `dns_group`, and tag search shows
 zones to a `dns_zone` reader and records to a `dns_record` reader.
 
@@ -388,6 +422,36 @@ starts at the server groups). The built-in roles keep what they had
 (`Auditor` and `Compliance Editor` gain `read` on `dns_group` and
 `dns_record`, which their zone read used to open).
 
+## Tenant users (#4263)
+
+Multi-tenancy phase 1 of #695 adds a boundary *around* the grammar above rather
+than a new entry in it. A **tenant** owns IP spaces; a **group** bound to a tenant
+makes its members **tenant users**. Roles keep their meaning: a tenant user holding
+`IPAM Editor` edits IPAM, but only inside the tenant's spaces, with no id list in the
+role and nothing for the role to name when a subnet is added later.
+
+| Question | Answer |
+| --- | --- |
+| Who is a tenant user? | A user, not an effective superadmin, with at least one group whose `tenant_id` is set. Users of several tenant groups are confined to the union of those tenants; one tenant group plus an ordinary group still makes a tenant user. |
+| Who is never confined? | An effective superadmin (the legacy flag or a `*` / `*` role). A group bound to a tenant therefore cannot carry a `*` / `*` role: the API refuses that combination (422). |
+| How do tenant and role combine? | The role decides *what* the user may do, the tenant decides *where*. Both must allow: a refusal by either wins. |
+| What do they see? | Spaces whose `tenant_id` is theirs, and every block, subnet and address under them. Anything else is **absent**: a guessed id answers `404`, never `403`, so existence is not revealed. This holds for lists, detail, address search, free space, the planner, imports and exports, utilization history and the IPAM reports, global search (IPAM types only) and the Copilot / MCP tools that declare themselves tenant-aware. Populate from DNS is refused (`403`), and the NAT mapping count on an address reads 0, as the DNS and NAT pages are refused. |
+| What if the route is not tenant-aware? | It answers `403` ("This endpoint is not available to tenant users"). The default is closed, so a feature added later starts closed for tenants until someone decides how it behaves. DNS, DHCP, audit, alerts, dashboards, settings, integrations, users and groups are all in this state in phase 1. The refusal is audited ([below](#refusals-are-audited)). The console does not send the requests it knows will be refused, sends a tenant user who reaches the dashboard on to IPAM, and on the About page shows the version without the licence, NOTICE and library files. `GET /api/v1/version` answers a tenant user with the version alone. |
+| Can a tenant user write outside the tenant? | No. A new space lands in the user's own tenant (a user of several tenants must name one), moving a space to another tenant or assigning a DNS / DHCP server group to an IPAM row is refused, and a block or subnet under another tenant's space is not found. Neither can a tenant user name a template, VLAN, VRF, ASN, customer, site or owner in a request (`403`): those lists are shared by the whole install. A value a row already holds may be sent back or cleared. An aggregation suggestion can be snoozed, dismissed or cleared only on a block of the user's own tenant. |
+| API tokens | A token may be pinned to a tenant (`tenant_id` on create). A pin only narrows: for a tenant user it intersects with their own tenants, so a token pinned to a tenant its owner does not belong to sees nothing. The existing resource-bound tokens (#374) are unaffected, and combine with tenancy as an intersection. |
+| An install with no tenants | Behaves exactly as before: nothing is bound, nothing is filtered. |
+
+Enforcement is one rule in one place (`app/services/tenancy.py`): the auth dependency
+stores the user's tenants on the request's database session, and an ORM hook then adds
+the tenant predicate to every `SELECT` over an IPAM model, joins and subqueries
+included, the same way the soft-delete filter works. A trashed row of another tenant is
+as invisible as a live one (the filter does not depend on `include_deleted`). Raw SQL over
+IPAM tables is not covered by the hook and must filter by hand.
+
+Managing tenants (create, assign spaces, bind groups, pin tokens) is superadmin-only.
+The `ipam.tenants` feature module gates the Tenants page and routes only; it is not what
+confines a bound group, so turning it off never widens anyone's access.
+
 ## Built-in roles (seeded on first start)
 
 | Role           | Permissions                                                  |
@@ -396,9 +460,9 @@ starts at the server groups). The built-in roles keep what they had
 | `Viewer`       | `[{"action": "read", "resource_type": "*"}]`                 |
 | `IPAM Editor`  | `admin` on `ip_space`, `ip_block`, `subnet`, `ip_address`, `address_set`, `vlan`, `nat_mapping`, `custom_field`, `manage_ipam_templates`, `customer`, `site`, `provider`, `network_service`; `read` on `alert` |
 | `DNS Editor`   | `admin` on `dns_zone`, `dns_record`, `dns_group`, `dns_blocklist`, `certificate_store`; `read` on `manage_dns_pools`, `alert` — create, edit and delete zones, records, views and ACLs, and the entries and exceptions of existing blocklists; manage the TLS certificate store DoT / DoH / DoQ serve from (#3067), short of making a certificate the Web UI certificate. Infrastructure stays superadmin-only (see below), including the server-group options that turn a DoT / DoH / DoQ listener on. Holds no `read` on `server`, so the DNS query log and its analytics, Top DNS clients, DNS threat analytics and the Windows event log are refused (#3453) |
-| `DHCP Editor`  | `admin` on `dhcp_server`, `dhcp_scope`, `dhcp_pool`, `dhcp_static`, `dhcp_client_class`, `dhcp_option_template`, `dhcp_mac_block`; `read` on `alert` — create, edit and delete scopes, pools, static assignments, client classes and device policies, option templates, phone and PXE profiles, and MAC blocks; acknowledge rogue-responder and router-advertisement findings. Infrastructure stays superadmin-only (see below). Holds no `read` on `server`, so the DHCP activity log, the Windows DHCP audit log and the Windows event log are refused (#3453) |
-| `Network Editor` | `admin` on `manage_network_devices`, `manage_nmap_scans` (nmap `extra_args` are allowlisted, #1223), `manage_packet_capture`, `manage_block_sync`, `use_network_tools`, `manage_asns`, `vrf`, `circuit`, `multicast`, `av_flow`, `bacnet_device`, `dicom_ae`, `ot_device`, `network_service`, `overlay_network`, `routing_policy`, `application_category`, `customer`, `site`, `provider`, `tls_cert`, `dnsbl`, `e911_location`; `read` on `ip_space`, `subnet`, `ip_address` (the lists the multicast, AV, OT and BACnet creates pick from, #4635), `alert` |
-| `Auditor`        | `read` on `conformity`, `audit_log`, `ip_space`, `ip_block`, `subnet`, `ip_address`, `dns_group`, `dns_zone`, `dns_record`, `dhcp_scope`, `dhcp_pool`, `tls_cert`, `alert` — external auditor account, can view conformity dashboard + pull the auditor PDF + verify supporting evidence without making changes |
+| `DHCP Editor`  | `admin` on `dhcp_server`, `dhcp_scope`, `dhcp_pool`, `dhcp_static`, `dhcp_client_class`, `dhcp_option_template`, `dhcp_mac_block`; `read` on `subnet` (so each scope is named by its network, #6795) and `alert` — create, edit and delete scopes, pools, static assignments, client classes and device policies, option templates, phone and PXE profiles, and MAC blocks; acknowledge rogue-responder and router-advertisement findings. Infrastructure stays superadmin-only (see below). Holds no `read` on `server`, so the DHCP activity log, the Windows DHCP audit log and the Windows event log are refused (#3453) |
+| `Network Editor` | `admin` on `manage_network_devices`, `manage_nmap_scans` (nmap `extra_args` are allowlisted, #1223), `manage_packet_capture`, `manage_block_sync`, `use_network_tools`, `manage_asns`, `vrf`, `circuit`, `multicast`, `av_flow`, `bacnet_device`, `dicom_ae`, `ot_device`, `lorawan_gateway`, `network_service`, `overlay_network`, `routing_policy`, `application_category`, `customer`, `site`, `provider`, `tls_cert`, `dnsbl`, `e911_location`; `read` on `ip_space`, `subnet`, `ip_address` (the lists the multicast, AV, OT and BACnet creates pick from, #4635), `alert` |
+| `Auditor`        | `read` on `conformity`, `audit_log`, `ip_space`, `ip_block`, `subnet`, `ip_address`, `dns_group`, `dns_zone`, `dns_record`, `dhcp_scope`, `dhcp_pool`, `tls_cert`, `handbook`, `alert` — external auditor account, can view conformity dashboard + pull the auditor PDF + verify supporting evidence without making changes |
 | `Compliance Editor` | `admin` on `conformity`, `read` on `audit_log`, `ip_space`, `ip_block`, `subnet`, `ip_address`, `dns_group`, `dns_zone`, `dns_record`, `dhcp_scope`, `dhcp_pool`, `alert` — for the team that authors / tunes conformity policies without touching operational config |
 | `Address Set Editor` | `admin` on `address_set` (#103); `read` on `alert` — delegated edit of a named IP slice within a subnet without subnet-wide write. Grant on a specific address-set id to scope a department admin to just their slice. Creating / resizing a set still requires write on the parent subnet. |
 | `Change Approver`  | `approve` + `read` on `change_request` (#62); `read` on `alert` — the second-person decision capability in the two-person approval workflow. Reading the queue needs no grant for your own rows (#1863): any signed-in user sees, and may cancel, the requests they made themselves; `read` widens nothing, and seeing every row takes `approve`. Approving a specific request *also* requires the underlying operation's permission (e.g. `delete,subnet`), enforced server-side. A permanent delete (subnet, block, space, DNS zone, DHCP scope), a DHCP server group delete, a Trash purge and a change to the approval workflow itself need an approver who is a superadmin; for anyone else the request stays pending and its Approve is refused with that reason (#4790, #5229). |
@@ -406,6 +470,12 @@ starts at the server groups). The built-in roles keep what they had
 | `Appliance Operator` | `admin` on `appliance` (#134) and `certificate_store` (#3067); `read` on `alert` — runs the SpatiumDDI OS appliance on a node (TLS cert upload and ACME, the read-only releases catalogue, node-local slot apply and rollback, container start/stop/restart + live logs, host network + firewall config, maintenance mode, diagnostic bundle download) for ops staff who manage a node's lifecycle without full superadmin over the DDI data plane. **Fleet management still needs a superadmin** (#2620): the upgrade-image store, every Fleet member action (approve, role assignment, OS upgrade, reboot), MetalLB, the kube-api CIDRs and pairing codes. |
 
 Built-in roles (`is_builtin=True`) can be cloned but not deleted.
+
+The Viewer's `read` on `*` does not reach what takes a superadmin whatever a
+role grants (#6801): among them users, sign-in providers, webhooks, the Trash,
+backups, tenants, AI providers, tools and usage, Platform Insights,
+diagnostics, the Windows cutover plans and the server lists of the DNS and DHCP
+importers.
 
 ### DNS and DHCP: data writes vs infrastructure (#1861)
 
@@ -486,8 +556,9 @@ tabs, the DNS / DHCP traffic series) needs `read` on at least one of the types
 it summarises, and fills only the panels whose type the caller can read, so it
 never shows more than the resources' own routes would. The tag autocomplete
 (`GET /tags/keys`, `/tags/values`) follows the same rule per table: it offers
-tags only from the tables whose rows the caller can read, and an empty list
-when there are none.
+tags only from the tables whose rows the caller can read, each type on its own
+(address tags take `read` on `ip_address` or `subnet`, the two routes that show
+them), never from a row in the Trash, and an empty list when there are none.
 
 ## Refusals are audited
 
@@ -499,7 +570,16 @@ a `denied` row (`endpoint` as the resource, the method and path as the display)
 when the caller was authenticated and no gate already wrote one. Prefer a gate,
 or `SuperAdmin` for a superadmin-only handler, because the row then names the
 permission refused. A refusal with no request to attribute (the approval engine)
-leaves no row.
+leaves no row. Where a route needs `action` on several types at once, the row
+names the first of them the caller does not hold (#6126); the 403 itself lists
+all of them.
+
+Two refusals are made while the request is being authenticated, before any gate,
+and leave the same `endpoint` row (#6316): a tenant user on a route that is not
+tenant-aware, and an API token bound to subnets or zones on a route that cannot
+be limited to them. The other 403s made there write no row: a disabled account,
+a password change required, and a token scope that does not cover the request.
+Each refused request is one row; nothing folds or caps them.
 
 ## The console mirrors the server, it does not enforce
 

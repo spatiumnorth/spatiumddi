@@ -7,6 +7,7 @@ from collections.abc import Iterable
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import canonical_record_fields
 from app.drivers.dns._txt import quote_txt
 from app.models.dns import DNSRecord, DNSZone
 from app.services.dns.zone_apex import (
@@ -33,29 +34,31 @@ def _format_record(zone_name: str, r: DNSRecord) -> str:
 
     rdata: str
     rtype = r.record_type.upper()
+    # #6749 — a row stored before its value was normalised is written as served.
+    fields = canonical_record_fields(rtype, r.value, r.priority, r.weight, r.port)
     if rtype == "MX":
-        pri = r.priority if r.priority is not None else 10
-        rdata = f"{pri} {r.value}"
+        pri = fields.priority if fields.priority is not None else 10
+        rdata = f"{pri} {fields.value}"
     elif rtype == "SRV":
-        pri = r.priority if r.priority is not None else 0
-        wgt = r.weight if r.weight is not None else 0
-        prt = r.port if r.port is not None else 0
-        rdata = f"{pri} {wgt} {prt} {r.value}"
+        pri = fields.priority if fields.priority is not None else 0
+        wgt = fields.weight if fields.weight is not None else 0
+        prt = fields.port if fields.port is not None else 0
+        rdata = f"{pri} {wgt} {prt} {fields.value}"
     elif rtype in {"CNAME", "NS", "PTR", "DNAME"}:
-        # #2187: a name target is written exactly as stored. A stored
+        # #2187: a name target is written as stored. A stored
         # target without a trailing dot is relative to the zone (that is how
         # BIND and the record API read it), and ``$ORIGIN`` makes the file
         # read it the same way; forcing a dot on it turned ``mail`` into the
         # absolute ``mail.`` (a different name, outside the zone). DNAME
         # (RFC 6672) is a single redirection target like the others.
         # SVCB/HTTPS rdata falls through to verbatim passthrough.
-        rdata = r.value
+        rdata = fields.value
     elif rtype == "TXT":
         # Quoted, escaped and split into <=255-octet strings as the drivers
         # do; an already-quoted value is kept as is.
-        rdata = quote_txt(r.value)
+        rdata = quote_txt(fields.value)
     else:
-        rdata = r.value
+        rdata = fields.value
 
     return f"{label}\t{ttl_part}IN\t{rtype}\t{rdata}"
 

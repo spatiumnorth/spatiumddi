@@ -209,10 +209,12 @@ def test_an_unchanged_catalog_is_not_repatched_and_a_change_notifies(
     fake.calls.clear()
     # Same membership, fresh timestamp serial: nothing is published.
     drv._reconcile_zones("k", [_catalog_payload(["a.example."])])
+    drv.send_due_notifies()
     assert not [c for c in fake.calls if c[0] == "PATCH"]
     assert not [c for c in fake.calls if c[1].endswith("/notify")]
     # A new member is published and consumers are told.
     drv._reconcile_zones("k", [_catalog_payload(["a.example.", "b.example."])])
+    drv.send_due_notifies()
     assert [c for c in fake.calls if c[0] == "PATCH"]
     assert [c for c in fake.calls if c[1].endswith("/notify")]
 

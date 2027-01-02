@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -39,12 +40,19 @@ from app.models.network import NetworkDevice
 from app.models.network_service import NetworkService
 from app.models.overlay import OverlayNetwork
 from app.models.vrf import VRF
+from app.services.ai import operations
+from app.services.ai.address_args import normalise_ip
+from app.services.ai.operations_writes import DecommissionHostArgs, PopulateIpamFromDnsArgs
 from app.services.ai.tools.base import register_tool, tool_permission_allows
 from app.services.ai.tools.scope import token_allows_subnet, token_subnet_ids, token_zone_ids
+from app.services.ai.uuid_args import UuidArg
+from app.services.icons import refresh_overrides, resolve_ip_icon
 from app.services.integration_ownership import owning_integration
 from app.services.ipam.host_name import current_fqdn, fqdn_matches
 from app.services.ipam.live_address import live_subnet_clause
 from app.services.ipam.probe_policy import resolve_probe_policy
+from app.services.ipam.renewal_blind import mark_unknown_presence
+from app.services.ipam.search_plan import plan_for_the_search_term, space_names_by_id
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
 from app.services.tags import apply_tag_filter
 
@@ -108,6 +116,7 @@ class ListSpacesArgs(BaseModel):
 @register_tool(
     name="list_ip_spaces",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "ip_space"),
     description=(
         "List IP spaces (top-level routing domains / VRFs). "
@@ -169,6 +178,7 @@ class ListBlocksArgs(BaseModel):
 @register_tool(
     name="list_ip_blocks",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "ip_block"),
     description=(
         "List IP blocks (aggregate / supernet ranges). Each block "
@@ -252,6 +262,7 @@ class ListSubnetsArgs(BaseModel):
 @register_tool(
     name="list_subnets",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "subnet"),
     description=(
         "List subnets — the routable units that own IP addresses. "
@@ -343,6 +354,7 @@ class FindSubnetsDecommissioningArgs(BaseModel):
 @register_tool(
     name="find_subnets_decommissioning",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "subnet"),
     description=(
         "List subnets with a planned decommission date (issue #46) "
@@ -393,16 +405,83 @@ async def find_subnets_decommissioning(
     ]
 
 
+# ── find_subnet_forecasts ─────────────────────────────────────────────
+
+
+class FindSubnetForecastsArgs(BaseModel):
+    within_days: int = Field(
+        default=365,
+        ge=0,
+        le=3650,
+        description="Only subnets projected to be full within this many days (default 365).",
+    )
+    limit: int = Field(default=50, ge=1, le=500)
+
+
+@register_tool(
+    name="find_subnet_forecasts",
+    honours_token_binding=True,
+    permission=("read", "subnet"),
+    description=(
+        "Capacity forecast (issue #43): subnets whose utilisation trend over "
+        "the last 30 days projects them to reach 100% within N days "
+        "(default 365), soonest first. Use when the operator asks 'what is "
+        "about to run out of addresses?' or 'when will X be full?'. Each row "
+        "carries ``days_to_full``, ``forecast_full_date`` and the growth "
+        "rate in percentage points per day. Subnets with a flat or falling "
+        "trend, or under 14 daily snapshots of history, are not listed."
+    ),
+    args_model=FindSubnetForecastsArgs,
+    category="ipam",
+    writes=False,
+    default_enabled=True,
+    module=None,
+)
+async def find_subnet_forecasts(
+    db: AsyncSession, user: User, args: FindSubnetForecastsArgs
+) -> list[dict[str, Any]]:
+    from app.services.ipam.capacity_forecast import compute_capacity_forecasts
+
+    scoped = token_subnet_ids(user)
+    if scoped is not None and not scoped:
+        return []
+    rows = await compute_capacity_forecasts(
+        db, subnet_ids=list(scoped) if scoped is not None else None
+    )
+    out = []
+    for f in rows:
+        if f.days_to_full > args.within_days:
+            continue
+        if not token_allows_subnet(user, f.subnet_id):
+            continue
+        out.append(
+            {
+                "id": str(f.subnet_id),
+                "network": f.network,
+                "name": f.name,
+                "utilization_percent": f.utilization_percent,
+                "growth_percent_per_day": f.slope_percent_per_day,
+                "days_to_full": f.days_to_full,
+                "forecast_full_date": f.forecast_full_date.isoformat(),
+                "sample_count": f.sample_count,
+            }
+        )
+        if len(out) >= args.limit:
+            break
+    return out
+
+
 # ── get_subnet_summary ────────────────────────────────────────────────
 
 
 class SubnetSummaryArgs(BaseModel):
-    subnet_id: str = Field(description="Subnet UUID.")
+    subnet_id: UuidArg = Field(description="Subnet UUID.")
 
 
 @register_tool(
     name="get_subnet_summary",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "subnet"),
     description=(
         "Detailed summary for one subnet: status counts (allocated, "
@@ -470,6 +549,7 @@ class SubnetReconciliationArgs(BaseModel):
 @register_tool(
     name="find_subnet_reconciliation",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "subnet"),
     description=(
         "IP-discovery reconciliation for one subnet (issue #23): which "
@@ -478,8 +558,11 @@ class SubnetReconciliationArgs(BaseModel):
         "'available' are actually active right now (status mismatch). Use "
         "when the operator asks 'what's stale in X?', 'what did discovery "
         "find in X?', or 'is anything using IPs we think are free?'. "
-        "Read-only — reflects the last sweep; trigger a fresh sweep from "
-        "the subnet's Reconciliation panel."
+        "Read-only — reflects the last sweep that finished "
+        "(last_discovery_at). When unfinished_sweep is set, the latest one "
+        "was stopped or is still running and wrote nothing: say so, and do "
+        "not report in_ipam_not_seen as confirmed absent. Trigger a fresh "
+        "sweep from the subnet's Reconciliation panel."
     ),
     args_model=SubnetReconciliationArgs,
     category="ipam",
@@ -514,6 +597,7 @@ class SubnetUtilizationTrendArgs(BaseModel):
 @register_tool(
     name="get_subnet_utilization_trend",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "subnet"),
     description=(
         "Daily IP-utilization history for one subnet (issue #44): a "
@@ -604,6 +688,7 @@ class FindStaleIPsArgs(BaseModel):
 @register_tool(
     name="find_stale_ips",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "ip_address"),
     description=(
         "Address-space hygiene report (issue #45): allocated IPs that "
@@ -616,6 +701,7 @@ class FindStaleIPsArgs(BaseModel):
     ),
     args_model=FindStaleIPsArgs,
     category="ipam",
+    tells_when_cut=True,  # ``total``
 )
 async def find_stale_ips(db: AsyncSession, user: User, args: FindStaleIPsArgs) -> dict[str, Any]:
     from app.services.ipam.stale_ips import build_stale_ip_report
@@ -651,6 +737,14 @@ async def find_stale_ips(db: AsyncSession, user: User, args: FindStaleIPsArgs) -
 # ── find_ip ───────────────────────────────────────────────────────────
 
 
+def _effective_icon(ip: IPAddress) -> str | None:
+    """What the UI draws for this address (#5022): explicit, else the device
+    class / IP role default. The tools refresh the operator overrides first."""
+    return resolve_ip_icon(
+        icon=ip.icon, device_class=ip.device_class, device_type=ip.device_type, role=ip.role
+    ).icon
+
+
 class FindIPArgs(BaseModel):
     address: str = Field(
         description=(
@@ -663,6 +757,7 @@ class FindIPArgs(BaseModel):
 @register_tool(
     name="find_ip",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "ip_address"),
     description=(
         "Look up a single IP address by its dotted-decimal value "
@@ -679,11 +774,11 @@ class FindIPArgs(BaseModel):
 )
 async def find_ip(db: AsyncSession, user: User, args: FindIPArgs) -> dict[str, Any]:
     try:
-        ipaddress.ip_address(args.address.split("/", 1)[0])
+        address = normalise_ip(args.address)
     except ValueError:
         return {"error": f"invalid IP address: {args.address!r}"}
     stmt = select(IPAddress).where(
-        func.host(IPAddress.address) == func.host(cast(literal(args.address), INET)),
+        func.host(IPAddress.address) == func.host(cast(literal(address), INET)),
         live_subnet_clause(),  # #3537: not an address under a trashed subnet
     )
     rows = [
@@ -693,6 +788,8 @@ async def find_ip(db: AsyncSession, user: User, args: FindIPArgs) -> dict[str, A
     ]
     if not rows:
         return {"matches": []}
+    await mark_unknown_presence(db, rows)
+    await refresh_overrides(db)
     # OUI vendor enrichment — bulk_lookup_vendors short-circuits to {}
     # when the lookup feature is disabled, so this is a no-op cost on
     # deployments that haven't seeded the OUI table.
@@ -719,15 +816,127 @@ async def find_ip(db: AsyncSession, user: User, args: FindIPArgs) -> dict[str, A
                 "hostname": ip.hostname,
                 "fqdn": current_fqdn(ip.hostname, ip.fqdn),
                 "mac_address": str(ip.mac_address) if ip.mac_address else None,
+                "duid": ip.duid,
                 "mac_vendor": vendor,
                 "is_voip_phone": is_voip_phone_vendor(vendor),
                 "description": ip.description,
                 "last_seen_at": ip.last_seen_at.isoformat() if ip.last_seen_at else None,
                 "last_seen_method": ip.last_seen_method,
+                # #6155 — set when whether the device is there cannot be told.
+                "seen_unknown_reason": ip.seen_unknown_reason,  # type: ignore[attr-defined]
                 "tags": ip.tags or {},
+                "icon": ip.icon,
+                "effective_icon": _effective_icon(ip),
             }
         )
     return {"matches": out}
+
+
+# ── find_ip_timeline ──────────────────────────────────────────────────
+
+
+class FindIPTimelineArgs(BaseModel):
+    address: str | None = Field(
+        default=None,
+        description="IPv4 or IPv6 address. Pass ``address_id`` instead when the address exists in several IP spaces.",
+    )
+    address_id: str | None = Field(
+        default=None, description="UUID of the IP address row (from ``find_ip``)."
+    )
+    sources: list[str] | None = Field(
+        default=None,
+        description="Restrict to any of: ipam, dns, dhcp, discovery. Default: every source you may read.",
+    )
+    since: str | None = Field(default=None, description="ISO-8601 timestamp: oldest event.")
+    until: str | None = Field(default=None, description="ISO-8601 timestamp: newest event.")
+    limit: int = Field(default=50, description="Events to return, 1-200.")
+    cursor: str | None = Field(default=None, description="``next_cursor`` of the previous call.")
+
+
+def _parse_ts(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+@register_tool(
+    name="find_ip_timeline",
+    honours_token_binding=True,
+    permission=("read", "ip_address"),
+    description=(
+        "What happened to one IP address, newest first: IPAM edits and status "
+        "changes, DNS records published for it and their changes, DHCP leases "
+        "granted / released / expired with the MAC and host name, and discovery "
+        "sightings (MAC first seen / changed, last seen). Use it for 'who "
+        "had this IP at <time>' and 'what changed on this address'. Each "
+        "source is returned only if the caller may read it; "
+        "``sources_available`` says which."
+    ),
+    args_model=FindIPTimelineArgs,
+    rows_key="events",
+    category="ipam",
+)
+async def find_ip_timeline(
+    db: AsyncSession, user: User, args: FindIPTimelineArgs
+) -> dict[str, Any]:
+    from app.services.ipam import timeline  # noqa: PLC0415
+
+    if args.address_id:
+        try:
+            wanted_id = uuid.UUID(args.address_id)
+        except ValueError:
+            return {"error": f"invalid address_id: {args.address_id!r}"}
+        stmt = select(IPAddress).where(IPAddress.id == wanted_id, live_subnet_clause())
+    elif args.address:
+        try:
+            ipaddress.ip_address(args.address.split("/", 1)[0])
+        except ValueError:
+            return {"error": f"invalid IP address: {args.address!r}"}
+        stmt = select(IPAddress).where(
+            func.host(IPAddress.address) == func.host(cast(literal(args.address), INET)),
+            live_subnet_clause(),
+        )
+    else:
+        return {"error": "pass address or address_id"}
+    rows = [
+        ip
+        for ip in (await db.execute(stmt)).scalars().all()
+        if token_allows_subnet(user, ip.subnet_id)
+    ]
+    if not rows:
+        return {"error": "no such IP address"}
+    if len(rows) > 1:
+        return {
+            "error": "the address exists in several IP spaces; pass address_id",
+            "matches": [{"id": str(ip.id), "subnet_id": str(ip.subnet_id)} for ip in rows],
+        }
+    ip = rows[0]
+    unknown = sorted(set(args.sources or []) - set(timeline.SOURCES))
+    if unknown:
+        return {"error": f"unknown sources {unknown}; expected any of {list(timeline.SOURCES)}"}
+    try:
+        since, until = _parse_ts(args.since), _parse_ts(args.until)
+        access = await timeline.allowed_sources(db, user, ip)
+        events, nxt = await timeline.build_timeline(
+            db,
+            ip,
+            access,
+            sources=set(args.sources) if args.sources else None,
+            since=since,
+            until=until,
+            cursor=args.cursor,
+            limit=max(1, min(args.limit, timeline.MAX_LIMIT)),
+        )
+    except ValueError as exc:
+        return {"error": f"bad timestamp or cursor: {exc}"}
+    return {
+        "address": str(ip.address),
+        "address_id": str(ip.id),
+        "sources_available": sorted(access.sources),
+        "events": [e.as_dict() for e in events],
+        "next_cursor": nxt,
+    }
 
 
 # ── find_ip_addresses (cross-subnet search) ───────────────────────────
@@ -758,6 +967,7 @@ class FindIPAddressesArgs(BaseModel):
 @register_tool(
     name="find_ip_addresses",
     honours_token_binding=True,
+    tenant_aware=True,
     permission=("read", "ip_address"),
     description=(
         "Search IP addresses ACROSS every subnet by substring (``q``), "
@@ -770,6 +980,7 @@ class FindIPAddressesArgs(BaseModel):
     ),
     args_model=FindIPAddressesArgs,
     category="ipam",
+    tells_when_cut=True,  # ``capped``
 )
 async def find_ip_addresses(
     db: AsyncSession, user: User, args: FindIPAddressesArgs
@@ -802,9 +1013,10 @@ async def find_ip_addresses(
         readable = [s for s in cand if user_has_permission(user, "read", "subnet", s)]
 
     stmt = (
-        select(IPAddress, Subnet.network, Subnet.name, IPSpace.name)
-        .join(Subnet, Subnet.id == IPAddress.subnet_id)
-        .join(IPSpace, IPSpace.id == Subnet.space_id)
+        # ip_space is not joined, as in the search route (#6821).
+        select(IPAddress, Subnet.network, Subnet.name, Subnet.space_id).join(
+            Subnet, Subnet.id == IPAddress.subnet_id
+        )
     )
     for cond in structural:
         stmt = stmt.where(cond)
@@ -829,13 +1041,17 @@ async def find_ip_addresses(
         stmt = stmt.where(Subnet.id.in_(readable))
     stmt = stmt.order_by(IPAddress.address).limit(args.limit)
 
+    if args.q or args.hostname or args.mac:
+        await plan_for_the_search_term(db)
     rows = (await db.execute(stmt)).all()
+    await refresh_overrides(db)
     ip_objs = [r[0] for r in rows]
     vendors = await bulk_lookup_vendors(
         db, [str(ip.mac_address) if ip.mac_address else None for ip in ip_objs]
     )
     matches: list[dict[str, Any]] = []
-    for ip, net, sub_name, sp_name in rows:
+    space_names = await space_names_by_id(db, {r[3] for r in rows})
+    for ip, net, sub_name, sp_id in rows:
         mac_key = normalize_mac_key(str(ip.mac_address)) if ip.mac_address else None
         vendor = vendors.get(mac_key) if mac_key else None
         matches.append(
@@ -853,8 +1069,10 @@ async def find_ip_addresses(
                 "subnet_id": str(ip.subnet_id),
                 "subnet_cidr": str(net),
                 "subnet_name": sub_name or None,
-                "space_name": sp_name or None,
+                "space_name": space_names.get(sp_id) or None,
                 "tags": ip.tags or {},
+                "icon": ip.icon,
+                "effective_icon": _effective_icon(ip),
             }
         )
     return {"matches": matches, "returned": len(matches), "capped": len(matches) >= args.limit}
@@ -1005,7 +1223,8 @@ _TAG_KIND_TABLE: dict[str, tuple[type, bool, Any]] = {
         lambda r: {
             "id": str(r.id),
             "ip_address": str(r.ip_address),
-            "mac_address": str(r.mac_address),
+            "mac_address": str(r.mac_address) if r.mac_address else None,
+            "duid": r.duid,
             "hostname": r.hostname,
             "tags": r.tags or {},
         },
@@ -1075,6 +1294,7 @@ class FindByTagArgs(BaseModel):
     ),
     args_model=FindByTagArgs,
     category="ipam",
+    rows_key="results",
 )
 async def find_by_tag(db: AsyncSession, user: User, args: FindByTagArgs) -> dict[str, Any]:
     # Collapse (key, value) → the wire-level ``key:value`` form so the
@@ -1131,6 +1351,7 @@ class CountResourcesArgs(BaseModel):
 
 @register_tool(
     name="count_ipam_resources",
+    tenant_aware=True,
     permission=("read", ("ip_space", "ip_block", "subnet", "ip_address")),
     description=(
         "Total counts of IPAM resources — spaces, blocks, subnets, IP "
@@ -1196,12 +1417,16 @@ class FindAddressSetsArgs(BaseModel):
 
 @register_tool(
     name="find_address_sets",
-    permission=("read", ("address_set", "subnet")),
+    # As the REST list: any grant on address sets admits, and each row is
+    # narrowed below.
+    permission=("read", "address_set"),
+    scoped_actions=("read", "write", "delete"),
     description=(
         "List address sets — named, RBAC-scoped slices of a subnet's "
         "address space (a contiguous range like .50–.99 or an explicit "
         "list of hosts) used to delegate edit of just that slice without "
-        "subnet-wide write. Filterable by subnet and name substring."
+        "subnet-wide write. Filterable by subnet and name substring. Lists "
+        "the sets the caller may read, as the address-set list does."
     ),
     args_model=FindAddressSetsArgs,
     category="ipam",
@@ -1210,9 +1435,11 @@ class FindAddressSetsArgs(BaseModel):
 async def find_address_sets(
     db: AsyncSession, user: User, args: FindAddressSetsArgs
 ) -> list[dict[str, Any]] | dict[str, Any]:
-    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+    from app.services.ipam.address_set_visibility import (  # noqa: PLC0415 — avoid cycle
+        narrow_to_readable_sets,
+    )
 
-    stmt = select(AddressSet)
+    stmt = narrow_to_readable_sets(select(AddressSet), user)
     if args.subnet_id:
         try:
             stmt = stmt.where(AddressSet.subnet_id == uuid.UUID(args.subnet_id))
@@ -1222,10 +1449,6 @@ async def find_address_sets(
         stmt = stmt.where(AddressSet.name.ilike(f"%{args.search}%"))
     stmt = stmt.order_by(AddressSet.name).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().all()
-    # Read-model (#103, finding #4): an MCP caller may see a set only if they can
-    # READ its parent subnet — otherwise any authenticated copilot user could
-    # enumerate the whole fleet's delegation slices. Superadmin / IPAM-reader
-    # pass for all; a zero-subnet-read caller gets nothing.
     return [
         {
             "id": str(s.id),
@@ -1239,8 +1462,93 @@ async def find_address_sets(
             "site_id": str(s.site_id) if s.site_id else None,
         }
         for s in rows
-        if user_has_permission(user, "read", "subnet", s.subnet_id)
     ]
+
+
+class FindSubnetHoldsArgs(BaseModel):
+    expired: bool | None = Field(
+        default=None, description="True: only active holds past their expiry date."
+    )
+    expiring_within_days: int | None = Field(
+        default=None, ge=0, le=3650, description="Only holds expiring within N days."
+    )
+    include_closed: bool = Field(default=False, description="Also list converted / released holds.")
+    limit: int = Field(default=200, ge=1, le=1000)
+
+
+@register_tool(
+    name="find_subnet_holds",
+    permission=("read", "subnet"),
+    description=(
+        "List CIDRs held for a future project (#4492): network, reason, owner, "
+        "expiry and whether the hold has expired. An expired hold still blocks "
+        "allocation until released or converted."
+    ),
+    args_model=FindSubnetHoldsArgs,
+    category="ipam",
+)
+async def find_subnet_holds(
+    db: AsyncSession, user: User, args: FindSubnetHoldsArgs
+) -> list[dict[str, Any]]:
+    from datetime import UTC, datetime, timedelta  # noqa: PLC0415
+
+    from app.models.subnet_hold import SubnetHold  # noqa: PLC0415
+
+    now = datetime.now(UTC)
+    stmt = select(SubnetHold)
+    if not args.include_closed:
+        stmt = stmt.where(SubnetHold.status == "active")
+    if args.expired:
+        stmt = stmt.where(SubnetHold.expires_at.is_not(None), SubnetHold.expires_at <= now)
+    if args.expiring_within_days is not None:
+        stmt = stmt.where(
+            SubnetHold.expires_at.is_not(None),
+            SubnetHold.expires_at <= now + timedelta(days=args.expiring_within_days),
+        )
+    stmt = stmt.order_by(SubnetHold.network, SubnetHold.id).limit(args.limit)
+    rows = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": str(h.id),
+            "network": str(h.network),
+            "space_id": str(h.space_id),
+            "reason": h.reason,
+            "status": h.status,
+            "expires_at": h.expires_at.isoformat() if h.expires_at else None,
+            "expired": h.status == "active" and h.expires_at is not None and h.expires_at <= now,
+            "owner_user_id": str(h.owner_user_id) if h.owner_user_id else None,
+            "owner_group_id": str(h.owner_group_id) if h.owner_group_id else None,
+        }
+        for h in rows
+    ]
+
+
+class CountSubnetHoldsArgs(BaseModel):
+    pass
+
+
+@register_tool(
+    name="count_subnet_holds",
+    permission=("read", "subnet"),
+    description="Count of active subnet holds and how many are past their expiry date.",
+    args_model=CountSubnetHoldsArgs,
+    category="ipam",
+)
+async def count_subnet_holds(
+    db: AsyncSession, user: User, args: CountSubnetHoldsArgs
+) -> dict[str, Any]:
+    from datetime import UTC, datetime  # noqa: PLC0415
+
+    from app.models.subnet_hold import SubnetHold  # noqa: PLC0415
+
+    now = datetime.now(UTC)
+    rows = (
+        await db.execute(select(SubnetHold.expires_at).where(SubnetHold.status == "active"))
+    ).all()
+    return {
+        "active": len(rows),
+        "expired": sum(1 for (e,) in rows if e is not None and e <= now),
+    }
 
 
 class CountAddressSetsArgs(BaseModel):
@@ -1249,7 +1557,8 @@ class CountAddressSetsArgs(BaseModel):
 
 @register_tool(
     name="count_address_sets",
-    permission=("read", ("address_set", "subnet")),
+    permission=("read", "address_set"),
+    scoped_actions=("read", "write", "delete"),
     description=(
         "Total count of address sets plus a breakdown by range kind "
         "(contiguous vs explicit). Use to answer 'how many address sets "
@@ -1262,21 +1571,17 @@ class CountAddressSetsArgs(BaseModel):
 async def count_address_sets(
     db: AsyncSession, user: User, args: CountAddressSetsArgs
 ) -> dict[str, Any]:
-    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+    from app.services.ipam.address_set_visibility import (  # noqa: PLC0415 — avoid cycle
+        narrow_to_readable_sets,
+    )
 
-    # Count only sets whose parent subnet the caller can READ (#103, finding #4).
-    # The per-row subnet check is synchronous Python, so the SQL can't group it
-    # in-DB; pull just (subnet_id, range_kind) and aggregate the visible rows.
-    rows = (await db.execute(select(AddressSet.subnet_id, AddressSet.range_kind))).all()
-    total = 0
-    by_kind: dict[str, int] = {}
-    for subnet_id, range_kind in rows:
-        if not user_has_permission(user, "read", "subnet", subnet_id):
-            continue
-        total += 1
-        by_kind[range_kind] = by_kind.get(range_kind, 0) + 1
+    # Only the sets the caller may read are counted (#103).
+    stmt = narrow_to_readable_sets(
+        select(AddressSet.range_kind, func.count(AddressSet.id)), user
+    ).group_by(AddressSet.range_kind)
+    by_kind = {kind: int(n) for kind, n in (await db.execute(stmt)).all()}
     return {
-        "address_sets": total,
+        "address_sets": sum(by_kind.values()),
         "by_range_kind": by_kind,
     }
 
@@ -1305,6 +1610,7 @@ class FindIPHygieneFindingsArgs(BaseModel):
 
 @register_tool(
     name="find_ip_hygiene_findings",
+    tenant_aware=True,
     permission=("read", "ip_address"),
     description=(
         "Fleet-wide IPAM hygiene findings (issue #369), in three buckets: "
@@ -1318,6 +1624,7 @@ class FindIPHygieneFindingsArgs(BaseModel):
     ),
     args_model=FindIPHygieneFindingsArgs,
     category="ipam",
+    tells_when_cut=True,  # ``truncated``
 )
 async def find_ip_hygiene_findings(
     db: AsyncSession, user: User, args: FindIPHygieneFindingsArgs
@@ -1334,3 +1641,180 @@ async def find_ip_hygiene_findings(
         squat_days=args.squat_days,
         limit=args.limit,
     )
+
+
+# ── Populate IPAM from DNS — read-only preview (#2251) ────────────────
+
+
+@register_tool(
+    name="preview_populate_ipam_from_dns",
+    honours_token_binding=True,
+    permission=("write", "subnet"),
+    description=(
+        "Preview what 'populate IPAM from existing DNS records' would do, WITHOUT doing it: "
+        "which A / AAAA records in the chosen zones would become new IPAM addresses, which "
+        "would be linked to an address that already exists, and which are held back "
+        "(conflicting names, DDNS / DHCP-registered dynamic records, records outside every "
+        "subnet). Pass exactly one of space_id / block_id / subnet_id and optionally "
+        "zone_ids. Read-only; the commit writes no DNS either. Applying it is "
+        "propose_populate_ipam_from_dns or the IPAM UI."
+    ),
+    args_model=PopulateIpamFromDnsArgs,
+    category="ipam",
+)
+async def preview_populate_ipam_from_dns(
+    db: AsyncSession, user: User, args: PopulateIpamFromDnsArgs
+) -> dict[str, Any]:
+    from app.services.ai.operations_writes import populate_ipam_from_dns_plan  # noqa: PLC0415
+    from app.services.ipam.populate_from_dns import PopulateError  # noqa: PLC0415
+
+    try:
+        plan, _opts = await populate_ipam_from_dns_plan(db, user, args)
+    except PopulateError as exc:
+        return {"error": exc.detail}
+    return {
+        "records_scanned": plan.records_scanned,
+        "subnets_in_scope": plan.subnets_in_scope,
+        "counts": plan.counts(),
+        "reasons": plan.reasons(),
+        "dynamic_unknown": plan.dynamic_unknown,
+        "outside_subnet_groups": plan.outside[:50],
+        "sample": [e.as_dict() for e in plan.entries[:50]],
+    }
+
+
+# ── find_host_footprint / propose_decommission_host (#4493) ────────────
+
+
+class FindHostFootprintArgs(BaseModel):
+    address_id: str | None = Field(default=None, description="ip_address UUID (from find_ip).")
+    ip: str | None = Field(default=None, description="An IP address of the host.")
+    mac: str | None = Field(default=None, description="A MAC address of the host.")
+    hostname: str | None = Field(default=None, description="Host name or FQDN.")
+
+
+def _footprint_anchor(args: FindHostFootprintArgs) -> dict[str, Any]:
+    try:
+        aid = uuid.UUID(args.address_id) if args.address_id else None
+    except ValueError as exc:
+        raise ValueError(f"address_id is not a valid UUID: {args.address_id!r}") from exc
+    return {"address_id": aid, "ip": args.ip, "mac": args.mac, "hostname": args.hostname}
+
+
+@register_tool(
+    name="find_host_footprint",
+    permission=("read", "subnet"),
+    description=(
+        "Everything IPAM, DNS and DHCP hold for one host, without changing anything: its "
+        "addresses (a second or IPv6 address, found by shared MAC / name), the DNS records "
+        "that point at it (A / AAAA / PTR / CNAME / SRV / MX), its DHCP reservations and MAC "
+        "blocks. Give one of address_id, ip, mac or hostname. Each row says why it is listed, "
+        "whether it is removed together with an address, and whether it can be removed "
+        "(locked rows belong to an integration), and whether it can be brought back: an "
+        "address is only marked orphan and its Restore re-publishes its own DNS records, "
+        "other DNS records go to the Trash, reservations and MAC blocks are removed "
+        "outright. Only rows you may read are shown. Use this before "
+        "propose_decommission_host."
+    ),
+    args_model=FindHostFootprintArgs,
+    category="ipam",
+)
+async def find_host_footprint(
+    db: AsyncSession, user: User, args: FindHostFootprintArgs
+) -> dict[str, Any]:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.ipam.host_footprint import build_footprint  # noqa: PLC0415
+
+    try:
+        fp = await build_footprint(db, user, **_footprint_anchor(args))
+    except ValueError as exc:
+        return {"error": str(exc)}
+    except HTTPException as exc:  # a subnet- or zone-bound token
+        return {"error": str(exc.detail)}
+    return {
+        "count": len(fp.items),
+        "truncated": fp.truncated,
+        "note": fp.note,
+        "items": [
+            {
+                "kind": i.kind,
+                "id": i.id,
+                "label": i.label,
+                "detail": i.detail,
+                "relation": i.relation,
+                "version": i.version,
+                "removed_with_address": i.implicit_with,
+                "removable": i.selectable and i.implicit_with is None,
+                "refusal": i.refusal,
+                "recoverable": i.recoverable,
+                "default_selected": i.default_selected,
+                "warning": i.warning,
+            }
+            for i in fp.items
+        ],
+    }
+
+
+@register_tool(
+    name="propose_decommission_host",
+    permission=("delete", "subnet"),
+    description=(
+        "Prepare a proposal to decommission a host: remove the rows find_host_footprint "
+        "lists as removable and ticked by default, through the normal delete paths. The "
+        "operator must click Approve; nothing is removed before that. Returns "
+        "kind='proposal'; surface the preview and wait for the decision."
+    ),
+    args_model=FindHostFootprintArgs,
+    writes=False,  # the propose tool is read-only; apply is the write
+    category="ipam",
+    default_enabled=False,  # broad blast radius (CLAUDE.md #13)
+)
+async def propose_decommission_host(
+    db: AsyncSession, user: User, args: FindHostFootprintArgs
+) -> dict[str, Any]:
+    from app.api.v1.ipam.host_footprint import build_footprint  # noqa: PLC0415
+    from app.services.ai.tools.proposals import _persist_proposal, _proposal_result  # noqa: PLC0415
+
+    op = operations.get_operation("decommission_host")
+    if op is None:
+        return {"error": "Operation 'decommission_host' is not registered"}
+    try:
+        anchor = _footprint_anchor(args)
+        fp = await build_footprint(db, user, **anchor)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    # Rows that go with an address ride along with it; locked / refused rows
+    # are left out rather than failing the whole proposal.
+    # Rows found only through a shared MAC / name, or pointing at the host from
+    # elsewhere (``default_selected`` False), are not proposed: the operator
+    # ticks those in the dialog, they may belong to another host.
+    chosen = [i for i in fp.items if i.selectable or i.implicit_with]
+    chosen = [i for i in chosen if i.implicit_with or i.default_selected]
+    removable_addrs = {i.id for i in chosen if i.kind == "ip_address"}
+    chosen = [i for i in chosen if not i.implicit_with or i.implicit_with in removable_addrs]
+    if not chosen:
+        return {
+            "kind": "proposal_rejected",
+            "operation": "decommission_host",
+            "detail": "Nothing removable was found for this host.",
+        }
+    op_args = DecommissionHostArgs(
+        **anchor,
+        items=[{"kind": i.kind, "id": uuid.UUID(i.id), "version": i.version} for i in chosen],
+    )
+    preview = await op.preview(db, user, op_args)
+    if not preview.ok:
+        return {
+            "kind": "proposal_rejected",
+            "operation": "decommission_host",
+            "detail": preview.detail,
+        }
+    proposal = await _persist_proposal(
+        db,
+        user=user,
+        operation="decommission_host",
+        args=op_args.model_dump(mode="json"),
+        preview_text=preview.preview_text,
+    )
+    return _proposal_result(proposal, preview_text=preview.preview_text)

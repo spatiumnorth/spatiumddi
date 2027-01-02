@@ -153,6 +153,9 @@ function ConfirmRestoreModal({
     } else {
       setError("Restore failed");
     }
+    // A refusal can mean the row is gone (404) or part of its batch is (409):
+    // show the Trash as it is now (#7488).
+    invalidate();
   };
 
   const mut = useMutation({
@@ -167,6 +170,13 @@ function ConfirmRestoreModal({
         (res.warnings ?? []).length === 0 &&
         notesRef.current.length === 0
       ) {
+        // A 200 that brought nothing back is not a restore (#7488).
+        if (res.restored === 0) {
+          setError(
+            "Nothing was restored: the row is no longer in the Trash. It may have been restored or permanently deleted meanwhile.",
+          );
+          return;
+        }
         onClose();
         return;
       }
@@ -333,7 +343,7 @@ function purgeScope(entry: TrashEntry): string {
     case "dns_zone":
       return ` All of its DNS records, its DNS pools, its dynamic update ACLs, its DNSSEC keys and its ACME DNS-01 accounts are removed with it. An auto-created reverse zone that still holds another trashed subnet's records cannot be purged on its own: purge those subnets first, or purge or restore the subnet the zone was deleted with.`;
     case "dhcp_scope":
-      return ` Its pools and static assignments are removed with it.`;
+      return ` Its pools and static assignments are removed with it, and so are the addresses its reservations kept through the Trash, with their DNS aliases and the DNS records published for them, their OT devices, BACnet/IP devices and multicast memberships (their DICOM AEs are unlinked). It cannot be purged while an E911 location binding names one of those addresses: remove the binding first.`;
     case "customer":
       return ` Subnets, zones, overlays and other rows that name it are left with no customer. A customer that a service still names cannot be purged until that service is gone.`;
     default:
@@ -351,6 +361,9 @@ function ConfirmPermanentDeleteModal({
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const [queued, setQueued] = useState(false);
+  // What the delete left at a DNS provider, and why (#7180).
+  const [kept, setKept] = useState<string[]>([]);
+  const done = queued || kept.length > 0;
   const mut = useMutation({
     mutationFn: () => trashApi.permanentDelete(entry.type, entry.id),
     onSuccess: (resp) => {
@@ -362,6 +375,13 @@ function ConfirmPermanentDeleteModal({
         return;
       }
       invalidateAfterTrashChange(qc);
+      // A 204 has no body, so a zone left at the provider is named in a
+      // header. Closing on it would read as "deleted there too".
+      const left = resp.headers?.["x-provider-copies-kept"];
+      if (left) {
+        setKept(String(left).split(" | "));
+        return;
+      }
       onClose();
     },
     onError: (err: unknown) => {
@@ -402,14 +422,29 @@ function ConfirmPermanentDeleteModal({
             approved in Administration, Change Requests.
           </p>
         )}
+        {kept.length > 0 && (
+          <div
+            role="status"
+            className="rounded bg-amber-500/15 p-2 text-xs text-amber-800 dark:text-amber-200"
+          >
+            <p className="font-medium">
+              Deleted here, but not everything at the DNS provider:
+            </p>
+            <ul className="mt-1 list-disc break-words pl-4">
+              {kept.map((note, i) => (
+                <li key={`${i}-${note}`}>{note}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         <div className="flex justify-end gap-2">
           <button
             onClick={onClose}
             className="rounded-md border px-3 py-1.5 text-sm"
           >
-            {queued ? "Close" : "Cancel"}
+            {done ? "Close" : "Cancel"}
           </button>
-          {!queued && (
+          {!done && (
             <button
               onClick={() => {
                 setError(null);

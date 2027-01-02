@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import structlog
@@ -13,7 +14,13 @@ from sqlalchemy import func, or_, select
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.api.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE, MAX_PAGE_SIZE, Page, paginate
-from app.api.v1._common import WinRMSettings, winrm_settings_from_blob
+from app.api.v1._common import (
+    WinRMSettings,
+    readable_credentials,
+    stored_credentials_or_422,
+    unreadable_credentials,
+    winrm_settings_from_blob,
+)
 from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp._leases import LeaseResponse, apply_lease_filters, enrich_leases
 from app.core.agent_wake import (
@@ -28,13 +35,20 @@ from app.core.crypto import encrypt_dict
 from app.core.permissions import require_resource_permission
 from app.core.ssrf import assert_safe_target
 from app.core.stored_secret_guard import (
+    VERIFY_TLS_DEFAULTS,
+    WINRM_TLS_DEFAULTS,
+    checked_credential_block,
+    require_secret_for_changed_connection,
+    require_secret_for_new_winrm_port,
+    require_secret_for_weaker_tls,
     require_secret_with_destination_change,
     sent_server_credential,
+    winrm_port,
 )
-from app.core.update_nulls import changed_keys, snapshot
+from app.core.update_nulls import audit_diff, snapshot
 from app.drivers._winrm import validate_transport, winrm_settings_diff
-from app.drivers.dhcp import is_agentless, is_cloud, is_read_only
-from app.drivers.dhcp.base import MACBlockDef
+from app.drivers.dhcp import enforces_mac_blocks, is_agentless, is_cloud, is_read_only
+from app.drivers.dhcp.base import MACBlockDef, MACSyncError
 from app.drivers.dhcp.fortigate import test_fortigate_credentials
 from app.drivers.dhcp.registry import _DRIVERS as _DHCP_DRIVERS
 from app.drivers.dhcp.registry import CLOUD_DHCP_DRIVERS, get_driver
@@ -50,6 +64,7 @@ from app.models.dhcp import (
 )
 from app.models.ipam import Subnet
 from app.models.metrics import DHCPMetricSample
+from app.services import service_loss
 from app.services.agents.container_oom import daemon_reported_by
 from app.services.agents.daemon_state import is_not_serving
 from app.services.agents.instance_ownership import duplicate_active as duplicate_agent_active
@@ -60,20 +75,35 @@ from app.services.agents.memory_status import (
     fresh_memory_status,
     memory_history,
 )
+from app.services.agents.metric_samples import counted_minute
 from app.services.agents.spool_status import SpoolStatus
+from app.services.agents.version_skew import VersionSkew, dhcp_server_skew
 from app.services.api_token_scopes import token_outbound
 from app.services.appliance.ownership import owning_appliance_for_dhcp_server
+from app.services.audit_chain import lock_audit_chain
+from app.services.dhcp import discover_rates
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
 from app.services.dhcp.config_bundle import build_config_bundle
-from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
+from app.services.dhcp.deny_filter import (
+    deny_state,
+    other_entries_warning,
+    try_lock_deny_sync,
+)
+from app.services.dhcp.mac_block_support import has_active_mac_blocks, not_enforced_text
+from app.services.dhcp.option_spelling import (
+    group_drivers,
+    scopes_losing_raw_options,
+    spelling_for_drivers,
+)
+from app.services.dhcp.option_validation import RAW_CODES_NONE, RAW_CODES_WINDOWS
 from app.services.dhcp.pull_leases import pull_leases_from_server
+from app.services.dhcp.server_removal import groups_left, mark_removing, start_removals
 from app.services.dhcp.stats import (
     STATS_BUCKET_SECONDS,
     STATS_WINDOW_SECONDS,
     active_lease_count,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
-from app.services.log_stream_forward import prune_filter_ids
 
 router = APIRouter(
     prefix="/servers",
@@ -130,7 +160,7 @@ class FortiGateCredentialsInput(BaseModel):
     """FortiGate API-token credentials (for driver='fortigate').
 
     Stored Fernet-encrypted on ``DHCPServer.credentials_encrypted`` as
-    ``{api_token, vdom, verify_tls}``. The token is never returned; the
+    ``{api_token, vdom, verify_tls, ca_bundle_pem}``. The token is never returned; the
     response echoes only ``has_credentials`` + the non-secret ``vdom``.
 
     All fields optional to support partial edits (change ``vdom`` /
@@ -141,6 +171,8 @@ class FortiGateCredentialsInput(BaseModel):
     api_token: str | None = None
     vdom: str | None = None
     verify_tls: bool | None = None
+    # Without the field a bundle sent to the test endpoint is dropped unread.
+    ca_bundle_pem: str | None = None
 
 
 class ServerCreate(BaseModel):
@@ -181,6 +213,9 @@ class ServerUpdate(BaseModel):
     port: int | None = None
     roles: list[str] | None = None
     server_group_id: uuid.UUID | None = None
+    # #7379 — accept that the change leaves a server group with active scopes
+    # without a working Kea server; without it such a change is a 409.
+    acknowledge_service_loss: bool = False
     ha_peer_url: str | None = None
     status: str | None = None
     # Pass a full ``WindowsCredentialsInput`` to replace creds; ``null``
@@ -191,6 +226,11 @@ class ServerUpdate(BaseModel):
     # leave, ``{}`` = clear, dict = decrypt-merge-reencrypt (so vdom /
     # verify_tls can change without re-typing the token).
     cloud_credentials: dict[str, Any] | None = None
+
+    @field_validator("windows_credentials")
+    @classmethod
+    def _well_formed_block(cls, v: Any) -> Any:
+        return checked_credential_block(WindowsCredentialsInput, v)
 
     @field_validator("driver")
     @classmethod
@@ -243,11 +283,29 @@ class ServerResponse(BaseModel):
     agent_last_seen: datetime | None
     last_seen_ip: str | None
     agent_version: str | None
+    # #5941 — derived, never stored: ``agent_version`` against the control
+    # plane's release. ``unknown`` for a dev / nightly / unreported version,
+    # ``not_applicable`` for a driver that has no agent.
+    version_skew: VersionSkew
     config_etag: str | None
     config_pushed_at: datetime | None
     has_credentials: bool
     is_agentless: bool
-    is_read_only: bool
+    enforces_mac_blocks: bool = Field(
+        description=(
+            "False when the group's MAC blocks are never sent to this server (FortiGate): "
+            "a blocked device can still get a lease from it."
+        ),
+    )
+    # The name predates per-object writes (#6201). Kept, with its value, for
+    # the clients that read it.
+    is_read_only: bool = Field(
+        description=(
+            "True when the server takes no whole-configuration push (`/sync` refuses it). "
+            "It does NOT mean SpatiumDDI leaves the server unchanged: for `windows_dhcp`, "
+            "saving or deleting a scope, pool or reservation writes to the server at once."
+        ),
+    )
     # Non-secret FortiGate VDOM, echoed back from the decrypted credential
     # dict for cloud drivers so the edit modal can show / change it without
     # re-entering the token. Null for non-cloud drivers.
@@ -293,6 +351,9 @@ class ServerResponse(BaseModel):
     daemon_status: str | None = None
     daemon_reason: str | None = None
     daemon_status_since: datetime | None = None
+    # #5704 — the agent's DISCOVER watch: running | off | failed; NULL = never
+    # reported (older agent, or an agentless driver that cannot watch).
+    discover_watch_state: str | None = None
     # Derived, never stored: ``daemon_state.is_not_serving``, the one reading
     # of the three fields above that the ``agent_daemon_degraded`` rule, the
     # server chip, the detail banner and the dashboard all share. ``true`` —
@@ -319,6 +380,11 @@ class ServerResponse(BaseModel):
     duplicate_agent_last_at: datetime | None = None
     duplicate_agent_ip: str | None = None
     maintenance_reason: str | None = None
+    # #6977 — a delete was asked for and a worker is taking the server's leases and
+    # log lines out. It is in no group any more and its agent is refused.
+    # ``removing_group_id`` is the group it was in.
+    removing: bool = False
+    removing_group_id: uuid.UUID | None = None
     created_at: datetime
     modified_at: datetime
 
@@ -345,7 +411,10 @@ class ServerResponse(BaseModel):
                 verify_tls = None
         return cls(
             id=s.id,
-            name=s.name,
+            # The row's own name is a stand-in while it is being removed.
+            name=s.removing_name or s.name,
+            removing=s.removing_at is not None,
+            removing_group_id=s.removing_group_id,
             description=s.description,
             driver=s.driver,
             host=s.host,
@@ -367,10 +436,12 @@ class ServerResponse(BaseModel):
             agent_last_seen=s.agent_last_seen,
             last_seen_ip=s.last_seen_ip,
             agent_version=s.agent_version,
+            version_skew=dhcp_server_skew(s.driver, s.agent_version),
             config_etag=s.config_etag,
             config_pushed_at=s.config_pushed_at,
             has_credentials=bool(s.credentials_encrypted),
             is_agentless=agentless,
+            enforces_mac_blocks=enforces_mac_blocks(s.driver),
             is_read_only=is_read_only(s.driver),
             vdom=vdom,
             verify_tls=verify_tls,
@@ -394,6 +465,7 @@ class ServerResponse(BaseModel):
             daemon_status=s.daemon_status,
             daemon_reason=s.daemon_reason,
             daemon_status_since=s.daemon_status_since,
+            discover_watch_state=s.discover_watch_state,
             daemon_not_serving=is_not_serving(s.daemon_status, s.daemon_reason),
             daemon_reported_by=daemon_reported_by(s.daemon_status, s.daemon_reason),
             **_duplicate_agent_fields(s),
@@ -453,7 +525,8 @@ class TestFortiGateCredentialsRequest(BaseModel):
     * **Post-save** — pass ``server_id`` only; stored Fernet-encrypted
       credentials are decrypted and used. A partial ``credentials`` dict
       (e.g. a new ``vdom`` without the token) is merged with the stored
-      blob when ``server_id`` is also supplied.
+      blob when ``server_id`` is also supplied. With a token, ``server_id``
+      supplies only the stored CA bundle, when the request carries none.
     """
 
     host: str | None = None
@@ -506,6 +579,9 @@ class SyncLeasesResponse(BaseModel):
     statics_synced: int = 0
     pools_removed: int = 0
     statics_removed: int = 0
+    # #6025 — addresses of gone or moved reservations kept because a DNS alias
+    # or a device record hangs off them.
+    addresses_kept: list[str] = []
     # #1110 — scopes this server holds whose import belongs to another member
     # of its group (one member imports a shared scope; the rest report).
     scopes_deferred: int = 0
@@ -550,6 +626,20 @@ async def _assert_group_options_servable(
     affected = await scopes_losing_raw_options(db, group_id, drivers | {driver})
     if not affected:
         return
+    # #7398 — a re-key before the server is in is refused (the group still
+    # reads the other spelling), so the advice is remove, add, set again.
+    spelling = spelling_for_drivers(drivers | {driver})
+    if spelling == RAW_CODES_NONE:
+        advice = (
+            "No raw spelling reaches every server of such a group: note the values and "
+            "remove those options, or use a named option."
+        )
+    else:
+        again = "opt-NN" if spelling == RAW_CODES_WINDOWS else "code:NN"
+        advice = (
+            "Note the values and remove those options, add the server, then set them "
+            f"again as {again} (a named option can also be used, where there is one)."
+        )
     listed = "; ".join(f"{label}: {', '.join(keys)}" for label, keys in affected[:5])
     more = f" (and {len(affected) - 5} more)" if len(affected) > 5 else ""
     raise HTTPException(
@@ -557,8 +647,7 @@ async def _assert_group_options_servable(
         detail=(
             f"A {driver} server in this group would not serve raw options already set "
             f"on {len(affected)} scope(s): {listed}{more}. Windows reads opt-NN and drops "
-            "code:NN, Kea and FortiGate the reverse. Re-key or remove those options "
-            "first, or use a named option."
+            f"code:NN, Kea and FortiGate the reverse. {advice}"
         ),
     )
 
@@ -660,16 +749,42 @@ async def _assert_driver_mix_allowed(
 
 
 @router.get("", response_model=list[ServerResponse])
-async def list_servers(db: DB, _: CurrentUser) -> list[ServerResponse]:
+async def list_servers(
+    db: DB,
+    _: CurrentUser,
+    version_skew: list[VersionSkew] | None = Query(
+        None,
+        description=(
+            "Keep only servers with one of these verdicts (repeatable). "
+            "``behind`` + ``ahead`` is every agent on another release."
+        ),
+    ),
+) -> list[ServerResponse]:
     res = await db.execute(select(DHCPServer).order_by(DHCPServer.name))
-    return [ServerResponse.from_model(s) for s in res.scalars().all()]
+    rows = [ServerResponse.from_model(s) for s in res.scalars().all()]
+    if version_skew:
+        rows = [r for r in rows if r.version_skew in version_skew]
+    return rows
+
+
+async def _checked_server_name(db: DB, name: str) -> str:
+    """A name typed for a server, trimmed: 422 when blank, 409 when taken.
+
+    #6272: a space left at either end is never meant, and Kea cannot take one in
+    a failover pair's peer names.
+    """
+    name = name.strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="A DHCP server needs a name")
+    existing = await db.execute(select(DHCPServer).where(DHCPServer.name == name))
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=409, detail="A DHCP server with that name exists")
+    return name
 
 
 @router.post("", response_model=ServerResponse, status_code=status.HTTP_201_CREATED)
 async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerResponse:
-    existing = await db.execute(select(DHCPServer).where(DHCPServer.name == body.name))
-    if existing.scalar_one_or_none():
-        raise HTTPException(status_code=409, detail="A DHCP server with that name exists")
+    body = body.model_copy(update={"name": await _checked_server_name(db, body.name)})
 
     await _assert_driver_mix_allowed(db, body.server_group_id, body.driver)
     await _assert_group_options_servable(db, body.server_group_id, body.driver)
@@ -758,6 +873,61 @@ def _queue_first_health_check(server_id: uuid.UUID) -> None:
         logger.warning("dhcp_first_health_check_not_queued", server_id=str(server_id))
 
 
+# The FortiGate settings the edit dialog fills in, and sends, when the stored
+# ones cannot be read.
+_FORTIGATE_UNREADABLE_FORM: dict[str, Any] = {"vdom": "root", "verify_tls": True}
+
+
+def _require_secret_for_blob_change(server: DHCPServer, body: Any) -> None:
+    """422 when an edit keeps the stored WinRM password or FortiGate token but
+    moves the WinRM port or checks the connection less strictly."""
+    from app.core.crypto import decrypt_dict  # noqa: PLC0415
+
+    windows = body.windows_credentials
+    # Read the blob only for an edit that sends credential settings, so a blob
+    # that cannot be decrypted never blocks a rename.
+    if not server.credentials_encrypted or not (
+        isinstance(windows, WindowsCredentialsInput) or body.cloud_credentials
+    ):
+        return
+    try:
+        stored = decrypt_dict(server.credentials_encrypted)
+    except ValueError:
+        return  # nothing readable is kept; the merge below asks for the whole set
+    if isinstance(windows, WindowsCredentialsInput):
+        require_secret_for_weaker_tls(
+            stored,
+            windows.model_dump(exclude_none=True),
+            secret="password",
+            defaults=WINRM_TLS_DEFAULTS,
+        )
+        require_secret_for_new_winrm_port(stored, windows.model_dump(exclude_none=True))
+    if body.cloud_credentials:
+        require_secret_for_weaker_tls(
+            stored,
+            body.cloud_credentials,
+            secret="api_token",
+            defaults=VERIFY_TLS_DEFAULTS,
+        )
+
+
+def _refuse_removing(server: DHCPServer) -> None:
+    if server.removing_at is not None:
+        raise HTTPException(
+            status_code=409, detail=f"DHCP server {server.removing_name} is being removed"
+        )
+
+
+async def _server_to_change(db: DB, server_id: uuid.UUID) -> DHCPServer:
+    """The server, for a request that changes it or talks to it. One that is being
+    removed (#6977) is refused: an edit could put it back into a group."""
+    server = await db.get(DHCPServer, server_id)
+    if server is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+    _refuse_removing(server)
+    return server
+
+
 @router.get("/{server_id}", response_model=ServerResponse)
 async def get_server(server_id: uuid.UUID, db: DB, _: CurrentUser) -> ServerResponse:
     s = await db.get(DHCPServer, server_id)
@@ -766,19 +936,35 @@ async def get_server(server_id: uuid.UUID, db: DB, _: CurrentUser) -> ServerResp
     return ServerResponse.from_model(s)
 
 
+def _audit_kwargs(
+    before: dict[str, Any], changes: dict[str, Any], audit_payload: dict[str, Any]
+) -> dict[str, Any]:
+    """``write_audit`` kwargs of a server update: old -> new of each changed
+    field (#883), under the markers the handler already records (credential
+    flags, WinRM diff, group moves)."""
+    plain = {
+        k: v
+        for k, v in changes.items()
+        if not k.startswith(("windows_credentials_", "cloud_credentials_"))
+    }
+    kwargs = audit_diff(before, plain)
+    kwargs["changed_fields"] += [k for k in changes if k not in plain]
+    kwargs["new_value"] = {**(kwargs["new_value"] or {}), **audit_payload} or None
+    return kwargs
+
+
 @router.put("/{server_id}", response_model=ServerResponse)
 async def update_server(
     server_id: uuid.UUID, body: ServerUpdate, db: DB, user: SuperAdmin
 ) -> ServerResponse:
-    s = await db.get(DHCPServer, server_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+    s = await _server_to_change(db, server_id)
 
     old_group_id = s.server_group_id
     old_ha_peer_url = s.ha_peer_url
 
     changes = body.model_dump(
-        exclude_none=True, exclude={"windows_credentials", "cloud_credentials"}
+        exclude_none=True,
+        exclude={"windows_credentials", "cloud_credentials", "acknowledge_service_loss"},
     )
     # #1458 — ``exclude_none`` treats an explicit ``null`` like an absent
     # key, so a server could be moved to another group but never taken out
@@ -788,6 +974,13 @@ async def update_server(
     clear_group = "server_group_id" in body.model_fields_set and body.server_group_id is None
     if clear_group:
         changes["server_group_id"] = None
+    # #6272 — only a name that changes is checked, so an edit of another field
+    # sends a stored name back as it is, whatever it holds.
+    if body.name is not None and body.name != s.name:
+        if body.name.strip() == s.name:
+            del changes["name"]
+        else:
+            changes["name"] = await _checked_server_name(db, body.name)
     target_group = changes.get("server_group_id", s.server_group_id)
     target_driver = changes.get("driver", s.driver)
     if target_group != s.server_group_id or target_driver != s.driver:
@@ -810,6 +1003,15 @@ async def update_server(
     # chosen driver's fields, so a driver switch drops it instead of asking for
     # it on a move (#5136, #5137); the new driver's are entered as on create.
     driver_switched = target_driver != s.driver
+    # A credential block of a driver the server does not have is ignored: it
+    # must neither count as sending the stored credential again nor change the
+    # stored blob's settings. ``{}`` (clear) is honoured for any driver.
+    if target_driver != "windows_dhcp" and isinstance(
+        body.windows_credentials, WindowsCredentialsInput
+    ):
+        body = body.model_copy(update={"windows_credentials": None})
+    if target_driver not in CLOUD_DHCP_DRIVERS and body.cloud_credentials:
+        body = body.model_copy(update={"cloud_credentials": None})
     require_secret_with_destination_change(
         s,
         {
@@ -819,6 +1021,20 @@ async def update_server(
         destination=("host", "port"),
         secrets={"credentials": None if driver_switched else s.credentials_encrypted},
     )
+    if not driver_switched:
+        _require_secret_for_blob_change(s, body)
+    if target_group != s.server_group_id:
+        # A move queries after it changed the row, which writes the row before
+        # the audit row is staged. Every other DHCP change has the audit-chain
+        # lock before it asks for the server rows (#6717), so this one does too.
+        await lock_audit_chain(db)
+        # A delete marks the server under that lock: it did not get in between.
+        await db.refresh(s, ["removing_at", "removing_name"])
+        _refuse_removing(s)
+        # #7379 — judged on the row as it still is, in the group it leaves.
+        if not body.acknowledge_service_loss:
+            if losses := await service_loss.dhcp_losses(db, [s]):
+                raise service_loss.refusal(losses)
     before = snapshot(s, changes)
     for k, v in changes.items():
         setattr(s, k, v)
@@ -874,21 +1090,21 @@ async def update_server(
             if not patch:
                 # Empty WindowsCredentialsInput — treat as no-op.
                 pass
-            elif s.credentials_encrypted:
-                from app.core.crypto import decrypt_dict  # noqa: PLC0415
-
+            elif (existing := readable_credentials(s.credentials_encrypted)) is not None:
                 # Merge: a key the request does not carry keeps its stored
                 # value, so an edit that omits the TLS settings never resets
                 # them to the create defaults.
-                existing = decrypt_dict(s.credentials_encrypted)
                 before_creds = dict(existing)
                 existing.update(patch)
                 s.credentials_encrypted = encrypt_dict(existing)
                 changes["windows_credentials_updated"] = sorted(patch.keys())
                 winrm_diff = winrm_settings_diff(before_creds, existing)
             else:
-                # No stored creds — require a full username/password on first set.
+                # Nothing stored, or nothing that can be read (#7296): what
+                # was typed is the whole set.
                 if not patch.get("username") or not patch.get("password"):
+                    if s.credentials_encrypted:
+                        raise unreadable_credentials("both the user name and the password")
                     raise HTTPException(
                         status_code=400,
                         detail=(
@@ -915,29 +1131,36 @@ async def update_server(
             changes["cloud_credentials_cleared"] = True
         else:
             patch = {k: v for k, v in body.cloud_credentials.items() if v is not None}
-            if s.credentials_encrypted:
-                from app.core.crypto import decrypt_dict  # noqa: PLC0415
-
-                existing = decrypt_dict(s.credentials_encrypted)
+            existing = readable_credentials(s.credentials_encrypted)
+            if existing is not None:
                 existing.update(patch)
                 s.credentials_encrypted = encrypt_dict(existing)
                 changes["cloud_credentials_updated"] = sorted(patch.keys())
-            else:
-                if not patch.get("api_token"):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="First-time cloud credentials require an 'api_token'.",
-                    )
+            elif patch.get("api_token"):
                 patch.setdefault("vdom", "root")
                 patch.setdefault("verify_tls", True)
                 s.credentials_encrypted = encrypt_dict(patch)
                 changes["cloud_credentials_set"] = True
+            elif not s.credentials_encrypted:
+                raise HTTPException(
+                    status_code=400,
+                    detail="First-time cloud credentials require an 'api_token'.",
+                )
+            elif any(_FORTIGATE_UNREADABLE_FORM.get(k) != v for k, v in patch.items()):
+                raise unreadable_credentials("the API token")
+            # Else: what the edit dialog sends with every save when it cannot
+            # read the settings; the stored blob stays as it is (#7296).
 
-    audit_payload = body.model_dump(
-        mode="json", exclude_none=True, exclude={"windows_credentials", "cloud_credentials"}
-    )
+    # The changed fields' old -> new come from audit_diff (#883); this holds
+    # only the markers the handler adds on top of them.
+    audit_payload: dict[str, Any] = {}
+    # Audited only when it was said.
+    if body.acknowledge_service_loss:
+        audit_payload["acknowledge_service_loss"] = True
     if clear_group:
         audit_payload["server_group_id"] = None
+    if "name" in changes:
+        audit_payload["name"] = changes["name"]
     if appliance_repointed_id is not None:
         audit_payload["appliance_repointed_id"] = str(appliance_repointed_id)
     if "windows_credentials_set" in changes:
@@ -964,45 +1187,46 @@ async def update_server(
         resource_type="dhcp_server",
         resource_id=str(s.id),
         resource_display=s.name,
-        changed_fields=changed_keys(before, changes),
-        new_value=audit_payload,
+        **_audit_kwargs(before, changes, audit_payload),
     )
     await db.commit()
     await db.refresh(s)
     return ServerResponse.from_model(s)
 
 
-@router.delete("/{server_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_server(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> None:
+@router.delete("/{server_id}", status_code=status.HTTP_202_ACCEPTED, response_model=ServerResponse)
+async def delete_server(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> ServerResponse:
+    """Start deleting a server; a worker finishes it (#6977).
+
+    The server is out of its group with the answer, so an HA partner serves on its
+    own from then on, and its agent is answered 404. The worker keeps the lines of
+    its activity log, without the server, and takes out its leases with their
+    addresses in IPAM and their names in DNS, however many there are. Until that is
+    over the server is listed with ``removing: true``.
+    Answers 202, not 204; a client that treats any 2xx as success is unaffected.
+    If the enqueue is lost, a sweep starts the task some minutes later, and so does
+    calling this again on a server already being removed.
+    """
     s = await db.get(DHCPServer, server_id)
     if s is None:
         raise HTTPException(status_code=404, detail="Server not found")
-    # #430 — capture the group before delete; removing a member can drop a
-    # group out of HA, re-rendering the survivors' failover block. Wake it.
-    gid = s.server_group_id
-    # #2290 — leases cascade with the server, so tear their IPAM mirrors and
-    # DDNS down first (sparing any an HA peer still holds).
-    from app.services.dhcp.lease_cleanup import delete_leases_for_server  # noqa: PLC0415
-
-    await delete_leases_for_server(db, s.id)
-    # #3687: the audit row goes after the lease teardown. Its flush takes the
-    # audit-chain lock, and the teardown's first query autoflushes pending
-    # rows: an audit row staged earlier took the chain lock before the zone
-    # rows ``delete_leases_for_server`` locks, the reverse of the order a
-    # permanent zone delete takes them (``app.services.lock_order``).
-    write_audit(
-        db,
-        user=user,
-        action="delete",
-        resource_type="dhcp_server",
-        resource_id=str(s.id),
-        resource_display=s.name,
-    )
-    await prune_filter_ids(db, "dhcp_server_ids", [s.id], user=user, deleted=s.name)  # #5219
-    await db.delete(s)
-    if gid is not None:
-        collect_wake(dhcp_group_channel(gid))
+    if await mark_removing(db, [s]):
+        write_audit(
+            db,
+            user=user,
+            action="delete",
+            resource_type="dhcp_server",
+            resource_id=str(s.id),
+            resource_display=s.removing_name or s.name,
+            old_value={"server_group": (await groups_left(db, [s]))[0]},
+        )
     await db.commit()
+    # The row was read before the lock: the worker of another delete may be done.
+    s = await db.get(DHCPServer, server_id, populate_existing=True)
+    if s is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+    await start_removals([s.id])
+    return ServerResponse.from_model(s)
 
 
 @router.post(
@@ -1021,15 +1245,14 @@ async def sync_server(
     Coalesces consecutive clicks: if an ``apply_config`` op is already
     pending for this server, reuse it instead of queueing another reload.
 
-    Rejects read-only drivers (windows_dhcp): there's no config to push.
+    Rejects windows_dhcp: it has no whole-config push. Scope, pool and
+    reservation edits are written to it as they are saved.
 
     ``adopt_existing`` (cloud/FortiGate only) opts in to overwriting a
     pre-existing provider DHCP object SpatiumDDI never created; without it a
     clobber-risk sync returns 409 so the operator can review the preflight.
     """
-    s = await db.get(DHCPServer, server_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+    s = await _server_to_change(db, server_id)
     if is_cloud(s.driver):
         # Agentless cloud/REST driver (FortiGate): no agent drains ops.
         # Do a synchronous full reconcile — push every active scope's whole
@@ -1071,10 +1294,12 @@ async def sync_server(
     if is_read_only(s.driver):
         raise HTTPException(
             status_code=400,
-            detail=f"driver {s.driver!r} is read-only; use /sync-leases instead",
+            detail=(
+                f"driver {s.driver!r} takes no config push: scope, pool and reservation edits "
+                "are written to the server as they are saved. Use /sync-leases to read from it."
+            ),
         )
     bundle = await build_config_bundle(db, s)
-    s.config_etag = bundle.etag
     existing = await db.execute(
         select(DHCPConfigOp).where(
             DHCPConfigOp.server_id == s.id,
@@ -1105,6 +1330,9 @@ async def sync_server(
         resource_display=s.name,
         new_value={"etag": bundle.etag, "op_id": str(op.id)},
     )
+    # #6480 — set after the last query, so the commit's flush takes the
+    # audit-chain lock before this server's row (``lock_order``).
+    s.config_etag = bundle.etag
     await db.commit()
     return ServerSyncResponse(status="queued", op_id=op.id, etag=bundle.etag)
 
@@ -1121,9 +1349,8 @@ async def test_windows_credentials_endpoint(
       * **Post-save** (existing server) — pass ``server_id`` only;
         stored Fernet-encrypted credentials are decrypted and used.
     """
-    from app.core.crypto import decrypt_dict  # noqa: PLC0415
-
     if body.credentials is not None:
+        host = body.host
         creds = body.credentials.model_dump(exclude_none=True)
         if not creds.get("username") or not creds.get("password"):
             # Partial credentials (e.g. transport-only tweak) — merge with
@@ -1141,23 +1368,47 @@ async def test_windows_credentials_endpoint(
                     status_code=400,
                     detail="Server has no stored credentials to merge against",
                 )
-            existing = decrypt_dict(s.credentials_encrypted)
+            existing = stored_credentials_or_422(
+                s.credentials_encrypted, "the user name and the password"
+            )
+            require_secret_for_changed_connection(
+                SimpleNamespace(
+                    **{
+                        **WINRM_TLS_DEFAULTS,
+                        **existing,
+                        "host": s.host,
+                        "winrm_port": winrm_port(existing),
+                    }
+                ),
+                {**creds, "host": body.host, "winrm_port": winrm_port({**existing, **creds})},
+                destination=("host", "winrm_port"),
+                secrets={
+                    "password": existing.get("password"),
+                    "username": existing.get("username"),
+                },
+            )
             existing.update(creds)
             creds = existing
+            host = host or s.host
         creds.setdefault("transport", "ntlm")
         creds.setdefault("use_tls", False)
         creds.setdefault("verify_tls", False)
         # #426: HTTPS WinRM listens on 5986, not 5985 — derive the port
         # default from the (now-resolved) use_tls flag.
         creds.setdefault("winrm_port", 5986 if creds.get("use_tls") else 5985)
-        host = body.host
     elif body.server_id is not None:
         s = await db.get(DHCPServer, body.server_id)
         if s is None:
             raise HTTPException(status_code=404, detail="Server not found")
         if not s.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
-        creds = decrypt_dict(s.credentials_encrypted)
+        creds = stored_credentials_or_422(s.credentials_encrypted, "the user name and the password")
+        require_secret_for_changed_connection(
+            s,
+            {"host": body.host},
+            destination=("host",),
+            secrets={"password": creds.get("password"), "username": creds.get("username")},
+        )
         host = body.host or s.host
     else:
         raise HTTPException(
@@ -1165,6 +1416,8 @@ async def test_windows_credentials_endpoint(
             detail="Provide either 'credentials' (dry-run) or 'server_id' (stored)",
         )
 
+    if not host:
+        raise HTTPException(status_code=400, detail="host is required")
     ok, msg = await test_winrm_credentials(host, creds)
     return TestResult(ok=ok, message=msg)
 
@@ -1195,11 +1448,33 @@ async def test_fortigate_credentials_endpoint(
                     status_code=400,
                     detail="Server has no stored credentials to merge against",
                 )
-            existing = decrypt_dict(s.credentials_encrypted)
+            existing = stored_credentials_or_422(s.credentials_encrypted, "the API token")
+            require_secret_for_changed_connection(
+                SimpleNamespace(
+                    **{**VERIFY_TLS_DEFAULTS, **existing, "host": s.host, "port": s.port}
+                ),
+                {**creds, "host": body.host, "port": body.port},
+                destination=("host", "port"),
+                secrets={"api_token": existing.get("api_token")},
+            )
             existing.update(creds)
             creds = existing
             host = host or s.host
             port = body.port or s.port
+        elif body.server_id is not None and creds.get("ca_bundle_pem") is None:
+            # A newly typed token, the CA bundle box left blank: blank keeps
+            # the stored bundle on Save, so the test uses it too. Only the
+            # bundle is taken from the stored blob, never the stored token.
+            s = await db.get(DHCPServer, body.server_id)
+            if s is None:
+                raise HTTPException(status_code=404, detail="Server not found")
+            if s.credentials_encrypted:
+                try:
+                    bundle = decrypt_dict(s.credentials_encrypted).get("ca_bundle_pem")
+                except ValueError:
+                    bundle = None  # unreadable blob: a new token must still be testable
+                if bundle:
+                    creds["ca_bundle_pem"] = bundle
         creds.setdefault("vdom", "root")
         creds.setdefault("verify_tls", True)
     elif body.server_id is not None:
@@ -1208,7 +1483,13 @@ async def test_fortigate_credentials_endpoint(
             raise HTTPException(status_code=404, detail="Server not found")
         if not s.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
-        creds = decrypt_dict(s.credentials_encrypted)
+        creds = stored_credentials_or_422(s.credentials_encrypted, "the API token")
+        require_secret_for_changed_connection(
+            s,
+            {"host": body.host, "port": body.port},
+            destination=("host", "port"),
+            secrets={"api_token": creds.get("api_token")},
+        )
         host = body.host or s.host
         port = body.port or s.port
     else:
@@ -1335,9 +1616,7 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
     Only valid for agentless drivers (windows_dhcp, fortigate). Agent-based
     drivers stream lease events continuously and don't need polling.
     """
-    s = await db.get(DHCPServer, server_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+    s = await _server_to_change(db, server_id)
     if not is_agentless(s.driver):
         # Agent-based drivers (Kea) stream lease events continuously and pick
         # up scope/config changes through the ConfigBundle long-poll, so there
@@ -1367,6 +1646,14 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
     # lock and subnet / block row locks until commit, and the MAC-block
     # reconcile that follows is another WinRM call (#3345, #3354).
     result = await pull_leases_from_server(db, s, apply=True, recount=False)
+    if result.server_written:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "SpatiumDDI was writing to this server while it was being read, so nothing "
+                "was changed; run Sync again once the save is done."
+            ),
+        )
     if result.busy:
         # #2262 — the scheduled pull (or another Sync) is reconciling this
         # server right now; two at once used to insert the same lease twice.
@@ -1375,6 +1662,11 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             detail="A lease pull for this server is already running; try again shortly.",
         )
 
+    # #6208 — commit before the next call to the server: the pull holds its
+    # addresses, reservations and zones, and a delete beside it would wait out
+    # the WinRM round trip for them. The recount below takes a second commit.
+    await db.commit()
+
     # Reconcile the server's MAC deny-filter list against the group's
     # active blocks while we're already holding the WinRM session up.
     # Any driver error here is reported as an extra entry in `errors`
@@ -1382,7 +1674,21 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
     # job; mac-block reconciliation is a best-effort piggy-back.
     mac_added = 0
     mac_removed = 0
-    if s.server_group_id is not None:
+    # #6281 — one deny-list sync per server at a time, locked before the
+    # blocks are read. The lock lasts until this request commits.
+    sync_mac = s.server_group_id is not None and enforces_mac_blocks(s.driver)
+    if s.server_group_id is not None and not enforces_mac_blocks(s.driver):
+        # #7468 — nothing is sent; say so when there is a block to enforce.
+        if await has_active_mac_blocks(db, s.server_group_id):
+            result.warnings.append(not_enforced_text([s.name]))
+    if sync_mac and not await try_lock_deny_sync(db, s.id):
+        result.warnings.append(
+            f"{s.name}: a MAC block sync is already running, so this Sync left the Deny list to it."
+        )
+        sync_mac = False
+    if sync_mac:
+        # The sync that held the lock may have written these since the row was read.
+        await db.refresh(s, ["mac_blocks_pushed", "deny_filter_state", "deny_legacy_blocks"])
         now = datetime.now(UTC)
         mb_rows = list(
             (
@@ -1408,12 +1714,30 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             )
             for r in mb_rows
         ]
+        # Called with no blocks too, unlike the periodic task (#4759): it
+        # removes only what SpatiumDDI added, and reads the other entries for
+        # the MAC Blocks page.
+        if desired:
+            # Set before the call: a partly refused change has still pushed
+            # entries that a later unblock must remove.
+            s.mac_blocks_pushed = True
         try:
             driver = get_driver(s.driver)
-            mac_added, mac_removed = await driver.sync_mac_blocks(s, desired=desired)
-            s.mac_blocks_pushed = bool(desired)
+            outcome = await driver.sync_mac_blocks(s, desired=desired)
         except Exception as exc:  # noqa: BLE001 — don't fail the lease sync
             result.errors.append(f"sync_mac_blocks failed: {exc}")
+            seen = exc.result if isinstance(exc, MACSyncError) else None
+            s.deny_filter_state = deny_state(s.deny_filter_state, seen, str(exc))
+            if seen is not None:
+                s.deny_legacy_blocks = list(seen.legacy_pending) or None
+        else:
+            mac_added, mac_removed = outcome.added, outcome.removed
+            s.mac_blocks_pushed = bool(desired)
+            s.deny_filter_state = deny_state(s.deny_filter_state, outcome, None)
+            s.deny_legacy_blocks = list(outcome.legacy_pending) or None
+            warning = other_entries_warning(s.name, outcome)
+            if warning:
+                result.warnings.append(warning)
 
     write_audit(
         db,
@@ -1438,6 +1762,7 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
             "statics_synced": result.statics_synced,
             "pools_removed": result.pools_removed,
             "statics_removed": result.statics_removed,
+            "addresses_kept": result.addresses_kept,
             "scopes_deferred": result.scopes_deferred,
             "mac_blocks_added": mac_added,
             "mac_blocks_removed": mac_removed,
@@ -1463,6 +1788,7 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
         statics_synced=result.statics_synced,
         pools_removed=result.pools_removed,
         statics_removed=result.statics_removed,
+        addresses_kept=result.addresses_kept,
         scopes_deferred=result.scopes_deferred,
         mac_blocks_added=mac_added,
         mac_blocks_removed=mac_removed,
@@ -1473,9 +1799,7 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
 
 @router.post("/{server_id}/approve", response_model=ServerResponse)
 async def approve_server(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> ServerResponse:
-    s = await db.get(DHCPServer, server_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+    s = await _server_to_change(db, server_id)
     s.agent_approved = True
     collect_wake(dhcp_server_channel(s.id))
     write_audit(
@@ -1520,9 +1844,7 @@ async def pause_server(
     docker / k8s operators stop the container however they normally
     would. The point is to silence the noise about it.
     """
-    s = await db.get(DHCPServer, server_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+    s = await _server_to_change(db, server_id)
     # Idempotent — re-pausing an already-paused server just refreshes
     # the reason (operator may have figured out *why* mid-window and
     # wants the audit trail updated). started_at stays anchored on the
@@ -1565,9 +1887,7 @@ async def resume_server(
     from here (it'd be too easy to surprise someone whose container
     is intentionally still down).
     """
-    s = await db.get(DHCPServer, server_id)
-    if s is None:
-        raise HTTPException(status_code=404, detail="Server not found")
+    s = await _server_to_change(db, server_id)
     if not s.maintenance_mode:
         # Idempotent — already running normally. Return current state
         # without writing an audit row.
@@ -1741,7 +2061,7 @@ class DHCPRenderedConfigResponse(BaseModel):
     driver: str
     etag: str
     rendered_at: datetime
-    # Kea config as JSON text. Empty for read-only drivers (windows_dhcp)
+    # Kea config as JSON text. Empty for drivers with no config push (windows_dhcp)
     # which have no on-disk config we render.
     config: str
 
@@ -1763,7 +2083,7 @@ async def get_server_rendered_config(
     on its own. Useful for checking a setting took without SSHing into the
     agent; not for diffing against ``kea-dhcp4.conf``.
 
-    Read-only drivers (``windows_dhcp``) return an empty ``config``
+    Drivers with no config push (``windows_dhcp``) return an empty ``config``
     payload since there's no rendered config to show; the UI tab handles
     that case.
     """
@@ -1806,6 +2126,7 @@ async def list_leases(
     search: str | None = Query(None, description="substring over ip / mac / hostname"),
     state: str | None = Query(None, description="exact lease state filter"),
     device_class: str | None = None,
+    subnet_id: uuid.UUID | None = Query(None, description="leases of this subnet's scopes"),
     page: int = Query(1, ge=1, le=MAX_PAGE),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> Page[LeaseResponse]:
@@ -1816,6 +2137,7 @@ async def list_leases(
     ``search`` matches ip / mac / hostname; ``state`` and ``device_class`` are
     exact filters (the latter joins the fingerprint table so the page lands on
     matching rows). When fingerprinting is off the device fields are blank.
+    ``subnet_id`` keeps the leases whose scope is on that subnet (#6553).
     """
     s = await db.get(DHCPServer, server_id)
     if s is None:
@@ -1826,6 +2148,10 @@ async def list_leases(
         state=state,
         device_class=device_class,
     ).order_by(DHCPLease.last_seen_at.desc())
+    if subnet_id:
+        q = q.where(
+            DHCPLease.scope_id.in_(select(DHCPScope.id).where(DHCPScope.subnet_id == subnet_id))
+        )
     rows, total = await paginate(db, q, page=page, page_size=page_size)
     await enrich_leases(db, rows)
     return Page[LeaseResponse](
@@ -1908,7 +2234,7 @@ class DHCPRateBucket(BaseModel):
     # CPU; ``receive_drop`` stays at 0 through exactly that failure.
     socket_drop: int | None = None
     # #2889 — DHCPv4 requests Kea read and then evicted from its packet
-    # queue under a burst. Loss like ``socket_drop``; no Kea counter sees it.
+    # queue under a burst. Loss like ``socket_drop``.
     queue_evicted: int | None = None
 
 
@@ -1917,6 +2243,52 @@ class DHCPServerStatsResponse(BaseModel):
     range: str
     bucket_seconds: int
     rate_buckets: list[DHCPRateBucket]
+
+
+class DiscoverSource(BaseModel):
+    """One client MAC or relay the DISCOVER watch reported (#4737)."""
+
+    kind: str  # "mac" | "relay"
+    subject: str  # the client MAC, or the relay address
+    giaddr: str | None = None
+    discovers: int
+    per_minute: float
+    distinct_macs: int | None = None  # relays only
+    window_seconds: int
+    window_end: datetime
+    subnet: str | None = None
+    scope_name: str | None = None
+
+
+class DiscoverSourcesResponse(BaseModel):
+    server_id: uuid.UUID
+    sources: list[DiscoverSource]
+
+
+@router.get("/{server_id}/discover-sources", response_model=DiscoverSourcesResponse)
+async def get_server_discover_sources(
+    server_id: uuid.UUID,
+    db: DB,
+    _: CurrentUser,
+    kind: str | None = Query(None, pattern="^(mac|relay)$"),
+    min_per_minute: float = Query(0, ge=0, le=1_000_000),
+) -> DiscoverSourcesResponse:
+    """The client MACs and relays the agent's DISCOVER watch reported recently (#4737).
+
+    The same readings the ``dhcp_discover_flood`` alert evaluates, highest rate
+    first. A source resolving to a scope in the Trash, or to one with no live
+    dynamic pool, is left out, as it is for the alert. Empty for an agent that
+    does not run the watch. Read-only: no audit row.
+    """
+    if await db.get(DHCPServer, server_id) is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+    readings = await discover_rates.list_readings(
+        db, kind=kind, server_id=server_id, min_per_minute=min_per_minute
+    )
+    return DiscoverSourcesResponse(
+        server_id=server_id,
+        sources=[DiscoverSource(**discover_rates.source_dict(r)) for r in readings],
+    )
 
 
 @router.get("/{server_id}/memory-history", response_model=MemoryHistory)
@@ -1998,6 +2370,7 @@ async def get_server_stats(
         )
         .where(DHCPMetricSample.server_id == server_id)
         .where(DHCPMetricSample.bucket_at >= since)
+        .where(counted_minute(DHCPMetricSample))
         .group_by(bucket_col)
         .order_by(bucket_col)
     )

@@ -26,6 +26,9 @@ Constraints (re-checked at commit):
    we 409 — V1 doesn't auto-pick a survivor.
 7. **No DHCP scope on a subnet that's also losing pools.** Out of
    scope — the constraint above (single survivor) catches this.
+8. **No DHCP overlap in a server group.** The merged CIDR may not overlap
+   another active scope of the surviving (active) scope's group, in any IP
+   space (#844, #7270).
 
 Side-effects on commit:
 
@@ -53,24 +56,27 @@ from __future__ import annotations
 import ipaddress
 import uuid
 import zlib
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 import structlog
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import collect_wake, dhcp_server_channel
 from app.drivers.dhcp import is_agentless
 from app.models.dhcp import (
-    DHCPConfigOp,
     DHCPPool,
     DHCPScope,
     DHCPServer,
+    DHCPServerGroup,
     DHCPStaticAssignment,
 )
 from app.models.ipam import IPAddress, Subnet, SubnetDomain
-from app.services.dhcp.config_bundle import build_config_bundle
+from app.services.dhcp.scope_overlap import resize_overlap_refusals
+from app.services.ipam.holds import hold_conflicts
 from app.services.ipam.subnet_boundary import (
     boundary_addresses,
     boundary_host_conflicts,
@@ -89,9 +95,11 @@ from app.services.ipam.subnet_dependents import (
     merge_warnings,
 )
 from app.services.ipam.subnet_placeholders import (
+    address_delete_audit,
     registry_referenced_ip_ids,
     untouched_gateway_row,
 )
+from app.services.lock_order import lock_subnet_allocation
 
 logger = structlog.get_logger(__name__)
 
@@ -342,10 +350,92 @@ def _summarise_or_none(nets: list[IPNetwork]) -> IPNetwork | None:
 # ── Preview ──────────────────────────────────────────────────────────────────
 
 
+async def _multiple_scopes_detail(
+    db: AsyncSession, sources: list[Subnet], scopes: Sequence[DHCPScope]
+) -> str:
+    """The refusal of a merge with several DHCP scopes (#7402).
+
+    A scope cannot be moved or combined, so no way merges and keeps both. Name
+    the one that keeps the addresses and their names, and what it loses: a
+    delete of a scope takes its reservations' addresses with it, while a change
+    of their status first keeps them.
+    """
+    held = dict(
+        (
+            await db.execute(
+                select(DHCPStaticAssignment.scope_id, func.count())
+                .where(DHCPStaticAssignment.scope_id.in_([s.id for s in scopes]))
+                .group_by(DHCPStaticAssignment.scope_id)
+            )
+        )
+        .tuples()
+        .all()
+    )
+    cidrs = {s.id: str(s.network) for s in sources}
+    groups = dict(
+        (
+            await db.execute(
+                select(DHCPServerGroup.id, DHCPServerGroup.name).where(
+                    DHCPServerGroup.id.in_([s.group_id for s in scopes])
+                )
+            )
+        )
+        .tuples()
+        .all()
+    )
+    per_subnet = Counter(s.subnet_id for s in scopes)
+
+    def _named(scope: DHCPScope) -> str:
+        # A subnet with a scope in two groups is listed twice (#7563).
+        group = (
+            f" in server group {groups.get(scope.group_id)!r}"
+            if per_subnet[scope.subnet_id] > 1
+            else ""
+        )
+        return f"{cidrs[scope.subnet_id]}{group} ({held.get(scope.id, 0)} reservation(s))"
+
+    listed = ", ".join(_named(s) for s in scopes)
+    windows = await db.scalar(
+        select(DHCPServer.id)
+        .where(
+            DHCPServer.server_group_id.in_([s.group_id for s in scopes]),
+            DHCPServer.driver == "windows_dhcp",
+        )
+        .limit(1)
+    )
+    # Step 4 is refused while the Windows server lacks the scope (#7563).
+    on_windows = (
+        ""
+        if windows is None
+        else (
+            ", then make the remaining scope anew on the Windows DHCP server at the "
+            "merged size (it keeps the old range after a merge, and step 4 is refused "
+            "until the scope is there; Windows takes one dynamic range per scope, so a "
+            "second dynamic pool cannot be added again)"
+        )
+    )
+    detail = (
+        f"{len(scopes)} DHCP scopes are on the source subnets: {listed}. Merge takes "
+        "one at most, and a scope cannot be moved or combined with another, so the "
+        "pools and settings of every other scope are lost. To keep the reserved "
+        "addresses, their host names and DNS names: (1) write down the pools, settings "
+        "and reservations of each scope that goes, then in its subnet use Bulk edit to set its static_dhcp addresses to allocated; (2) delete "
+        "that scope, then delete it permanently in Administration → Trash (superadmin); "
+        f"(3) merge{on_windows}; (4) set those addresses to static_dhcp again and add the pools "
+        "again. Each of those reservations loses its own description, options, client "
+        "ID and tags, and its device has no reservation until step 4. A scope deleted "
+        "with its reservations still in it takes their addresses and DNS names with it."
+    )
+    return detail
+
+
 async def preview_subnet_merge(
     db: AsyncSession,
     target: Subnet,
     sibling_subnet_ids: list[uuid.UUID],
+    *,
+    name_wake_schedules: bool = False,
+    current_user: Any | None = None,
 ) -> SubnetMergePreview:
     """Pure read; surfaces every reason commit would fail.
 
@@ -430,6 +520,13 @@ async def preview_subnet_merge(
                 )
             )
 
+    # A merged CIDR must not take a CIDR held for a future project (#4492).
+    if merged is not None:
+        conflicts.extend(
+            MergeConflict(type="subnet_hold", detail=d)
+            for d in await hold_conflicts(db, sources[0].space_id, str(merged))
+        )
+
     # Metadata compatibility.
     conflicts.extend(_check_metadata_compat(sources))
     carry_conflicts, carry_warnings = merge_conflicts_and_warnings(sources)
@@ -506,17 +603,21 @@ async def preview_subnet_merge(
     if len(scopes) == 1:
         surviving_scope = scopes[0]
     elif len(scopes) > 1:
-        # Group scopes per (group_id, subnet_id) — different groups
-        # serving different sources is the multi-scope case the V1
-        # design explicitly defers.
+        # Different groups serving different sources, or two scopes of one
+        # group: V1 picks no survivor either way.
         conflicts.append(
             MergeConflict(
                 type="multiple_dhcp_scopes",
-                detail=(
-                    f"{len(scopes)} DHCP scope(s) found across the source "
-                    "subnets. Merge supports at most one scope per merge "
-                    "set in V1 — delete or relocate the others first."
-                ),
+                detail=await _multiple_scopes_detail(db, sources, scopes),
+            )
+        )
+
+    # The surviving scope widens to the merged CIDR (#7270).
+    if merged is not None:
+        conflicts.extend(
+            MergeConflict(type="dhcp_scope_overlap", detail=d)
+            for d in await resize_overlap_refusals(
+                db, [s.id for s in sources], str(merged), user=current_user
             )
         )
 
@@ -545,14 +646,16 @@ async def preview_subnet_merge(
                     f"DHCP scope {trashed_name!r} ({trashed_id}) is in the Trash on "
                     "a source subnet and would be permanently deleted with it. "
                     "Restore it (Administration, Trash) or delete it "
-                    "permanently there first."
+                    "permanently there first. Deleting it permanently loses its "
+                    "pools and reservations for good, with any address and DNS "
+                    "name that went to the Trash with them."
                 ),
             )
         )
 
-    if scopes:
+    if surviving_scope is not None:
         # Even with a single survivor, surface a warning so operators
-        # know what's happening.
+        # know what's happening. With several, none is re-bound (#7563).
         warnings.append(
             "DHCP scope will be re-bound to the merged subnet. Pools and "
             "static assignments stay where they are."
@@ -577,7 +680,7 @@ async def preview_subnet_merge(
     dep = await load_dependents(db, [s.id for s in sources])
     for ctype, detail in merge_conflicts(dep):
         conflicts.append(MergeConflict(type=ctype, detail=detail))
-    warnings.extend(merge_warnings(dep))
+    warnings.extend(merge_warnings(dep, name_schedules=name_wake_schedules))
 
     return SubnetMergePreview(
         merged_cidr=str(merged) if merged is not None else None,
@@ -612,8 +715,10 @@ async def commit_subnet_merge(
             "Another operation is already in progress for this subnet. " "Retry once it completes.",
             status_code=423,
         )
+    # #6334: bulk allocates in the sources commit first, so their rows move too.
+    await lock_subnet_allocation(db, target.id, *sibling_subnet_ids)
 
-    preview = await preview_subnet_merge(db, target, sibling_subnet_ids)
+    preview = await preview_subnet_merge(db, target, sibling_subnet_ids, current_user=current_user)
     if preview.conflicts or preview.merged_cidr is None:
         msg = "Merge blocked"
         if preview.conflicts:
@@ -711,6 +816,7 @@ async def commit_subnet_merge(
     moved = 0
     deleted_default = 0
     retired_gateway_rows = 0
+    removed_address_audits: list[Any] = []  # #6149, added after the sources go
     for s in sources:
         rows = (
             (await db.execute(select(IPAddress).where(IPAddress.subnet_id == s.id))).scalars().all()
@@ -732,6 +838,7 @@ async def commit_subnet_merge(
                 and row.id not in registry_kept
                 and _is_default_placeholder(row)
             ):
+                removed_address_audits.append(address_delete_audit(current_user, row))
                 await db.delete(row)
                 deleted_default += 1
                 continue
@@ -740,6 +847,7 @@ async def commit_subnet_merge(
                 and row.id not in registry_kept
                 and row.id in untouched_gateways
             ):
+                removed_address_audits.append(address_delete_audit(current_user, row))
                 await db.delete(row)
                 retired_gateway_rows += 1
                 continue
@@ -812,26 +920,6 @@ async def commit_subnet_merge(
         for server in servers:
             if is_agentless(server.driver):
                 continue
-            bundle = await build_config_bundle(db, server)
-            server.config_etag = bundle.etag
-            existing_op = (
-                await db.execute(
-                    select(DHCPConfigOp).where(
-                        DHCPConfigOp.server_id == server.id,
-                        DHCPConfigOp.op_type == "apply_config",
-                        DHCPConfigOp.status == "pending",
-                    )
-                )
-            ).scalar_one_or_none()
-            if existing_op is None:
-                db.add(
-                    DHCPConfigOp(
-                        server_id=server.id,
-                        op_type="apply_config",
-                        payload={"etag": bundle.etag, "reason": "subnet_merge"},
-                        status="pending",
-                    )
-                )
             collect_wake(dhcp_server_channel(server.id))
             dhcp_servers_notified += 1
     await db.flush()
@@ -839,7 +927,7 @@ async def commit_subnet_merge(
     # Address sets, the OT zone and the SET NULL links follow the merged
     # subnet (#3957): nothing keyed to a source is RESTRICT, so whatever is
     # not carried here goes with the delete below.
-    services_carried = await carry_for_merge(
+    services_carried, wol_carried = await carry_for_merge(
         db, [s.id for s in sources], target.id, merged_subnet.id
     )
 
@@ -849,6 +937,7 @@ async def commit_subnet_merge(
         deleted_ids.append(s.id)
         await db.delete(s)
     await db.flush()
+    db.add_all(removed_address_audits)
 
     # Recompute on merged subnet + parent block.
     from app.api.v1.ipam.router import _update_block_utilization, _update_utilization
@@ -878,6 +967,8 @@ async def commit_subnet_merge(
         summary.append(
             f"Moved {services_carried} network service attachment(s) onto the merged subnet"
         )
+    if wol_carried:
+        summary.append(f"Re-pointed {wol_carried} Wake-on-LAN schedule(s) onto the merged subnet")
 
     logger.info(
         "subnet_merged",

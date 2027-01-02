@@ -146,6 +146,8 @@ class _FakeProxmox:
             runtime_ips_by_mac={"bc:24:11:00:00:01": ["10.0.0.50"]},
         )
         self.unreadable_guests: list[str] = []
+        self.unreadable_sdn: set[str] = set()
+        self.no_sdn = False
 
     async def __aenter__(self) -> _FakeProxmox:
         return self
@@ -344,6 +346,12 @@ async def test_renaming_off_an_illegal_name_still_retracts_it_on_windows(
             patch("app.api.v1.ipam.router.host_in_zone_error", return_value=None),
         ):
             await _sync_dns_record(db_session, ip, subnet, backfill_reverse_zone=False)
+        await db_session.flush()
+        # That release also published the owner in the case it was stored in;
+        # the sync folds it to lowercase since #5335.
+        rec = await db_session.get(DNSRecord, ip.dns_record_id)
+        assert rec is not None
+        rec.name = "Büro Drucker"
         await db_session.flush()
         sent.clear()
         ip.hostname = "buero-drucker"

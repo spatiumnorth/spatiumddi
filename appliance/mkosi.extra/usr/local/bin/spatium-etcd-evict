@@ -8,7 +8,8 @@ evicts, on the seed (#1284).
 │ (<hostname>-<8 hex>, exactly), or no name yet and a peer URL on one  │
 │ of that node's addresses. Never this node's own member — except      │
 │ --leave-self (#1541), which removes exactly that one, and is run     │
-│ only by the leave runner on a demoted node.                          │
+│ only by the leave runner on a demoted node. --member-removed (#6514) │
+│ removes nothing: it only answers a question.                         │
 └─────────────────────────────────────────────────────────────────────┘
 
 Flow (the host-runner pattern of spatium-cluster-join / -restore):
@@ -30,9 +31,17 @@ Flow (the host-runner pattern of spatium-cluster-join / -restore):
   4. The answered request is kept as etcd-evict-pending.done (.failed when
      the member list was unreadable), so nothing can run it again: a
      manual start of the unit, or a touch of the trigger, finds no request.
-     A request older than MAX_REQUEST_AGE_S is refused without touching
-     etcd (.stale). The supervisor writes a fresh one whenever it still
-     wants an answer.
+     Only the latest of the two stands. A request older than
+     MAX_REQUEST_AGE_S is refused without touching etcd (.stale). The
+     supervisor writes a fresh one whenever it still wants an answer.
+  5. After etcd agreed, the supervisor keeps asking about the name for a few
+     minutes, to remove a member its own late re-join adds (#1284). Such a
+     re-check can fall while k3s restarts (#6283). When every name in the
+     request was confirmed gone within RECHECK_S, an unreadable member list is
+     not a failure: the state says `error` and the supervisor asks again, but
+     the unit succeeds, no .failed is written and .done stays. The state keeps
+     the confirmations as `gone <epoch> <hostname>` lines, which have no tab,
+     so the supervisor does not read them.
 
 Why: k3s removes a server's etcd member only through its k8s Node (the
 Node's deletion, or the etcd.k3s.cattle.io/remove annotation). A node that
@@ -66,6 +75,7 @@ import os
 import re
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -94,6 +104,11 @@ REMOVE_CMD = os.environ.get("SPATIUM_ETCD_REMOVE_CMD", "")
 # promoted again since then (its new member appears about 80 s after the
 # promote) would lose that member as the evicted one's.
 MAX_REQUEST_AGE_S = 60.0
+# How long after etcd last agreed that a node is gone a request naming it is
+# still a re-check (#6283). The supervisor watches a confirmed name for 5 min
+# (WATCH_S in its etcd_evict.py), counted from the heartbeat that read the
+# answer. Past this, an unreadable member list fails the unit again.
+RECHECK_S = 600.0
 # --leave-self (#1541): the join drop-in names the survivor this node joined
 # (``server: <url>``); its /db/info is what confirms the removal.
 JOIN_DROPIN = Path(os.environ.get("SPATIUM_K3S_DROPIN_DIR", "/etc/rancher/k3s/config.yaml.d")) \
@@ -104,6 +119,12 @@ STOP_K3S_CMD = os.environ.get("SPATIUM_STOP_K3S_CMD", "systemctl stop k3s")
 # member. A control-plane VIP this node was announcing moves in seconds.
 LEAVE_CONFIRM_S = float(os.environ.get("SPATIUM_LEAVE_CONFIRM_S", "90"))
 LEAVE_POLL_S = float(os.environ.get("SPATIUM_LEAVE_POLL_S", "3"))
+# raft takes one membership change at a time and drops a second one proposed
+# while the first is pending, so two members leaving at once can each lose a
+# removal to the other (#5594). A removal that timed out is proposed again for
+# at most this long, while its member still shows in the list. So is one etcd
+# refused as "unhealthy cluster" (#6374).
+LEAVE_RETRY_S = float(os.environ.get("SPATIUM_LEAVE_RETRY_S", "60"))
 # k3s writes this, then closes etcd, when a peer rejects its etcd as a removed
 # member, which a peer does only once it has applied that member's removal. The
 # next k3s start finds it and rejoins as a new member (k3s v1.36.4+k3s1:
@@ -117,6 +138,26 @@ LEAD_HANDOFF_S = float(os.environ.get("SPATIUM_LEAD_HANDOFF_S", "30"))
 METRICS_URL = os.environ.get("SPATIUM_ETCD_METRICS_URL", "http://127.0.0.1:2381/metrics")
 # appliance/tests replace the MoveLeader call as they replace the removal.
 MOVE_LEADER_CMD = os.environ.get("SPATIUM_ETCD_MOVE_LEADER_CMD", "")
+# --member-removed (#6514). etcd's health answer is on the same listener as its
+# metrics. The error is etcd's own (rafthttp.ErrMemberRemoved), in the line its
+# main loop logs when it ends on it (etcd v3.6, etcdserver/server.go, run()).
+HEALTH_URL = os.environ.get("SPATIUM_ETCD_HEALTH_URL", "http://127.0.0.1:2381/health")
+REMOVED_ERROR = "the member has been permanently removed from the cluster"
+# appliance/tests feed a canned log, as they do for spatium-cluster-join.
+K3S_LOG_CMD = os.environ.get("SPATIUM_K3S_LOG_CMD", "")
+# The seed's supervisor writes on the seed's own Node which members the control plane
+# wants beside it, and does so before it evicts anybody. Must stay byte-identical to
+# CLUSTER_PEERS_ANNOTATION in the supervisor's k8s_api.py.
+PEERS_ANNOTATION = "spatium.io/cluster-peers"
+SURVIVOR_NODES_CMD = os.environ.get("SPATIUM_ETCD_SURVIVOR_NODES_CMD", "")
+# k3s acts on its tombstone within seconds of a start, a slow node a little later. No
+# yes sooner than this after a start, or such a node is restarted over and over.
+K3S_START_S = 120.0
+# --leave-self's first read of this node's own member list is retried this long
+# before the leave is refused (#5613): k3s answers HTTP 500 when its own
+# MemberList misses its 2 s deadline, which a loaded seed or a slow link does.
+# Nothing is removed or stopped until a read has answered.
+LEAVE_READ_S = float(os.environ.get("SPATIUM_LEAVE_READ_S", "30"))
 
 
 def log(msg: str) -> None:
@@ -198,15 +239,21 @@ def node_members(members: list[dict], host: str, ips: list[str],
     return out
 
 
-def etcd_name() -> str:
-    """The name of the etcd member this node's k3s runs, from k3s's etcd config;
-    '' when there is none to read."""
+def etcd_config(key: str) -> str:
+    """One value of the etcd config k3s wrote for this node's member; '' when there is
+    none to read."""
     try:
         text = (K3S_SERVER_DIR / "db" / "etcd" / "config").read_text(encoding="utf-8")
     except OSError:
         return ""
-    m = re.search(r"(?m)^name:\s*(\S+)", text)
+    m = re.search(rf"(?m)^{key}:\s*(\S+)", text)
     return m.group(1) if m else ""
+
+
+def etcd_name() -> str:
+    """The name of the etcd member this node's k3s runs, from k3s's etcd config;
+    '' when there is none to read."""
+    return etcd_config("name")
 
 
 def own_names() -> set[str]:
@@ -352,7 +399,7 @@ def refused_before_proposing(err: str) -> bool:
     at all (see grpc_error), or a refusal etcd gives before it proposes the
     change. For MemberRemove those are FailedPrecondition (9, from its gRPC
     interceptor or its strict reconfiguration check) and that check's
-    "unhealthy cluster" (14). Any other error does not show it: "server
+    "unhealthy cluster" (14, unhealthy_cluster). Any other error does not show it: "server
     stopped" comes after the change was proposed, and a timeout or a
     connection lost mid-call can, so it may have been applied (#2394)."""
     curl = re.match(r"curl exit (\d+):", err)
@@ -363,13 +410,45 @@ def refused_before_proposing(err: str) -> bool:
     m = re.match(r"grpc-status (\d+): (.*)", err, re.S)
     if not m:
         return False
-    return m.group(1) == "9" or (
-        m.group(1) == "14" and m.group(2).strip() == "etcdserver: unhealthy cluster")
+    return m.group(1) == "9" or unhealthy_cluster(err)
+
+
+def unhealthy_cluster(err: str) -> bool:
+    """True when etcd refused a member change as "unhealthy cluster": the member
+    asked has not been connected to enough voters for the last 5 s (etcd's
+    HealthInterval), which can clear by itself (#6374)."""
+    m = re.match(r"grpc-status 14: (.*)", err, re.S)
+    return bool(m) and m.group(1).strip() == "etcdserver: unhealthy cluster"
 
 
 # ---- the run -----------------------------------------------------------------------
 
-def write_state(request_id: str, lines: list[str]) -> None:
+def confirmed_gone() -> dict[str, float]:
+    """{hostname: when etcd last agreed it has no member}, from the state's
+    `gone` lines, without those older than RECHECK_S.
+
+    The api and the supervisor can create names in release-state, so only a
+    regular file of this runner's own user is read: never through a link, and
+    a FIFO planted there before the first run must not hold the run."""
+    try:
+        fd = os.open(STATE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open(fd, encoding="utf-8", errors="replace") as fh:
+            info = os.fstat(fh.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                return {}
+            text = fh.read(65536)
+    except OSError:
+        return {}
+    now = time.time()
+    out = {}
+    for m in re.finditer(r"(?m)^gone (\d{1,12}) (\S+)$", text):
+        if abs(now - int(m.group(1))) <= RECHECK_S:
+            out[m.group(2)] = float(m.group(1))
+    return out
+
+
+def write_state(request_id: str, lines: list[str],
+                gone: dict[str, float] | None = None) -> None:
     # A fresh temp name from mkstemp (O_EXCL, never through a symlink), not
     # a predictable one: the api and the supervisor can create names in
     # release-state, and a write through a link planted there would land on
@@ -378,7 +457,8 @@ def write_state(request_id: str, lines: list[str]) -> None:
     try:
         os.fchmod(fd, 0o644)
         with open(fd, "w", encoding="utf-8") as fh:
-            fh.write("".join([f"id {request_id}\n", *(f"{ln}\n" for ln in lines)]))
+            kept = [f"gone {int(at)} {host}" for host, at in (gone or {}).items()]
+            fh.write("".join([f"id {request_id}\n", *(f"{ln}\n" for ln in [*lines, *kept])]))
         os.replace(name, STATE)
     except BaseException:
         try:
@@ -395,9 +475,16 @@ def describe(m: dict) -> str:
 def retire(taken: Path, outcome: str) -> None:
     """Keep the request just handled as etcd-evict-pending.<outcome>, out of the
     trigger's path. Only that request: one the supervisor wrote meanwhile is at
-    the trigger's path, and it is left for the next run."""
+    the trigger's path, and it is left for the next run. An empty ``outcome``
+    drops it. A .done and a .failed never both stand: the other one goes."""
     try:
+        if not outcome:
+            taken.unlink()
+            return
         taken.replace(TRIGGER.with_name(f"{TRIGGER.name}.{outcome}"))
+        other = {"done": "failed", "failed": "done"}.get(outcome)
+        if other:
+            TRIGGER.with_name(f"{TRIGGER.name}.{other}").unlink(missing_ok=True)
     except OSError as exc:
         log(f"could not set the handled request aside: {exc}")
 
@@ -427,24 +514,32 @@ def run() -> int:
         why = (f"refused a request {int(age)}s old (the limit is {int(MAX_REQUEST_AGE_S)}s): "
                "nothing removed; the supervisor asks again if it still wants it")
         log(why)
-        write_state(request_id, [f"{host}\terror\t{why}" for host, _ in nodes])
+        write_state(request_id, [f"{host}\terror\t{why}" for host, _ in nodes],
+                    confirmed_gone())
         retire(taken, "stale")
         return 0
-    rc = answer(request_id, nodes)
-    retire(taken, "done" if rc == 0 else "failed")
-    return rc
+    outcome = answer(request_id, nodes)
+    retire(taken, outcome)
+    return 1 if outcome == "failed" else 0
 
 
-def answer(request_id: str, nodes: list[tuple[str, list[str]]]) -> int:
-    """Remove the listed nodes' members and write what etcd lists afterwards."""
+def answer(request_id: str, nodes: list[tuple[str, list[str]]]) -> str:
+    """Remove the listed nodes' members and write what etcd lists afterwards.
+    Returns what to keep the request as: "done", "failed", or "" for a re-check
+    that could not read etcd (see the banner, step 5)."""
     mine = own_names()
+    gone = confirmed_gone()
     try:
         members = list_members()
     except Exception as exc:  # noqa: BLE001 — every failure is reported per node
         why = f"the seed's etcd member list is unreadable: {exc}"[:240]
         log(why)
-        write_state(request_id, [f"{host}\terror\t{why}" for host, _ in nodes])
-        return 1
+        write_state(request_id, [f"{host}\terror\t{why}" for host, _ in nodes], gone)
+        if nodes and all(host in gone for host, _ in nodes):
+            log("only a re-check of nodes etcd already dropped: the earlier result "
+                "stands, and the supervisor asks again while it watches them")
+            return ""
+        return "failed"
     removed: dict[str, list[str]] = {}
     failed: dict[str, list[str]] = {}
     for host, ips in nodes:
@@ -460,22 +555,28 @@ def answer(request_id: str, nodes: list[tuple[str, list[str]]]) -> int:
         after = list_members() if (removed or failed) else members
     except Exception as exc:  # noqa: BLE001
         why = f"the seed's etcd member list is unreadable after the removal: {exc}"[:240]
-        write_state(request_id, [f"{host}\terror\t{why}" for host, _ in nodes])
-        return 1
+        # A node that had a member to remove is no longer confirmed gone.
+        for host in {*removed, *failed}:
+            gone.pop(host, None)
+        write_state(request_id, [f"{host}\terror\t{why}" for host, _ in nodes], gone)
+        return "failed"
     lines = []
     for host, ips in nodes:
         left = node_members(after, host, ips, mine)
         if left:
+            gone.pop(host, None)
             detail = "etcd member " + "; ".join(describe(m) for m in left) + " still listed"
             if failed.get(host):
                 detail += " (remove failed: " + "; ".join(failed[host]) + ")"
             lines.append(f"{host}\tpresent\t{detail}")
         elif removed.get(host):
+            gone[host] = time.time()
             lines.append(f"{host}\tremoved\t" + "; ".join(removed[host]))
         else:
+            gone[host] = time.time()
             lines.append(f"{host}\tabsent\t")
-    write_state(request_id, lines)
-    return 0
+    write_state(request_id, lines, gone)
+    return "done"
 
 
 # ---- --leave-self (#1541) ---------------------------------------------------------
@@ -601,6 +702,61 @@ def hand_off_lead(members: list[dict], server: str) -> str:
         time.sleep(LEAVE_POLL_S)
 
 
+def dropped_or_timed_out(err: str) -> bool:
+    """True when remove_member()'s error is the kind a removal gets when raft
+    drops it for another membership change in flight (#5594): curl's own
+    timeout (28), or etcd's "request timed out" / deadline / dropped-proposal
+    answers. "server stopped" is not: it means this member's etcd shut down,
+    which the survivor's list decides (#2394)."""
+    if re.match(r"curl exit 28:", err):
+        return True
+    return bool(re.search(r"timed out|deadline exceeded|proposal dropped", err, re.I))
+
+
+def still_listed(m: dict, server: str) -> bool | None:
+    """Whether member ``m`` is still in the member list: asked of the survivor
+    first, then of this node's own etcd. None when neither answers."""
+    for url, cmd in ((server, SURVIVOR_MEMBERS_CMD), ("", "")):
+        try:
+            members = list_members(url=url, cmd=cmd)
+        except Exception:  # noqa: BLE001 — a member list mid-failover; the next one is asked
+            continue
+        return any(int(x["ID"]) == int(m["ID"]) for x in members)
+    return None
+
+
+def retry_removal(m: dict, server: str, err: str) -> str:
+    """Propose this node's member removal again, with k3s still running, for at
+    most LEAVE_RETRY_S, after ``err``: a timeout (#5594) or etcd's "unhealthy
+    cluster" (#6374). A dropped removal is safe to propose again once the change
+    that displaced it is applied, and k3s must not stop meanwhile: this member
+    still votes, and with the other leaver gone it is half the quorum.
+    "unhealthy cluster" is answered before anything is proposed, so asking again
+    is safe too. '' once the member is gone from the list or etcd accepted the
+    call, else the last error. When the list cannot be read it stops: after a
+    timeout with a reason that leaves the verdict to the survivor (#2394),
+    otherwise with ``err``, as nothing was proposed."""
+    deadline = time.monotonic() + LEAVE_RETRY_S
+    delay = LEAVE_POLL_S
+    timed_out = False  # a call that may have left a removal proposed
+    while time.monotonic() < deadline:
+        timed_out = timed_out or dropped_or_timed_out(err)
+        listed = still_listed(m, server)
+        if listed is None:
+            return "its member list is unreadable" if timed_out else err
+        if not listed:
+            return ""
+        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+        err = remove_member(int(m["ID"]))
+        if not err:
+            return ""
+        log(f"leave-self: removing this node's etcd member {describe(m)} again answered {err}")
+        if not (dropped_or_timed_out(err) or unhealthy_cluster(err)):
+            return err
+        delay = min(delay * 2, 10 * LEAVE_POLL_S)
+    return err
+
+
 def leave_self() -> int:
     """0: this node's etcd member is gone and k3s is stopped. 2: this node
     joined nobody, so there is no member to remove. 1: the removal did not
@@ -612,10 +768,16 @@ def leave_self() -> int:
     agreement. An error answer is not proof either way (#2394): this node's
     etcd can apply its own removal and shut down while the call waits, and
     the call then answers `etcdserver: server stopped` with the member gone.
-    So only an error showing that etcd never acted on the call refuses at
-    once, with k3s left running (refused_before_proposing: curl never sent
-    it, or etcd refused it before proposing). After any other error k3s is
-    stopped and the survivor is asked, as after an accepted one.
+    So only an error showing that etcd never acted on the call refuses, with
+    k3s left running (refused_before_proposing: curl never sent it, or etcd
+    refused it before proposing). It refuses at once, except for "unhealthy
+    cluster", which can clear by itself: that removal is proposed again for
+    LEAVE_RETRY_S first (#6374). After any other error k3s is
+    stopped and the survivor is asked, as after an accepted one. A timeout is
+    the exception to "stopped at once": two members leaving together can drop
+    each other's removal in raft (#5594), and stopping k3s on a member that
+    still votes can end the quorum, so a timed-out removal is first proposed
+    again, with k3s running, for LEAVE_RETRY_S while the member list shows it.
 
     Only a survivor that answers and still lists the member refuses the
     leave. One that cannot be reached in the window does not refuse an
@@ -632,17 +794,24 @@ def leave_self() -> int:
     without one for an election timeout, and with both members leaving at once
     that cost the seed its quorum for good. When the lead cannot be handed off
     within LEAD_HANDOFF_S the leave is refused at once, with k3s left running,
-    as for a removal etcd refused."""
+    as for a removal etcd refused. The first read of this node's own member list
+    is retried for LEAVE_READ_S before the leave is refused (#5613)."""
     server = survivor_url()
     if not server:
         log("leave-self: no server: in the join drop-in; not a joined member, nothing to remove")
         return 2
-    try:
-        members = list_members()
-        mine = own_members(members)
-    except Exception as exc:  # noqa: BLE001 — reported, and the wipe is refused
-        log(f"leave-self: this node's etcd member list is unreadable: {exc}")
-        return 1
+    read_deadline = time.monotonic() + LEAVE_READ_S
+    while True:
+        try:
+            members = list_members()
+            mine = own_members(members)
+            break
+        except Exception as exc:  # noqa: BLE001 — retried within LEAVE_READ_S, then refused
+            if time.monotonic() + LEAVE_POLL_S >= read_deadline:
+                log(f"leave-self: this node's etcd member list is unreadable: {exc}")
+                return 1
+            log(f"leave-self: this node's etcd member list is unreadable, retrying: {exc}")
+            time.sleep(LEAVE_POLL_S)
     why = hand_off_lead(members, server) if mine else ""
     if why:
         log(f"leave-self: this node's etcd may still lead ({why}); not removing its member "
@@ -651,6 +820,13 @@ def leave_self() -> int:
     unsure: list[dict] = []  # members whose removal etcd answered with an error
     for m in mine:
         err = remove_member(int(m["ID"]))
+        if err and (dropped_or_timed_out(err) or unhealthy_cluster(err)):
+            why = ("etcd proposed nothing, and this can clear within seconds (#6374)"
+                   if unhealthy_cluster(err)
+                   else "another member change may have dropped it (#5594)")
+            log(f"leave-self: removing this node's etcd member {describe(m)} answered {err}; "
+                f"{why}, so it is proposed again while k3s keeps running")
+            err = retry_removal(m, server, err)
         if not err:
             log(f"leave-self: removed this node's etcd member {describe(m)}")
         elif refused_before_proposing(err):
@@ -696,5 +872,173 @@ def leave_self() -> int:
         time.sleep(LEAVE_POLL_S)
 
 
+# ---- --member-removed (#6514) ---------------------------------------------------------
+#
+# Replace removes a member on the seed's word, and the node can be running, or come
+# back later. etcd tells it: a peer that has applied the removal turns the old
+# member's id away, and etcd stops on that. The way back is k3s's own. It writes a
+# tombstone, and its next start moves the old datastore aside and joins as a NEW
+# member. A node that was promoted again did not get there, for two reasons:
+# - nothing started k3s again. It says "please restart k3s to rejoin the cluster" and
+#   stays up without etcd, or, while it is starting, waits for its etcd for good;
+# - the tombstone can be missing. Two readers wait for that error, etcd's main loop and
+#   k3s, and one of them gets it. When etcd's main loop does, k3s writes no tombstone,
+#   and every later start runs the removed member again.
+#
+# This mode says whether this node is in that place. It changes nothing.
+# `spatium-cluster-join rejoin`, which a timer runs, acts on it.
+
+
+def etcd_healthy() -> bool:
+    """This node's etcd answers that it is healthy: it has a leader and a read
+    through it came back. A member that works is never asked anything else."""
+    try:
+        with urllib.request.urlopen(HEALTH_URL, timeout=5) as resp:
+            return resp.status == 200
+    except Exception:  # noqa: BLE001 (a 503, a closed port, a timeout: not healthy)
+        return False
+
+
+def logged_removed(text: str) -> bool:
+    """etcd's own line, among k3s's log lines, that its member was removed. The same
+    words also stand in lines about a peer ("peer became inactive"), so the line must be
+    the one etcd's main loop ends on."""
+    for line in text.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(entry, dict) and entry.get("msg") == "server error"
+                and entry.get("error") == REMOVED_ERROR
+                and str(entry.get("caller", "")).startswith("etcdserver/server.go:")):
+            return True
+    return False
+
+
+def _output(*cmd: str) -> str:
+    """What a read-only host command printed; '' when it cannot be run."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                              check=False).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def k3s_just_started() -> bool:
+    """k3s started less than K3S_START_S ago. Both clocks are CLOCK_MONOTONIC, so a
+    step of the wall clock after a boot changes nothing."""
+    started = _output("systemctl", "show", "k3s", "-p", "ExecMainStartTimestampMonotonic",
+                      "--value")
+    return started.isdigit() and time.monotonic() - int(started) / 1e6 < K3S_START_S
+
+
+def k3s_run_log() -> str:
+    """The lines with REMOVED_ERROR that k3s's current run logged; '' when there is
+    none to read. An earlier run's lines say nothing about the member k3s has now."""
+    if K3S_LOG_CMD:
+        return _output("sh", "-c", K3S_LOG_CMD)
+    run_id = _output("systemctl", "show", "k3s", "-p", "InvocationID", "--value")
+    if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+        return ""
+    return _output("journalctl", "--quiet", "--no-pager", "--output=cat",
+                   f"--grep={REMOVED_ERROR}", f"_SYSTEMD_INVOCATION_ID={run_id}")
+
+
+def told_removed() -> str:
+    """How this node's etcd was told that its own member is gone; '' when it was not.
+
+    Only a committed removal of this member's id says it: this node's etcd applied it,
+    or a peer that applied it answered 410 to that id. A seed that cannot be reached, a
+    cluster without a quorum (it can remove nobody) and a control plane restored from a
+    snapshot (it starts with no list of removed members, so other errors) leave neither
+    sign. `k3s server --cluster-reset` without a snapshot does: etcd then commits the
+    removal of every other member, and k3s asks to rejoin those nodes the same way."""
+    if TOMBSTONE.exists():
+        return f"k3s left its tombstone {TOMBSTONE}"
+    if logged_removed(k3s_run_log()):
+        return "etcd logged it in k3s's current run"
+    return ""
+
+
+def wanted_members(server: str) -> set[str]:
+    """The addresses of the members the control plane wants beside the node at
+    ``server``, which that node's supervisor writes on its own Node. Raises when they
+    cannot be read there, or when that supervisor is too old to write them."""
+    if SURVIVOR_NODES_CMD:
+        body = _output("sh", "-c", SURVIVOR_NODES_CMD)
+    else:
+        tls = K3S_SERVER_DIR / "tls"
+        ctx = ssl.create_default_context(cafile=str(tls / "server-ca.crt"))
+        ctx.load_cert_chain(tls / "client-admin.crt", tls / "client-admin.key")
+        with urllib.request.urlopen(f"{server}/api/v1/nodes", context=ctx, timeout=15) as resp:
+            body = resp.read().decode("utf-8", errors="replace")
+    for node in json.loads(body)["items"]:
+        if peer_host(server) in {canonical_addr(a["address"]) for a in node["status"]["addresses"]}:
+            cidrs = node["metadata"].get("annotations", {}).get(PEERS_ANNOTATION)
+            if cidrs is None:
+                break
+            return {canonical_addr(c.split("/")[0]) for c in cidrs.split(",") if c}
+    raise LookupError(f"no Node there with that address and a {PEERS_ANNOTATION}")
+
+
+def member_removed() -> int:
+    """0, and the member's name on stdout: this node was a member of the cluster it is
+    configured to join, etcd told it that this member was removed, and the node it joined
+    answers now, lists no member of this node, and says that the control plane wants this
+    node as a member. 3, and the name: it was told so, but it is not let in, or cannot
+    see that it is. 1 in every other case. The reason is on stderr.
+
+    What this node was told can be old, and the seed's list alone would also miss a node
+    that is just joining. Neither says that anybody promoted this node again, and that
+    the seed answers does not say it either: its API port is open to every address while
+    it is the only member, and to the networks on the Kubernetes API access list. Only
+    the control plane knows. The seed takes a node off its list before it evicts it, so
+    the list is read after the members: a node that is missing there can only be on it
+    because it was promoted again."""
+    server, name = survivor_url(), etcd_name()
+    if not server or not name:
+        return _not_removed("this node joined nobody, or its k3s has no etcd member yet")
+    if etcd_healthy():
+        return _not_removed(f"its etcd member {name} is healthy")
+    if k3s_just_started():
+        return _not_removed("k3s has just started, and acts on a tombstone by itself")
+    told = told_removed()
+    if not told:
+        return _not_removed(f"nothing told this node that its etcd member {name} was removed")
+    try:
+        members = list_members(url=server, cmd=SURVIVOR_MEMBERS_CMD)
+    except Exception as exc:  # noqa: BLE001 (closed to this node, or down: ask again later)
+        return _not_let_in(name, f"{told}, but {server} does not answer this node: {exc}")
+    mine = own_members(members)
+    if mine:
+        return _not_removed(f"{told}, but {server} lists " + "; ".join(describe(m) for m in mine))
+    try:
+        wanted = wanted_members(server)
+    except Exception as exc:  # noqa: BLE001 (as above, or a seed that does not say)
+        return _not_let_in(name, f"{told}, but {server} does not say whether the control "
+                                 f"plane wants this node: {exc!r}")
+    if peer_host(etcd_config("advertise-client-urls")) not in wanted:
+        return _not_let_in(name, f"{told}, and the control plane does not want this node as "
+                                 "a member: it is not promoted again")
+    log(f"member-removed: {told}, {server} lists no member of this node, and the control "
+        f"plane wants it again: {name} is gone")
+    print(name)
+    return 0
+
+
+def _not_let_in(name: str, why: str) -> int:
+    _not_removed(why)
+    print(name)
+    return 3
+
+
+def _not_removed(why: str) -> int:
+    print(f"member-removed: no: {why}"[:400], file=sys.stderr)
+    return 1
+
+
 if __name__ == "__main__":
-    sys.exit(leave_self() if sys.argv[1:] == ["--leave-self"] else run())
+    modes = {"--leave-self": leave_self, "--member-removed": member_removed}
+    sys.exit(modes.get(" ".join(sys.argv[1:]), run)())
