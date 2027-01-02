@@ -3318,6 +3318,10 @@ This is distinct from (and layered on top of) SpatiumDDI's own internal
 loopback writes: the agent always keeps its group-key `allow-update` grant
 so control-plane record ops keep flowing.
 
+An update grant is for updates only. A writer that also reads the zone by
+AXFR with its key, such as external-dns run with `--rfc2136-tsig-axfr`, needs
+that key named in the zone's or the group's `allow_transfer` as well.
+
 ### 19.1 Data model
 
 - `DNSZone.dynamic_update_enabled` (bool, default false) — the master
