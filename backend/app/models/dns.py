@@ -1616,6 +1616,12 @@ class DNSZone(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     # the group's list; only a secondary zone renders it.
     allow_update_forwarding: Mapped[list | None] = mapped_column(JSONB, nullable=True)
 
+    # Per-zone ``check-names`` (fail | warn | ignore) and
+    # ``max-records-per-type`` (#3582). NULL renders no clause: BIND's own
+    # defaults apply (check-names fail on a primary, 100 records per type).
+    check_names: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    max_records_per_type: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     # Operator-configurable dynamic-update (RFC 2136) ACL (issue #641).
     # When True the zone accepts DDNS updates from the clients enumerated in
     # ``update_acl_entries`` (by TSIG key or source IP/CIDR), *in addition* to

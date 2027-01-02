@@ -40,6 +40,7 @@ from app.services.dns.live_zone_check import LiveZoneCheck
 from app.services.dns.named_conf_validation import split_zone_forwarders
 from app.services.dns.new_object_defaults import load_dns_defaults
 from app.services.dns.powerdns_alias import group_can_resolve_alias
+from app.services.dns.record_limits import BIND_DEFAULT_MAX_RECORDS_PER_TYPE
 from app.services.dns.record_ops import (
     enqueue_record_ops_bulk,
     note_zones_seen_at_provider,
@@ -201,7 +202,11 @@ async def annotate_overwrites(db: AsyncSession, preview: ImportPreview) -> None:
             conflict.overwrite = OverwriteSummary(refusal=str(exc))
             continue
         plan = await plan_overwrite(
-            db, zone, parsed, preview.source, refused_records=refused_records(parsed, zone.name)
+            db,
+            zone,
+            parsed,
+            preview.source,
+            refused_records=_refused_in_zone(zone, parsed),
         )
         conflict.overwrite = plan.summary
 
@@ -233,13 +238,24 @@ def _validate_rename(rename_to: str | None) -> str:
     return _normalize_fqdn(target)
 
 
-def refused_records(parsed: ImportedZone, zone_fqdn: str) -> dict[int, str]:
+def refused_records(
+    parsed: ImportedZone,
+    zone_fqdn: str,
+    *,
+    record_limit: int = 0,
+    any_host_name: bool = False,
+) -> dict[int, str]:
     """``{index into parsed.records: line}`` for each record that cannot be
-    stored whatever else the zone holds."""
+    stored whatever else the zone holds.
+
+    ``record_limit``: the zone's ``max-records-per-type`` (#3582), 0 for none.
+    ``any_host_name``: the zone's ``check_names`` accepts what is no host name.
+    """
     out: dict[int, str] = {}
+    rrset_sizes: dict[tuple[str, str], int] = {}
     # #4155 — a record BIND's check-names refuses would make named-checkzone
     # reject the whole zone; the record API 422s it, so the import skips it.
-    names_refused = cname_check.names_skips(parsed)
+    names_refused = {} if any_host_name else cname_check.names_skips(parsed)
     for idx, r in enumerate(parsed.records):
         if r.record_type == "SOA":
             continue
@@ -270,7 +286,28 @@ def refused_records(parsed: ImportedZone, zone_fqdn: str) -> dict[int, str]:
         )
         if rdata_err is not None:
             out[idx] = f"{r.name or '@'} {r.record_type}: dropped — {rdata_err}"
+            continue
+        # #3582 — past BIND's max-records-per-type the zone would not load.
+        key = (r.name.lower(), r.record_type.upper())
+        rrset_sizes[key] = rrset_sizes.get(key, 0) + 1
+        if record_limit and rrset_sizes[key] > record_limit:
+            out[idx] = (
+                f"{r.name or '@'} {r.record_type} {r.value}: skipped - BIND refuses a zone "
+                f"with more than {record_limit} records of one type at one name. Raise "
+                "max_records_per_type on the zone, then import the file into it (merge)."
+            )
     return out
+
+
+def _refused_in_zone(zone: DNSZone, parsed: ImportedZone) -> dict[int, str]:
+    """:func:`refused_records` under the settings of a zone that is here. Its
+    record limit is not among them: what counts is what the zone holds after the
+    overwrite, which :func:`plan_overwrite` works out."""
+    return refused_records(
+        parsed,
+        zone.name,
+        any_host_name=zone.check_names in ("warn", "ignore"),
+    )
 
 
 async def _build_records_for_zone(
@@ -281,6 +318,7 @@ async def _build_records_for_zone(
     parsed: ImportedZone,
     source: ImportSource,
     now: datetime,
+    record_limit: int = 0,
 ) -> tuple[list[DNSRecord], list[str]]:
     """Create the DNSRecord rows for one parsed zone.
 
@@ -295,7 +333,7 @@ async def _build_records_for_zone(
 
     rows: list[DNSRecord] = []
     skipped: list[str] = []
-    refused = refused_records(parsed, zone_fqdn)
+    refused = refused_records(parsed, zone_fqdn, record_limit=record_limit)
     cname_refused = cname_check.cname_skips(parsed)  # #2089
     for idx, r in enumerate(parsed.records):
         if r.record_type == "SOA":
@@ -519,6 +557,12 @@ async def _create_zone_at(
         parsed=parsed,
         source=source,
         now=now,
+        # No driver but BIND9 has the limit (a group with no server gets BIND9).
+        record_limit=(
+            BIND_DEFAULT_MAX_RECORDS_PER_TYPE
+            if not group_drivers or "bind9" in group_drivers
+            else 0
+        ),
     )
     records_created = len(record_rows)
 
@@ -662,7 +706,7 @@ async def _overwrite_zone_at(
     the same plan changes nothing."""
     parsed = _settled(parsed)
     plan = await plan_overwrite(
-        db, zone, parsed, source, refused_records=refused_records(parsed, zone.name)
+        db, zone, parsed, source, refused_records=_refused_in_zone(zone, parsed)
     )
     summary = plan.summary
     if summary.refusal is not None:

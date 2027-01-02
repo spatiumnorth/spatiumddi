@@ -36,6 +36,11 @@ from app.models.dns import (
     servable_ttl,
 )
 from app.services.dns import technitium_api_apex
+from app.services.dns.record_limits import (
+    effective_max_records_per_type,
+    group_applies_zone_options,
+    limit_message,
+)
 from app.services.dns.record_ops import (
     enqueue_record_ops_batch,
     record_op_payload,
@@ -324,6 +329,7 @@ async def plan_overwrite(
 
     await _leave_held_names(db, zone, diff, file_rows, existing)
     apply_cname_rule(diff, existing, replace=True)
+    await _keep_within_record_limit(db, zone, diff, existing)
 
     owners = Counter(o for r in existing if (o := managed_by(r)) is not None)
     for owner, count in sorted(owners.items()):
@@ -428,6 +434,36 @@ async def _leave_held_names(
             keep.append(c)
             continue
         diff.skipped.append(f"{c.name} {c.record_type} {c.value}: not imported - {why}")
+    diff.to_create = keep
+
+
+async def _keep_within_record_limit(
+    db: AsyncSession, zone: DNSZone, diff: ZoneDiff, existing: list[DNSRecord]
+) -> None:
+    """Take out of ``diff.to_create`` what would put a name past the zone's
+    ``max-records-per-type`` (#3582), and say so. What the zone keeps at the name
+    counts first, whoever owns it; then the file's new records, in its order."""
+    limit = effective_max_records_per_type(zone)
+    if not limit or not diff.to_create or not await group_applies_zone_options(db, zone.group_id):
+        return
+    going = {c.existing_id for c in diff.to_delete}
+    held: dict[tuple[str, str], Counter[Any]] = {}
+    for r in existing:
+        if str(r.id) not in going:
+            held.setdefault((r.name.lower(), r.record_type.upper()), Counter())[r.view_id] += 1
+    keep: list[RecordChange] = []
+    for c in diff.to_create:
+        counts = held.setdefault((c.name.lower(), c.record_type.upper()), Counter())
+        counts[None] += 1
+        if limit_message(zone, c.record_type, c.name, None, counts) is None:
+            keep.append(c)
+            continue
+        counts[None] -= 1
+        diff.skipped.append(
+            f"{c.name} {c.record_type} {c.value}: not imported - BIND refuses a zone with "
+            f"more than {limit} records of one type at one name. Raise "
+            "max_records_per_type on the zone, then import again"
+        )
     diff.to_create = keep
 
 

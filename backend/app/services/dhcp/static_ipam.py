@@ -67,6 +67,7 @@ from app.core.db_transient import BROKEN_TRANSACTION_ERRORS
 from app.core.dns_names import host_in_zone_error_for_user, same_dns_name
 from app.core.mac import canonicalize_mac
 from app.core.permissions import user_has_permission
+from app.core.update_nulls import audit_deleted_row, audit_diff, snapshot
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment
@@ -3226,21 +3227,13 @@ def _static_audit_value(
     }
 
 
-def removed_static_value(st: DHCPStaticAssignment) -> dict[str, Any]:
-    """The ``old_value`` of a removed reservation's audit row."""
-    return {
-        "scope_id": str(st.scope_id),
-        "ip_address": str(st.ip_address),
-        "mac_address": str(st.mac_address) if st.mac_address else None,
-        "duid": st.duid,
-        "hostname": st.hostname or "",
-    }
-
-
-def audit_static_removed(db: AsyncSession, user: User | None, st: DHCPStaticAssignment) -> None:
+async def audit_static_removed(
+    db: AsyncSession, user: User | None, st: DHCPStaticAssignment
+) -> None:
     """Audit a reservation removed as a side effect of an IPAM delete
     (GHSA-hxpx-gjqf-6p4f): the same ``dhcp_static_assignment`` row the
     statics endpoints write, so the removal leaves a trail as a reservation."""
+    deleted_row = await audit_deleted_row(db, st)
     _audit_static_change(
         db,
         user,
@@ -3248,7 +3241,7 @@ def audit_static_removed(db: AsyncSession, user: User | None, st: DHCPStaticAssi
         static_id=st.id,
         mac=_identity_label(st),
         ip=str(st.ip_address),
-        old_value=removed_static_value(st),
+        old_value=deleted_row,
     )
 
 
@@ -3419,7 +3412,7 @@ async def _sync_trashed_static(
             return IPAMStaticSync(static=linked, scope=scope, warning=perm_warning)
         row.static_assignment_id = None
         notice = reservation_removed(acting_user, linked, address_state(row), in_trash=True)
-        audit_static_removed(db, acting_user, linked)
+        await audit_static_removed(db, acting_user, linked)
         await db.delete(linked)
         await db.flush()
         return IPAMStaticSync(static=None, scope=scope, action="delete", notice=notice)
@@ -3466,6 +3459,7 @@ async def _sync_trashed_static(
     perm_warning = _dhcp_permission_warning(acting_user, "write", row, verb="updated")
     if perm_warning is not None:
         return IPAMStaticSync(static=linked, scope=scope, warning=perm_warning)
+    before = snapshot(linked, ("mac_address", "duid", "hostname", "description"))
     prev_mac = str(linked.mac_address) if linked.mac_address else None
     prev_hostname = linked.hostname or ""
     prev_duid, prev_description = linked.duid, linked.description or ""
@@ -3486,6 +3480,10 @@ async def _sync_trashed_static(
     linked.hostname = hostname
     linked.description = description
     await db.flush()
+    diff = audit_diff(
+        before, {"mac_address": mac, "duid": duid, "hostname": hostname, "description": description}
+    )
+    diff["new_value"] = {**(diff["new_value"] or {}), "in_trash": True}
     _audit_static_change(
         db,
         acting_user,
@@ -3493,21 +3491,7 @@ async def _sync_trashed_static(
         static_id=linked.id,
         mac=_identity_label(linked),
         ip=str(linked.ip_address),
-        changed_fields=["mac_address", "duid", "hostname", "description"],
-        old_value={
-            "mac_address": prev_mac,
-            "duid": prev_duid,
-            "hostname": prev_hostname,
-            "description": prev_description,
-            "in_trash": True,
-        },
-        new_value={
-            "mac_address": mac,
-            "duid": duid,
-            "hostname": hostname,
-            "description": description,
-            "in_trash": True,
-        },
+        **diff,
     )
     return IPAMStaticSync(static=linked, scope=scope, action="update", notice=notice)
 
@@ -3739,7 +3723,7 @@ async def sync_static_for_ipam_row(
         # detach_ipam_for_static here, which would free the row itself.
         row.static_assignment_id = None
         notice = reservation_removed(acting_user, linked, address_state(row))
-        audit_static_removed(db, acting_user, linked)
+        await audit_static_removed(db, acting_user, linked)
         await db.delete(linked)
         await db.flush()
         return IPAMStaticSync(static=None, scope=scope, action="delete", notice=notice)

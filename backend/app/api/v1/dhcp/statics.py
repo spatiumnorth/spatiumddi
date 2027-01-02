@@ -22,7 +22,12 @@ from app.core.permissions import (
     type_level_allows,
     user_has_permission,
 )
-from app.core.update_nulls import audit_diff, resolve_update_changes, snapshot
+from app.core.update_nulls import (
+    audit_deleted_row,
+    audit_diff,
+    resolve_update_changes,
+    snapshot,
+)
 from app.models.audit import AuditLog
 from app.models.dhcp import DHCPScope, DHCPStaticAssignment
 from app.models.ipam import Subnet
@@ -35,7 +40,6 @@ from app.services.dhcp.static_ipam import (
     hold_scope_for_reservation,
     lock_reservation_rows,
     publish_handover_ddns,
-    removed_static_value,
     settle_moved_reservation,
     static_aliases,
     static_hostname_cname_error,
@@ -587,6 +591,7 @@ async def delete_static(static_id: uuid.UUID, db: DB, user: CurrentUser) -> None
             raise HTTPException(status_code=404, detail="Static assignment not found")
         # As the writer that was waited for left it.
         await db.refresh(st)
+    deleted_row = await audit_deleted_row(db, st)  # #883 — the whole row, before the teardown
     await push_static_change(db, st, action="delete")
     ip_audits: list[AuditLog] = []
     handovers = await detach_ipam_for_static(db, st, user=user, audits=ip_audits)
@@ -597,9 +602,10 @@ async def delete_static(static_id: uuid.UUID, db: DB, user: CurrentUser) -> None
         resource_type="dhcp_static_assignment",
         resource_id=str(st.id),
         resource_display=f"{st.mac_address or st.duid}->{st.ip_address}",
-        # A lease pull that read the server before this delete looks here
-        # (``pull_leases._removed_since``) and does not make it again.
-        old_value=removed_static_value(st),
+        # The whole row (#883). A lease pull that read the server before this
+        # delete looks here (``pull_leases._removed_since``) and does not make
+        # it again.
+        old_value=deleted_row,
     )
     await db.delete(st)
     # #1274 — a row handed to a live lease gets its DDNS back, but only once

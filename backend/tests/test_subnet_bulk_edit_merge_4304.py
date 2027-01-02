@@ -92,7 +92,10 @@ async def test_null_removes_key_keeps_the_others(
         .scalars()
         .all()
     )
-    assert audit and audit[-1].new_value[field] == {keys[0]: None}
+    # #883 — the row holds what was stored: the dict before, and after.
+    assert audit
+    assert audit[-1].old_value[field].keys() == set(keys)
+    assert audit[-1].new_value[field] == getattr(subs[0], field)
 
 
 @pytest.mark.asyncio
