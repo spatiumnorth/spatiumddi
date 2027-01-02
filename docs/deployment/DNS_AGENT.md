@@ -254,6 +254,53 @@ its next heartbeat) is sent the per-entry shape. The cache holds the packed
 bundle as received, so a restart with the control plane down renders from it
 alone. Measured on three catalogue lists: 69 MB down to the figures in the PR.
 
+### Block list entries rendered once and fetched apart (#4041)
+
+Reading, packing, hashing and compressing the entries is most of what a render
+of a group with block lists costs, and they rarely change. Each response-policy
+zone's `entries` are therefore rendered once per content and shape into
+`dns_blocklist_render`, and every later render, for any server, copies or names
+that row without reading an entry.
+
+The row's key is a hash of everything the build reads: the entry and exception
+rows through `dns_blocklist_revision` (moved by a database trigger on every
+write to either table, whoever writes, #7245), and everything else the render
+reads itself and hashes in (which lists, in which order, their block mode,
+sinkhole address and enabled flag, the zone's name, the shape, the release). So
+a list change cannot be missed by a writer forgetting to say so. One render
+builds a missing row while the others wait for its commit (an advisory lock
+held by the transaction, so a failed build frees it). A row is kept while any
+stored bundle names it (`dns_agent_bundle.blocklist_keys`). The revision is one
+for all lists, so the first render after any list changes builds every zone
+again.
+
+An agent that sends `blocklist-stream` in `X-Spatium-Agent-Features` (recorded
+as `dns_server.agent_reads_blocklist_stream`) is also sent a smaller bundle:
+each zone keeps its name, view, exceptions and `rpz_sha256`, and its `entries`
+is one element naming them by SHA-256:
+
+```json
+{"packed": {}, "count": 0, "domains_gz": null, "entries_sha256": "<hex>"}
+```
+
+It fetches the ones it does not hold from
+`GET /api/v1/dns/agents/blocklist/{sha256}` (gzip), keeps them in
+`config/blocklists/`, and puts them in place before the bundle is cached or
+applied. So `current.json` and `previous.json` hold the whole bundle as before:
+a restart with the control plane down, a revert and an older agent image read
+them unchanged. A record change in a group with lists costs one small bundle and
+no entry download; views with the same lists download them once.
+
+The bundle's ETag covers the names, so an entry edit moves it and the agent
+confirms it runs the change like any other (#7660). If the entries cannot be
+had (503 with `Retry-After` when no stored bundle names that hash any more),
+nothing is saved, applied or reported as running; the daemon keeps its last
+config, the agent tries again, and after three tries in a row the server shows
+as degraded. The named element has nothing an agent without the feature can
+expand, so one served such a bundle by mistake fails the apply instead of
+loading an empty list. Every other agent is sent the entries embedded, byte for
+byte as before.
+
 ### Stored bundles — rendered once, served as bytes (#1111)
 
 The bundle the long-poll hands out is **not assembled in the request**. It
@@ -360,12 +407,36 @@ A bulk write that began before a render and committed after its records
 query would pass a time gate with records the body never read. Without the
 gate, the full re-render (or a restart replaying `current.json`) would
 drop a record the agent had already applied over RFC 2136. The same gate
-decides which queued ops a split-horizon render retires as applied, so an
-ACME DNS-01 wait never reads an op as applied that no body carries. An op
-the snapshot does not cover rides with the next render, whose dirty mark
-its own commit made.
+decides which queued ops a split-horizon render takes off the incremental
+path. An op the snapshot does not cover rides with the next render, whose
+dirty mark its own commit made.
 
-Only record ops (`create` / `update` / `delete`) are retired that way,
+#### When an op under views is `applied` ([#7660](https://github.com/spatiumnorth/spatiumddi/issues/7660))
+
+A render does not mean that a server serves the change. The render leaves
+the ops it covers in state `rendered`: they are never shipped as ops, and
+they still count as pending (server sync state, the **Sync** tab, Sync with
+Servers, DDNS ingest).
+
+- The agent sends the feature token `running-config`, and its heartbeat's
+  `config` block carries `running_etag` (the bundle named runs, `""` when
+  that is no one bundle) and `unserved_zones` (the zones held back by the
+  zone check, each with its view: a zone of the same name in another view is
+  not affected). It sends a heartbeat as soon as an apply is over.
+- The control plane takes the newest stored bundle with that etag and marks
+  `applied` the `rendered` ops its render covers. An agent that skipped
+  versions confirms all of them at once. The etag is stored in
+  `dns_server.running_config_etag`. The bundle last sent to a server and the
+  one it runs are kept past `dns_agent_bundle_keep_versions`.
+- A bundle the agent could not load, or a zone it held back, makes the ops
+  `failed` with `config not loaded: …` and the agent's reason, which raises
+  `dns_record_op_failed` and ends an ACME wait. Once the agent runs a bundle
+  that carries such an op, it is `applied`.
+- A server that is offline keeps its ops `rendered` until it reports.
+- An agent that does not send the token (an older image, also after a
+  rollback) keeps the earlier behaviour: its ops are `applied` when rendered.
+
+Only record ops (`create` / `update` / `delete`) are handled that way,
 because only they are carried in the zone payload. A DNSSEC op
 (`dnssec_rollover`, and `dnssec_sign` / `dnssec_unsign`, which PowerDNS and
 Technitium act on only from the op) has no carrier in a bundle, so under
@@ -517,6 +588,7 @@ config/
   current.json                   # last AgentConfigBundle FETCHED from the control plane
   current.etag
   fetch.json.part                # a fetched body while it is parsed (#2029); removed after, and at start
+  blocklists/<sha256>.json.gz    # block list entries the current bundle names (#4041), checked on every read
   previous.json                  # last bundle that APPLIED cleanly — the revert target
   previous.etag
   quarantine.json                # etag of a bundle that failed to apply, + its backoff
@@ -899,6 +971,7 @@ heartbeat body is strict and an agent can be upgraded before its control plane.
 | `POST /dns/agents/heartbeat` | agent → CP | every 30 s (jittered ±3 s) |
 | `POST /dns/agents/goodbye` | agent → CP | once, when the agent is told to stop (§2, engine switch) |
 | `GET  /dns/agents/config` | agent → CP | continuous long-poll |
+| `GET  /dns/agents/blocklist/{sha256}` | agent → CP | when a bundle names block list entries the agent does not hold (#4041) |
 | `POST /dns/agents/ops/{op_id}/ack` | agent → CP | piggybacked on heartbeat; separate endpoint reserved for out-of-band recovery |
 | `POST /dns/agents/admin/rendered-config`, `POST /dns/agents/admin/rndc-status` | admin UI → CP → agent | pull-through for rendered config / `rndc status` |
 

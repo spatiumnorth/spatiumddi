@@ -103,7 +103,7 @@ from app.services.appliance.ownership import (
 )
 from app.services.audit_chain import lock_audit_chain
 from app.services.dns import agent_bundle_store as bundle_store
-from app.services.dns import dnssec_signers
+from app.services.dns import blocklist_stream, config_confirm, dnssec_signers
 from app.services.dns.agent_bundle_render import render_and_store
 from app.services.dns.agent_bundle_store import RENDERED_BY_API, encode_body
 from app.services.dns.agent_config import page_pending_ops
@@ -119,7 +119,7 @@ from app.services.dns.agent_token import (
     needs_rotation,
     verify_agent_token,
 )
-from app.services.dns.blocklist_pack import renders_packed_blocklists
+from app.services.dns.blocklist_pack import reads_blocklist_stream, renders_packed_blocklists
 from app.services.dns.bundle_dirty import enqueue_renders, mark_bundles_dirty
 from app.services.dns.new_object_defaults import add_group_with_defaults
 from app.services.dns.record_ops import (
@@ -481,11 +481,18 @@ async def _set_packed_blocklists(db: AsyncSession, server: DNSServer, features: 
     """Record whether the agent reads packed blocklist entries (#4040), and
     re-render the server's stored bundle when that changes: the shape is part
     of the body, and an agent rolled back to a release that cannot read it
-    must not be served the packed one."""
+    must not be served the packed one. #4041 — and the same for whether it
+    fetches the entries apart: a bundle that only names them must not be
+    served to an agent that cannot."""
     packed = renders_packed_blocklists(features)
-    if server.agent_renders_packed_blocklists == packed:
+    streams = reads_blocklist_stream(features)
+    if (
+        server.agent_renders_packed_blocklists == packed
+        and server.agent_reads_blocklist_stream == streams
+    ):
         return
     server.agent_renders_packed_blocklists = packed
+    server.agent_reads_blocklist_stream = streams
     await mark_bundles_dirty(db, server_ids=[server.id])
 
 
@@ -504,6 +511,19 @@ async def _switch_soa_timers(db: AsyncSession, group_id: uuid.UUID) -> None:
     except Exception:  # noqa: BLE001 — see the docstring
         await db.rollback()
         logger.exception("dns_group_soa_timers_failed", group_id=str(group_id))
+
+
+async def _settle_running_config(
+    db: AsyncSession, server_id: uuid.UUID, report: dict[str, Any]
+) -> None:
+    """``config_confirm.settle_running_config``, never failing the heartbeat:
+    it carries the agent's token and op acks, and the next one settles again."""
+    try:
+        if await config_confirm.settle_running_config(db, server_id, report):
+            await db.commit()
+    except Exception:  # noqa: BLE001 — see the docstring
+        await db.rollback()
+        logger.exception("dns_record_ops_confirm_failed", server_id=str(server_id))
 
 
 async def _warn_if_second_signer(db: DB, group: DNSServerGroup, server: DNSServer) -> None:
@@ -941,6 +961,9 @@ async def agent_register(
     server.last_seen_at = datetime.now(UTC)
     server.agent_renders_soa_timers = renders_soa_timers(agent_features)
     server.agent_reports_served_serials = reports_served_serials(agent_features)
+    server.running_config_etag = config_confirm.running_config_value(
+        agent_features, server.running_config_etag
+    )
     await _set_packed_blocklists(db, server, agent_features)
 
     db.add(
@@ -1238,6 +1261,50 @@ def _duplicate_instance_response(server: DNSServer) -> JSONResponse:
     )
 
 
+def _wrong_shape(bundle: DNSAgentBundle, features: str | None) -> bool:
+    """The stored bundle is in a shape this request's agent cannot read: packed
+    entries (#4040), or entries only named (#4041), that it did not ask for, or
+    the reverse."""
+    return bundle.packed_blocklists != renders_packed_blocklists(
+        features
+    ) or bundle.blocklist_stream != reads_blocklist_stream(features)
+
+
+@router.get(
+    "/blocklist/{digest}",
+    response_class=Response,
+    responses={
+        200: {
+            "description": "The entries, a gzipped JSON array.",
+            "content": {"application/gzip": {"schema": {"type": "string", "format": "binary"}}},
+        },
+        503: {"description": "No stored bundle of this server names these entries."},
+    },
+)
+async def agent_blocklist_entries(
+    digest: str,
+    db: DB,
+    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
+) -> Response:
+    """One response-policy zone's entries, gzipped, by the SHA-256 of the
+    uncompressed JSON array (#4041).
+
+    A bundle rendered for an agent that sends ``blocklist-stream`` names its
+    entries by that hash instead of carrying them; the agent fetches the ones
+    it does not hold. 503 (never 404, which would make it re-bootstrap) when no
+    stored bundle of this server names the hash any more: the next poll brings
+    a bundle that names another."""
+    server, _payload = auth
+    body = await blocklist_stream.load_for_server(db, server.id, digest)
+    if body is None:
+        raise HTTPException(
+            status_code=503,
+            detail="no stored bundle names these block list entries",
+            headers={"Retry-After": "5"},
+        )
+    return Response(content=body, media_type="application/gzip")
+
+
 @router.get("/config")
 async def agent_config_longpoll(
     request: Request,
@@ -1355,9 +1422,12 @@ async def agent_config_longpoll(
     # or heartbeat: an agent rolled back to an older image polls before it
     # heartbeats. A change is recorded (and the bundle re-rendered) here, and
     # a stored bundle of the other shape is never served meanwhile.
-    req_packed = renders_packed_blocklists(request.headers.get(AGENT_FEATURES_HEADER))
-    if req_packed != bool(server.agent_renders_packed_blocklists):
-        await _set_packed_blocklists(db, server, request.headers.get(AGENT_FEATURES_HEADER))
+    # #4041 — and whether it fetches the entries apart.
+    features = request.headers.get(AGENT_FEATURES_HEADER)
+    if renders_packed_blocklists(features) != bool(
+        server.agent_renders_packed_blocklists
+    ) or reads_blocklist_stream(features) != bool(server.agent_reads_blocklist_stream):
+        await _set_packed_blocklists(db, server, features)
         await db.commit()
 
     deadline = asyncio.get_running_loop().time() + LONGPOLL_TIMEOUT_SECONDS
@@ -1388,10 +1458,10 @@ async def agent_config_longpoll(
             # write storm no render is current until the writes stop, and
             # each one that lands is served as it lands (docstring).
             bundle = await bundle_store.newest(db, server)
-            wrong_shape = bundle is not None and bundle.packed_blocklists != req_packed
+            wrong_shape = bundle is not None and _wrong_shape(bundle, features)
             if wrong_shape:
-                # Rendered for an agent that read packed entries (or the
-                # reverse): this one cannot read it. Wait for the re-render.
+                # Rendered for an agent that reads another shape of the
+                # entries: this one cannot read it. Wait for the re-render.
                 bundle = None
             if wrong_shape or not bundle_store.is_current(server):
                 if settings.dns_agent_bundle_inline_fallback and not inline_tried:
@@ -1399,13 +1469,14 @@ async def agent_config_longpoll(
                         rendered = await _bounded_inline(db, server)
                         inline_tried = rendered is not None
                         if rendered is not None:
-                            bundle = rendered
+                            # A concurrent render's row may be in another shape.
+                            bundle = None if _wrong_shape(rendered, features) else rendered
                     except _InlineRenderFailed:
                         # Once per poll: the worker's renders serve it instead.
                         inline_tried = True
                         await refresh_agent_server(db, server)
                         bundle = await bundle_store.newest(db, server)
-                        if bundle is not None and bundle.packed_blocklists != req_packed:
+                        if bundle is not None and _wrong_shape(bundle, features):
                             bundle = None
                 if not enqueued and (wrong_shape or not bundle_store.is_current(server)):
                     await enqueue_renders([server.id])
@@ -1591,6 +1662,15 @@ async def agent_heartbeat(
             request.headers.get(AGENT_FEATURES_HEADER)
         )
         await _set_packed_blocklists(db, server, request.headers.get(AGENT_FEATURES_HEADER))
+        # #7660 — which bundle the agent says it runs, when it says.
+        running = config_confirm.running_config_value(
+            request.headers.get(AGENT_FEATURES_HEADER), server.running_config_etag
+        )
+        if running is not None:
+            reported = config_confirm.reported_running_etag(body.config)
+            if reported is not None:
+                running = reported
+        server.running_config_etag = running
 
         # Phase 8f-2 — persist whatever slot state the agent reported. Only
         # overwrite when the agent actually sent a value (older agents
@@ -1723,6 +1803,7 @@ async def agent_heartbeat(
         rotated_expires_at=rotated_exp,
     )
     group_id = server.group_id
+    server_id, pending_approval = server.id, server.pending_approval
     if ops_ack:
         # #5366 — acks free room under the in-flight cap; wake this server's
         # long-poll so it ships the next page now, not at the next tick.
@@ -1732,6 +1813,10 @@ async def agent_heartbeat(
     # now renders the zones' own SOA timers), or brings an older agent back,
     # switches the group and moves the serials.
     await _switch_soa_timers(db, group_id)
+    # #7660 — last, in transactions of its own: the ops waiting for this agent
+    # to run the config that carries them.
+    if not displaced and not pending_approval:
+        await _settle_running_config(db, server_id, body.config)
     return response
 
 

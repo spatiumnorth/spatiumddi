@@ -110,18 +110,18 @@ async def test_sweep_discards_queued_keeps_history_and_other_groups(
     other_grp, (c,) = await _group_with_servers(db_session, 1)
     zone = await _zone(db_session, grp, f"z{uuid.uuid4().hex[:6]}.example.")
     other = await _zone(db_session, grp, f"o{uuid.uuid4().hex[:6]}.example.")
-    for state in ("pending", "in_flight", "applied", "failed"):
+    for state in ("pending", "in_flight", "rendered", "applied", "failed"):
         db_session.add(_op(a, zone.name, state))
     db_session.add(_op(b, zone.name, "pending"))  # second server, SAME group
     db_session.add(_op(a, other.name, "pending"))  # a different zone, same server
     db_session.add(_op(c, zone.name, "pending"))  # same zone name, ANOTHER group
     await db_session.flush()
 
-    assert set(QUEUED_OP_STATES) == {"pending", "in_flight"}
-    assert await count_queued_zone_ops(db_session, zone, grp.id) == 3
+    assert set(QUEUED_OP_STATES) == {"pending", "in_flight", "rendered"}
+    assert await count_queued_zone_ops(db_session, zone, grp.id) == 4
     # Every server of the group — a sweep that reached only the primary would
     # leave the secondaries' queues behind (the #934 fan-out bug).
-    assert await sweep_zone_ops(db_session, zone, grp.id) == 3
+    assert await sweep_zone_ops(db_session, zone, grp.id) == 4
 
     assert await _states(db_session, a) == ["applied", "failed", "pending"]  # other zone's
     assert await _states(db_session, b) == []

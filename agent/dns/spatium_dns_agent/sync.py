@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 import structlog
 
-from . import features
+from . import blocklist_stream, features
 from .admin_pusher import push_rendered_config
 from .apply_guard import (
     BOOT_HOLD_MAX_WAIT_SECONDS,
@@ -154,6 +154,11 @@ SERVED_REPORT_MAX_DEFER_SECONDS = 600.0
 
 # What ``_applied_in_batches`` yields for an op no batch covered.
 _UNBATCHED = object()
+
+# #4041 — between two tries for block list entries that could not be had, and
+# how many in a row before the server row says so.
+BLOCKLIST_RETRY_SECONDS = 5.0
+BLOCKLIST_FAILURES_REPORTED = 3
 
 # #2309 — how often the key directory is re-checked between structural
 # applies, so a zone's key files go when its grace period ends.
@@ -305,6 +310,8 @@ class SyncLoop:
     _draining = False
     _served_deferred_since: float | None = None
     _ops_touched_zones: set[str] | None = None
+    # #4041 — polls in a row whose block list entries could not be had.
+    _blocklist_failures = 0
     #: #6011 — the BIND9 signature watch; None for every other driver.
     dnssec_guard: Any = None
 
@@ -504,6 +511,7 @@ class SyncLoop:
                 # ``current.json`` over the only good config we have.
                 commit_config(self.cfg.state_dir, etag or "")
                 self._prune_dnssec_keys(bundle)
+            self._note_running()
             # #296 A2 — warm-restart readiness. The hostPath cache carries
             # the bundle we just successfully re-applied; the marker tells
             # the K8s readinessProbe this pod is ready to serve without
@@ -562,6 +570,7 @@ class SyncLoop:
                         structural=bundle.get("structural_etag") if bundle else None,
                     )
                 self._bootstrap_fallback(etag, e, before_sync=before_sync)
+            self._note_running()
             return False
 
     def _confirm_live_bundle(self) -> None:
@@ -648,6 +657,41 @@ class SyncLoop:
             reason = str(self.heartbeat.daemon_status.get("reason") or "")
             if reason.startswith("config_apply_"):
                 self.heartbeat.daemon_status = {"status": "ok"}
+
+    def _running_etag(self) -> str:
+        """The bundle the daemon runs, ``""`` when that is no one bundle."""
+        if self._live_etag:
+            return self._live_etag
+        # A revert put the previous bundle back (or never left it).
+        status = self.apply_status
+        if status.status == STATUS_REVERTED and status.etag != status.failed_etag:
+            return status.etag or ""
+        return ""
+
+    def _note_running(self) -> None:
+        """Tell the heartbeat what the agent runs (#7660). Called only once an
+        apply is over, so it never names a bundle still being loaded."""
+        report = getattr(self.heartbeat, "report_running", None)
+        if not callable(report):
+            return
+        report(
+            {
+                "running_etag": self._running_etag(),
+                # Held back (#1403): the rest of the bundle runs, the zone's
+                # copy in another view too. A zone only served unsigned (#6541)
+                # does serve its records.
+                "unserved_zones": [
+                    {"zone": zone, "view": view or None}
+                    for zone, view in sorted(
+                        {
+                            (h.zone, h.view or "")
+                            for h in self.driver.held_back
+                            if not h.unsigned
+                        }
+                    )
+                ],
+            }
+        )
 
     def request_rerender(self) -> None:
         """Apply the next bundle in full though nothing in it changed (#6011):
@@ -1378,6 +1422,8 @@ class SyncLoop:
                     self._cache_etag = None
                 self._confirm_live_bundle()
             self._retry_released_zones()
+            # A zone named held back or released since the apply.
+            self._note_running()
             return
         if resp.status_code in (401, 404):
             # 401 = token expired/invalid. 404 = the server row was deleted
@@ -1452,6 +1498,18 @@ class SyncLoop:
             self._current_etag = None
             return
 
+        # #4041 — a bundle may name its block list entries instead of carrying
+        # them: fill them in before anything reads, caches or applies it. One
+        # whose entries cannot be had is not saved, applied or reported as
+        # running; the daemon keeps what it serves and the next poll tries
+        # again. (A head-only reply, #5025, has no body.)
+        named: set[str] = set()
+        if not head_only:
+            attached = self._attach_blocklists(bundle)
+            if attached is None:
+                return
+            named = attached
+
         # #882 — the quarantine names ONE bundle. If the control plane is no
         # longer serving it, the operator has saved something else and the
         # record is moot: drop it now rather than let ``retry_due`` keep
@@ -1469,6 +1527,7 @@ class SyncLoop:
         # saved again (#5025): ``current.json`` is that body.
         if not head_only:
             save_config(self.cfg.state_dir, bundle, etag)
+            blocklist_stream.prune(self.cfg.state_dir, named)
 
         # #170 Wave C1 — fleet-upgrade / reboot / SNMP / NTP trigger
         # writes moved to the supervisor's heartbeat loop. The
@@ -1520,6 +1579,7 @@ class SyncLoop:
                         self._boot_hold_fallback(failed_etag=etag)
                 self._current_etag = etag
                 self._return_unapplied_ops(bundle, "the structural apply failed")
+                self._note_running()
                 return
             self._current_structural_etag = self._applied_fingerprint(bundle)
             self._cache_etag = None
@@ -1560,6 +1620,7 @@ class SyncLoop:
         # Either applied just above or structurally what was already live.
         self._live_etag = etag
         self._confirm_live_bundle()
+        self._note_running()
 
         # Drain pending record ops via RFC 2136 (no daemon reload)
         dnssec_states: list[dict[str, Any]] = []
@@ -1879,6 +1940,34 @@ class SyncLoop:
             log.info("sync_refused_zone_released", zones=list(released)[:10])
             self._current_etag = None
             self._current_structural_etag = None
+
+    def _attach_blocklists(self, bundle: dict[str, Any]) -> set[str] | None:
+        """``blocklist_stream.attach``; None when the entries could not be had."""
+        try:
+            named = blocklist_stream.attach(bundle, self.cfg.state_dir, self._client)
+        except (
+            blocklist_stream.BlocklistUnavailable,
+            httpx.HTTPError,
+            OSError,
+            ValueError,
+        ) as e:
+            log.warning("sync_blocklist_entries_unavailable", error=str(e))
+            self._return_unapplied_ops(bundle, "the block lists it goes with could not be fetched")
+            self._blocklist_failures += 1
+            if self._blocklist_failures >= BLOCKLIST_FAILURES_REPORTED:
+                self.heartbeat.daemon_status = {
+                    **self.heartbeat.daemon_status,
+                    "status": "degraded",
+                    "reason": f"blocklist_fetch_failed: {truncate_error(str(e))}",
+                }
+            self._boot_hold_fallback()
+            self._stop.wait(BLOCKLIST_RETRY_SECONDS)
+            return None
+        self._blocklist_failures = 0
+        reason = str(self.heartbeat.daemon_status.get("reason") or "")
+        if reason.startswith("blocklist_fetch_failed"):
+            self.heartbeat.daemon_status = {"status": "ok"}
+        return named
 
     def _applied_fingerprint(self, bundle: dict[str, Any]) -> str | None:
         """The structural etag to record for a bundle the driver just applied.

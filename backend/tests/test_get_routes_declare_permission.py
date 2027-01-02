@@ -48,6 +48,7 @@ NO_PERMISSION_DEPENDENCY: dict[str, str] = {
     "/health/ready": "readiness probe",
     "/health/startup": "startup probe",
     # ── authenticated by something other than a user session ────────────
+    "/api/v1/dns/agents/blocklist/{digest}": _AGENT,
     "/api/v1/dns/agents/config": _AGENT,
     "/api/v1/dns/agents/record-ops": _AGENT,
     "/api/v1/dhcp/agents/config": _AGENT,
@@ -201,6 +202,7 @@ def test_dns_dhcp_and_capture_reads_are_all_gated() -> None:
     prefixes = ("/api/v1/dns", "/api/v1/dhcp", "/api/v1/pcap", "/api/v1/nmap", "/api/v1/metrics")
     ungated = {p for p in _ungated_get_paths() if p.startswith(prefixes)}
     allowed = {
+        "/api/v1/dns/agents/blocklist/{digest}",
         "/api/v1/dns/agents/config",
         "/api/v1/dns/agents/record-ops",
         "/api/v1/dhcp/agents/config",

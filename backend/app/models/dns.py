@@ -25,7 +25,7 @@ from sqlalchemy import (
     func,
 )
 from sqlalchemy import text as sa_text
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from app.models.base import Base, SoftDeleteMixin, TimestampMixin, UUIDPrimaryKeyMixin
@@ -424,6 +424,14 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Boolean, nullable=False, default=False, server_default="false"
     )
 
+    # #4041 — this server's agent fetches block list entries apart from the
+    # config bundle (``GET /dns/agents/blocklist/{sha256}``): it sent
+    # ``blocklist-stream`` in ``X-Spatium-Agent-Features``. False for an agent
+    # of an older release, whose bundle carries the entries.
+    agent_reads_blocklist_stream: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+
     # ── #882 last config-apply verdict ────────────────────────────────────
     #
     # Reported by the agent on every heartbeat. Distinct from ``status`` /
@@ -509,6 +517,10 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         index=True,
     )
     last_config_etag: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # #7660 — the bundle the agent says it RUNS (the column above is what was
+    # sent). NULL: the agent does not say; "": it does, and runs no bundle that
+    # can be named. See ``services/dns/config_confirm.py``.
+    running_config_etag: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
     # ── #2044 which agent PROCESS owns this server identity ──
     #
@@ -827,6 +839,9 @@ class DNSRecordOp(UUIDPrimaryKeyMixin, Base):
     op: Mapped[str] = mapped_column(String(20), nullable=False)  # create | update | delete
     record: Mapped[dict] = mapped_column(JSONB, nullable=False)
     target_serial: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # pending | in_flight | rendered | applied | failed | superseded.
+    # ``rendered`` (#7660): in a split-horizon bundle the agent has not said it
+    # runs yet.
     state: Mapped[str] = mapped_column(String(20), nullable=False, default="pending", index=True)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -962,6 +977,15 @@ class DNSAgentBundle(UUIDPrimaryKeyMixin, Base):
     packed_blocklists: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="false"
     )
+    # #4041 — the body names its block list entries by SHA-256 instead of
+    # carrying them, for an agent that fetches them apart; only such an agent
+    # is served it.
+    blocklist_stream: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    # #4041 — the ``dns_blocklist_render`` rows this bundle points at: they are
+    # kept as long as it is.
+    blocklist_keys: Mapped[list[str] | None] = mapped_column(ARRAY(String(64)), nullable=True)
     built_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -2244,11 +2268,36 @@ DNSKEY_STATES: frozenset[str] = frozenset(
 )
 
 
+class DNSBlockListRender(Base):
+    """One response-policy zone's entries as a bundle carries them (#4041),
+    stored once for every server and render that reads the same content
+    (``services.dns.blocklist_stream``). A cache: a missing row is built again.
+    """
+
+    __tablename__ = "dns_blocklist_render"
+
+    # SHA-256 of everything the render read (``blocklist_stream.render_key``).
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    # False: the lists hold no entry, and the zone is left out of the bundle.
+    present: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    exceptions: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    # SHA-256 of the ``entries`` array as it is sent; what an agent asks for.
+    digest: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    rpz_sha256: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # The array as the body serialises it and as the ETag hashes it, gzipped.
+    wire_gz: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, deferred=True)
+    canon_gz: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, deferred=True)
+    built_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class DNSBlockListRevision(Base):
     """A value that changes with every write to a block list entry or exception.
 
     The DNS memory estimate keeps its entry counts under it (#7245), so a
-    minute in which no list changed reads no entry. Only the database writes
+    minute in which no list changed reads no entry, and the stored renders of
+    the entries are keyed on it (#4041). Only the database writes
     it, through the triggers below: an ORM flush, raw SQL, ``COPY``, a
     cascade and a ``TRUNCATE`` all move it, so no writer can forget to. The
     rows carry no meaning beyond the set of them being new after each commit.

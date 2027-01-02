@@ -279,6 +279,9 @@ SECTIONS: tuple[Section, ...] = (
             # #7245 — moves on every entry / exception write; travels with
             # the entries it vouches for.
             "dns_blocklist_revision",
+            # #4041 — the rendered entries stored bundles point at; a cache,
+            # keyed on the revision above, so it travels with it.
+            "dns_blocklist_render",
             "dns_pool",
             "dns_pool_member",
             "dns_tsig_key",

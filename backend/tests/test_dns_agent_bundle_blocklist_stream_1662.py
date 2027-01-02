@@ -28,13 +28,14 @@ import uuid
 from typing import Any
 
 import pytest
-from sqlalchemy import insert, text
+from sqlalchemy import delete, insert, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import (
     DNSBlockList,
     DNSBlockListEntry,
     DNSBlockListException,
+    DNSBlockListRender,
     DNSServer,
     DNSServerGroup,
     DNSView,
@@ -570,6 +571,8 @@ async def test_a_failure_mid_stream_stores_nothing_and_closes_the_cursor(
         text("UPDATE dns_server SET bundle_dirty_seq = bundle_dirty_seq + 1 WHERE id = :id"),
         {"id": server_id},
     )
+    # #4041 — with the stored render gone, the next one reads the entries again.
+    await db_session.execute(delete(DNSBlockListRender))
     await db_session.commit()
 
     real = agent_config.stream_entries

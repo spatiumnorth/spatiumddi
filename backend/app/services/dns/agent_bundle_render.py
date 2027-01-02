@@ -70,7 +70,8 @@ async def render_and_store(
     does; the api fallback commits with its ``last_config_etag`` write).
     Under split-horizon the queued ops the render folded in are retired
     here too — only those committed before the render read, so an op that
-    landed mid-render is never retired unseen.
+    landed mid-render is never retired unseen. For an agent that reports what
+    it runs they stay ``rendered`` until it does (#7660).
     """
     started = time.monotonic()
     await db.refresh(server)
@@ -101,6 +102,8 @@ async def render_and_store(
         render_ms=render_ms,
         rendered_by=rendered_by,
         packed_blocklists=rendered.packed_blocklists,
+        stream_shape=rendered.blocklist_stream,
+        blocklist_keys=rendered.blocklist_keys,
     )
     return RenderOutcome(
         bundle=row,
