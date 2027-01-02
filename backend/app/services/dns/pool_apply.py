@@ -19,6 +19,7 @@ record CRUD endpoints reject operator edits.
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 import structlog
@@ -40,6 +41,8 @@ logger = structlog.get_logger(__name__)
 # check runs every tick and must not fill the log with the same refusal.
 _SKIP_AUDIT_ACTION = "dns.pool.render_skipped"
 _SKIP_AUDIT_WINDOW = timedelta(hours=24)
+# Members one such row names before it counts the rest.
+_SKIP_AUDIT_MEMBERS = 20
 
 
 _FAMILY_BY_TYPE = {"A": 4, "AAAA": 6}
@@ -101,11 +104,17 @@ async def _note_render_skipped(
     status_code: int,
     why: str,
     *,
-    member: DNSPoolMember | None = None,
+    members: Sequence[DNSPoolMember] = (),
 ) -> None:
-    """Log and audit what ``pool`` does not serve: ``member``'s record, or
-    with none every record."""
-    what = "no record" if member is None else f"no record for member {member.address}"
+    """Log and audit what ``pool`` does not serve: the records of ``members``,
+    or with none every record. One call per pass: a pool gets one audit row in
+    ``_SKIP_AUDIT_WINDOW``, so that row has to name them all."""
+    what = "no record"
+    if members:
+        named = ", ".join(str(m.address) for m in members[:_SKIP_AUDIT_MEMBERS])
+        if (more := len(members) - _SKIP_AUDIT_MEMBERS) > 0:
+            named += f" and {more} more"
+        what += f" for member{'s' if len(members) > 1 else ''} {named}"
     logger.warning(
         "dns_pool_render_skipped",
         pool=pool.name,
@@ -208,6 +217,8 @@ async def apply_pool_state(
             )
             deleted += 1
 
+    past_limit: list[DNSPoolMember] = []
+    past_limit_why = ""
     for member in pool.members:
         # Deliberately fail-open on an OLD verdict (#2312): ``last_check_at`` is not
         # consulted here, so a stopped health checker keeps the last-known set
@@ -240,7 +251,8 @@ async def apply_pool_state(
                 exclude_id=rec.id if rec is not None else None,
             )
             if over is not None:
-                await _note_render_skipped(db, pool, zone, 422, over, member=member)
+                past_limit.append(member)
+                past_limit_why = past_limit_why or over
                 should_render = False
 
         if should_render and rec is None:
@@ -288,6 +300,9 @@ async def apply_pool_state(
             ttl_changed = member
         else:
             skipped += 1
+
+    if past_limit:
+        await _note_render_skipped(db, pool, zone, 422, past_limit_why, members=past_limit)
 
     if ttl_changed is not None:
         # A TTL change is a property of the RRset, not of one member, so it

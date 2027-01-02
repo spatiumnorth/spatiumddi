@@ -40,11 +40,7 @@ from app.services.dns.live_zone_check import LiveZoneCheck
 from app.services.dns.named_conf_validation import split_zone_forwarders
 from app.services.dns.new_object_defaults import load_dns_defaults
 from app.services.dns.powerdns_alias import group_can_resolve_alias
-from app.services.dns.record_limits import (
-    BIND_DEFAULT_MAX_RECORDS_PER_TYPE,
-    effective_max_records_per_type,
-    group_applies_zone_options,
-)
+from app.services.dns.record_limits import BIND_DEFAULT_MAX_RECORDS_PER_TYPE
 from app.services.dns.record_ops import (
     enqueue_record_ops_bulk,
     note_zones_seen_at_provider,
@@ -210,7 +206,7 @@ async def annotate_overwrites(db: AsyncSession, preview: ImportPreview) -> None:
             zone,
             parsed,
             preview.source,
-            refused_records=await _refused_in_zone(db, zone, parsed),
+            refused_records=_refused_in_zone(zone, parsed),
         )
         conflict.overwrite = plan.summary
 
@@ -303,13 +299,13 @@ def refused_records(
     return out
 
 
-async def _refused_in_zone(db: AsyncSession, zone: DNSZone, parsed: ImportedZone) -> dict[int, str]:
-    """:func:`refused_records` under the settings of a zone that is here."""
-    applies = await group_applies_zone_options(db, zone.group_id)
+def _refused_in_zone(zone: DNSZone, parsed: ImportedZone) -> dict[int, str]:
+    """:func:`refused_records` under the settings of a zone that is here. Its
+    record limit is not among them: what counts is what the zone holds after the
+    overwrite, which :func:`plan_overwrite` works out."""
     return refused_records(
         parsed,
         zone.name,
-        record_limit=effective_max_records_per_type(zone) if applies else 0,
         any_host_name=zone.check_names in ("warn", "ignore"),
     )
 
@@ -710,7 +706,7 @@ async def _overwrite_zone_at(
     the same plan changes nothing."""
     parsed = _settled(parsed)
     plan = await plan_overwrite(
-        db, zone, parsed, source, refused_records=await _refused_in_zone(db, zone, parsed)
+        db, zone, parsed, source, refused_records=_refused_in_zone(zone, parsed)
     )
     summary = plan.summary
     if summary.refusal is not None:

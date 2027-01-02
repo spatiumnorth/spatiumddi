@@ -435,7 +435,7 @@ async def test_a_pool_renders_only_up_to_the_limit_and_follows_check_names(
     )
     db_session.add(pool)
     await db_session.flush()
-    for i in (1, 2, 3):
+    for i in (1, 2, 3, 4):
         db_session.add(
             DNSPoolMember(
                 pool_id=pool.id, address=f"192.0.2.{i}", enabled=True, last_check_state="healthy"
@@ -452,4 +452,12 @@ async def test_a_pool_renders_only_up_to_the_limit_and_follows_check_names(
             select(AuditLog.error_detail).where(AuditLog.action == "dns.pool.render_skipped")
         )
     ).scalar_one()
-    assert "renders no record for member 192.0.2." in skipped
+    # One row a day per pool, so it names every member that is left out.
+    served = set(
+        (await db_session.execute(select(DNSRecord.value).where(DNSRecord.zone_id == zone.id)))
+        .scalars()
+        .all()
+    )
+    out = [m.address for m in pool.members if m.address not in served]
+    assert len(out) == 2
+    assert f"renders no record for members {', '.join(out)}: " in skipped

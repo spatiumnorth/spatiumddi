@@ -21,6 +21,7 @@ from app.models.dns import (
     DNSRecordOp,
     DNSServer,
     DNSServerGroup,
+    DNSView,
     DNSZone,
 )
 from app.models.ipam import IPBlock, IPSpace, Subnet
@@ -304,3 +305,78 @@ async def test_overwrite_follows_the_zones_own_names_rule_and_record_limit(
     records = await _records(db_session, zone_id)
     assert sorted(v for n, _t, v in records if n == "rr") == ["192.0.2.1", "192.0.2.2"]
     assert ("bad_name", "A", "192.0.2.9") in records
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("held", "file", "after"),
+    [
+        # What is here and in the file stays, and fills the limit first.
+        ((212, 213), (211, 212, 213), [212, 213]),
+        ((213,), (211, 212, 213), [211, 213]),
+        # What leaves makes room.
+        ((213, 214), (211, 212), [211, 212]),
+        # Nothing is taken away to get under it.
+        ((211, 212, 213), (211, 212, 213, 214), [211, 212, 213]),
+    ],
+)
+async def test_overwrite_counts_what_the_zone_keeps_toward_its_record_limit(
+    db_session: AsyncSession,
+    client: AsyncClient,
+    held: tuple[int, ...],
+    file: tuple[int, ...],
+    after: list[int],
+) -> None:
+    """Counted in the file's order alone, .213 was the one left out: it was here
+    and stayed, .211 came beside it, and BIND refused the zone."""
+
+    def rr(numbers: tuple[int, ...]) -> list[str]:
+        return [f"rr IN A 192.0.2.{n}" for n in numbers]
+
+    headers, group, zone_id = await _seed(db_session, client, *rr(held))
+    zone = await db_session.get(DNSZone, zone_id)
+    assert zone is not None
+    zone.max_records_per_type = 2
+    await db_session.commit()
+    plan = await _preview(client, headers, group, _zone_file(*rr(file)))
+    notes = plan["conflicts"][0]["overwrite"]["notes"]
+    result = await _commit(client, headers, group, plan, "overwrite")
+    assert result["action_taken"] == "overwrote", result
+    records = await _records(db_session, zone_id)
+    assert sorted(v for n, _t, v in records if n == "rr") == [f"192.0.2.{n}" for n in after]
+    left_out = sorted(set(file) - set(after))
+    limited = [n.split(":")[0] for n in notes if "more than 2 records" in n]
+    assert limited == [f"rr A 192.0.2.{n}" for n in left_out], notes
+
+
+@pytest.mark.asyncio
+async def test_overwrite_counts_a_record_of_one_view_toward_the_limit(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """An imported record is served in every view, beside the view's own."""
+    headers, group, zone_id = await _seed(db_session, client, "www IN A 192.0.2.80")
+    zone = await db_session.get(DNSZone, zone_id)
+    assert zone is not None
+    zone.max_records_per_type = 2
+    view = DNSView(group_id=group, name="inside", match_clients=["any"])
+    db_session.add(view)
+    await db_session.flush()
+    db_session.add(
+        DNSRecord(
+            zone_id=zone_id,
+            view_id=view.id,
+            name="rr",
+            fqdn="rr.corp.example.",
+            record_type="A",
+            value="192.0.2.99",
+            pool_member_id=None,
+            tags={},
+            auto_generated=True,
+        )
+    )
+    await db_session.commit()
+    rr = [f"rr IN A 192.0.2.{n}" for n in (99, 1, 2)]
+    plan = await _preview(client, headers, group, _zone_file("www IN A 192.0.2.80", *rr))
+    await _commit(client, headers, group, plan, "overwrite")
+    records = await _records(db_session, zone_id)
+    assert len([1 for n, _t, _v in records if n == "rr"]) == 2
