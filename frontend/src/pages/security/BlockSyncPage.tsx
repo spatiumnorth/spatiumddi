@@ -110,6 +110,11 @@ export function BlockSyncPage() {
     return m;
   }, [targets]);
 
+  // Where a lift leaves the value: the device had it before the block (#6991).
+  const olderOn = (liftTarget?.pushes ?? [])
+    .filter((p) => p.there_before)
+    .map((p) => targetNames.get(p.target_id) ?? p.target_kind);
+
   function invalidateAll() {
     qc.invalidateQueries({ queryKey: ["block-sync"] });
   }
@@ -529,6 +534,13 @@ export function BlockSyncPage() {
             <span className="font-mono">{liftTarget?.value}</span>? This
             disables it and pushes the removal to every target it landed on. The
             row is kept (disabled) as audit history.
+            {olderOn.length > 0 && (
+              <>
+                {" "}
+                It stays blocked on {olderOn.join(", ")}, where it was blocked
+                before this block was made.
+              </>
+            )}
           </>
         }
         tone="destructive"

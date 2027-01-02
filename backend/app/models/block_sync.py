@@ -41,7 +41,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy import text as sa_text
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
@@ -154,6 +154,18 @@ class NetworkBlockPush(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     last_pushed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Where the value was put on the device, and so where a lift takes it out: the
+    # alias, the tag or the site, or ``<network>/<client>`` for Meraki (#6990).
+    # The setting on the target can be another one by then. NULL = not known: a
+    # Meraki row from before this column, or a push the device never took. Empty =
+    # nowhere: the value was on the device before the block, so a lift leaves it
+    # (#6991, OPNsense and PAN-OS).
+    places: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+
+    @property
+    def there_before(self) -> bool:
+        """The value was on the device before the block, so a lift leaves it."""
+        return self.push_status == "pushed" and self.places == []
 
 
 __all__ = [

@@ -23080,6 +23080,8 @@ export interface BlockPushOut {
   push_status: BlockPushStatus;
   last_pushed_at: string | null;
   last_error: string | null;
+  /** The device had the value before this block, so a lift leaves it there. */
+  there_before: boolean;
 }
 
 export interface NetworkBlock {
