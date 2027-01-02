@@ -8681,7 +8681,8 @@ async def update_zone(
                     f"zone {zone.name!r} holds {held} record(s){in_trash}, and a zone's name "
                     "cannot be changed while it does: each record's name, the name IPAM keeps "
                     "on its addresses and the PTR values it published would stay on the old "
-                    "name. Create a zone under the new name and move the records, or delete "
+                    "name. Create a zone under the new name and move the records (Export "
+                    "CSV here, then Import CSV there with the id column cleared), or delete "
                     "them first (and purge them from the Trash)."
                 ),
             )
@@ -8736,14 +8737,18 @@ async def update_zone(
                     f"cannot be changed to {new_type} while it does: a {new_type} zone is "
                     "not one SpatiumDDI serves records from, so they would be stored and "
                     "listed but served by nobody. Delete them first (and purge them from "
-                    "the Trash), or create the zone under the new type and move the records."
+                    "the Trash), or delete the zone and create it again under the new type; "
+                    "the old zone stays in the Trash with its records until it is purged."
                 ),
             )
         if new_type == "primary" and old_type in {"secondary", "stub"} and held == trashed:
             how = (
                 "Pull them first with Sync with server, then change the type."
                 if old_type == "secondary"
-                else "Add its records first, then change the type."
+                else (
+                    "Delete the zone and create it again as a primary zone; the old one "
+                    "stays in the Trash until it is purged."
+                )
             )
             raise HTTPException(
                 status_code=409,

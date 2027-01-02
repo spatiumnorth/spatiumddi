@@ -206,7 +206,8 @@ The spelling is checked on the other ways in as well (#1347):
   one into it, is refused (422) when the group's servers would then drop
   a raw option already stored on one of its scopes: a Windows server
   joining a group whose scopes hold `code:43`, say. The refusal names the
-  scopes and keys, so they can be re-keyed or removed first.
+  scopes and keys. Note their values and remove them, add the server,
+  then set them again in the spelling the group now takes.
 - **The importer.** Options arrive in the source server's spelling (the
   Windows importer keeps an unmapped option as `opt-NN`). They are re-keyed
   to the target group's spelling on commit, and any no server in the group
@@ -2779,7 +2780,7 @@ There is no config push: Windows DHCP has no whole-config entry point. Scopes (w
 
 Everything above treats Windows as a supported *backend*. When the goal is to stop using it, the guided **Windows cutover** surface (feature module `migration.cutover`, ships **disabled**, `/api/v1/migration/cutover`, superadmin) drives the switch per scope: parity against the live server (lease time, pools, reservations, options), the lease handover, the switch itself, and a decommission checklist.
 
-Two things matter here. The **lease handover** exists because the DHCP importer (§8) deliberately skips live leases — so a naive switch hands clients to a Kea with an empty lease database, and the first renewal offers a fresh pool address to a client still using the one Windows gave it. The handover promotes each live Windows lease to a reservation (stamped `import_source="windows_cutover"`) so a renewing client keeps the address it already holds. And the **switch is ordered**: the Windows scope is deactivated *before* the managed scope is activated, so the two never answer the same subnet at once; if the managed side then fails to come up, the Windows scope is re-activated. Rollback reverses it, with the recovery-time expectation stated as the scope's lease time. See [MIGRATION.md](MIGRATION.md#windows--spatiumddi-cutover-756).
+Two things matter here. The **lease handover** exists because the DHCP importer (§8) deliberately skips live leases — so a naive switch hands clients to a Kea with an empty lease database, and the first renewal offers a fresh pool address to a client still using the one Windows gave it. The handover promotes each live Windows lease to a reservation (stamped `import_source="windows_cutover"`) so a renewing client keeps the address it already holds. And the **switch is ordered**: the Windows scope is deactivated *before* the managed scope is activated, so the two never answer the same subnet at once; if the managed side then fails to come up, the Windows scope is re-activated. A Windows DHCP server or a FortiGate as the managed side has no agent: the handover, the switch and the way back write the scope to it, and the old server is activated again only once that one reads switched off. Rollback reverses it, with the recovery-time expectation stated as the scope's lease time. See [MIGRATION.md](MIGRATION.md#windows--spatiumddi-cutover-756).
 
 ### 15.8 Two or more Windows servers in one group (issue #1110)
 

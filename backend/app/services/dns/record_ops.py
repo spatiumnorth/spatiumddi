@@ -3251,8 +3251,13 @@ async def purge_trashed_address_records(
                 DNSRecord.ip_alias.is_(False),
                 DNSRecord.record_type.in_(["A", "AAAA", "PTR"]),
             ]
-        for keep in keep_batch_ids:
-            conditions.append(DNSRecord.deletion_batch_id.is_distinct_from(keep))
+        if keep_batch_ids:
+            conditions.append(
+                or_(
+                    DNSRecord.deletion_batch_id.is_(None),
+                    DNSRecord.deletion_batch_id.not_in(list(keep_batch_ids)),
+                )
+            )
         if keep_record_deletes:
             batch_zone = aliased(DNSZone)
             batch_subnet = aliased(Subnet)

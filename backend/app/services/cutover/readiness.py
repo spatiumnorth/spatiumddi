@@ -52,6 +52,7 @@ from app.services.cutover.canonical import (
     BLOCKER_PARITY_DIFFERENCES,
     BLOCKER_PARITY_NOT_VERIFIED,
     BLOCKER_POOL_CLASS_UNAVAILABLE,
+    BLOCKER_SOURCE_IN_TARGET_GROUP,
     BLOCKER_SOURCE_SCOPE_INACTIVE,
     BLOCKER_SOURCE_SCOPE_MISSING,
     BLOCKER_SOURCE_ZONE_MISSING,
@@ -465,6 +466,21 @@ async def evaluate_dhcp_item(
                 "block",
                 "The target DHCP server group has no servers, so nothing would hand out "
                 "addresses after the switch. Add a server to the group first.",
+            )
+        )
+    source = (
+        await db.get(DHCPServer, plan.source_dhcp_server_id) if plan.source_dhcp_server_id else None
+    )
+    if not cut_over and source is not None and source.server_group_id == scope.group_id:
+        # #7574: the switch writes the scope to the group's Windows servers, and
+        # so does every later Edit Scope, which would switch the old one on again.
+        blockers.append(
+            Blocker(
+                BLOCKER_SOURCE_IN_TARGET_GROUP,
+                "block",
+                f"The Windows server {source.name} that serves the scope now is itself a member "
+                "of the target DHCP server group, so writing the scope to the group would "
+                "switch it on there again. Use a target group without that server.",
             )
         )
 

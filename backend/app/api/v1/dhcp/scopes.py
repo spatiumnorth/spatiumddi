@@ -1159,8 +1159,10 @@ async def update_scope(
         ),
         new_value=body.model_dump(mode="json", exclude_none=True),
     )
-    await db.commit()
+    # #6340 — read back before the commit: it frees the row for a delete.
+    await db.flush()
     await db.refresh(scope)
+    await db.commit()
     resp = _scope_to_response(scope)
     resp.warnings = notes
     return resp

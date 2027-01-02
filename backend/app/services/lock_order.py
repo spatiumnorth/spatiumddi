@@ -130,9 +130,14 @@ within ``IPAM_SPACE_LOCK_TIMEOUT`` answers 423. After the tree gate comes
 the subnet's **allocation gate** (:func:`lock_subnet_allocation`): a request
 that creates, edits or deletes addresses takes it shared
 (:func:`share_address_write`), and "Next available" and the bulk allocate take
-it exclusively. Those two hold the subnet row ``FOR UPDATE``, and a delete
-holds the audit-chain lock and then recounts that row: without the gate each
-could wait on the other (#6448).
+it exclusively. "Next available" holds the subnet row ``FOR UPDATE``, and a
+delete holds the audit-chain lock and then recounts that row: without the gate
+each could wait on the other (#6448). The bulk allocate holds the row
+``FOR KEY SHARE`` only (#6334): it writes its audit rows last, and writers that
+take no gate (a lease mirror, a reservation) recount the subnet under the
+audit-chain lock while it is still working. A subnet edit, and the resize,
+split, merge, block move and deletes after their own locks, take the gate
+exclusively too, before their first row lock.
 
 A server group's **names lock** (#7485, :func:`lock_dns_group_names`) keeps
 apart the two halves of "DNS objects cite an ACL or a TSIG key by name": a
@@ -164,6 +169,12 @@ a ``FOR KEY SHARE`` does not block. A DHCP server-group delete needs none
 either: it refuses a group that still has servers, so no agent can post a
 batch for its scopes. Any new delete that takes scope rows ``FOR UPDATE`` must
 take their gates exclusive before its first row lock.
+
+A create or edit of a pool (#7483, :func:`lock_scope_for_pool_write`) takes
+the tree gate shared and then its scope row ``FOR NO KEY UPDATE``, before its
+range and overlap checks, and no scope gate and no lease or address row after
+it. A restructure waits at the tree gate; a second pool write, an import's
+Overwrite and a scope delete wait at the row.
 
 A reservation's row (``dhcp_static_assignment``) comes after its address rows
 and before the zones: an edit takes the addresses, then the reservation, before
@@ -780,6 +791,51 @@ async def lock_scope_gates(db: AsyncSession, scope_ids: Iterable[Any], *, exclus
     fn = "pg_advisory_xact_lock" if exclusive else "pg_advisory_xact_lock_shared"
     for key in sorted({_scope_gate_key(s) for s in scope_ids if s is not None}):
         await db.execute(text(f"SELECT {fn}(:ns, :key)"), {"ns": SCOPE_GATE_NS, "key": key})
+
+
+_SCOPE_BUSY = (
+    "Another change to this DHCP scope (a pool save, or an import) is still running. "
+    "Try again shortly."
+)
+
+
+async def lock_scope_for_pool_write(db: AsyncSession, scope_id: uuid.UUID) -> bool:
+    """For a request that creates or edits a pool of ``scope_id`` (#7483),
+    before it reads anything it checks the range against: the tree gate of the
+    scope's space, shared, then the scope's row, ``FOR NO KEY UPDATE``, both to
+    the end of the transaction. False when there is no live scope.
+
+    The tree gate keeps a split, resize or merge out, and the row lock a second
+    pool write (and an import's Overwrite), so the range and overlap checks see
+    what they committed. Read the scope, subnet and pools after it. A lease
+    batch and a reservation hold the row ``FOR KEY SHARE`` and are not held up.
+    423 when either is not free within ``IPAM_SPACE_LOCK_TIMEOUT``."""
+    from app.models.dhcp import DHCPScope  # noqa: PLC0415
+    from app.models.ipam import Subnet  # noqa: PLC0415
+
+    # Columns only: nothing read before the locks stays in the session.
+    space = (
+        select(Subnet.space_id)
+        .join(DHCPScope, DHCPScope.subnet_id == Subnet.id)
+        .where(DHCPScope.id == scope_id, DHCPScope.deleted_at.is_(None))
+    )
+    space_id = await db.scalar(space)
+    if space_id is None:
+        return False
+    await share_ipam_tree(db, [space_id])
+    row = (
+        select(DHCPScope.id)
+        .where(DHCPScope.id == scope_id, DHCPScope.deleted_at.is_(None))
+        .with_for_update(key_share=True)
+    )
+    async with _bounded_lock_wait(db, _SCOPE_BUSY):
+        if await db.scalar(row) is None:
+            return False
+    if await db.scalar(space) != space_id:
+        raise HTTPException(
+            status_code=409, detail="It was moved to another IP space meanwhile; try again."
+        )
+    return True
 
 
 #: Advisory-lock namespace of a new lease mirror's insert claim (#3789), "DMIR".

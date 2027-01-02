@@ -44,6 +44,7 @@ from app.models.ipam import Subnet
 from app.services.ipam.discovery import (
     DISCOVERY_LOCK_NS,
     SweepAborted,
+    enumerate_hosts,
     pack_ranges,
     reconcile_subnet,
     sweep_subnet,
@@ -80,6 +81,10 @@ async def _mark_unfinished(db: AsyncSession, subnet_id: uuid.UUID, reason: str) 
         )
         .execution_options(synchronize_session=False, include_deleted=True)
     )
+
+
+def _unsweepable_reason(network: str) -> str:
+    return "ipv6" if ":" in network else "too_large"
 
 
 async def _skip_do_not_probe(
@@ -237,11 +242,12 @@ async def _run_subnet_discovery_async(
                 return {"status": "skipped", "reason": why}
             await db.refresh(subnet)
             if sweep is None:
-                # IPv6 or larger than MAX_SWEEP_HOSTS — stamp the run so
-                # the dispatcher doesn't re-pick it every tick, but do no
-                # writes.
-                subnet.last_discovery_at = datetime.now(UTC)
-                subnet.discovery_unfinished_at = subnet.discovery_unfinished_reason = None
+                # IPv6 or larger than MAX_SWEEP_HOSTS. Nothing was swept, so
+                # there is no sweep time to show (earlier releases stamped one);
+                # the reason is what keeps the dispatcher off the subnet.
+                reason = _unsweepable_reason(str(subnet.network))
+                subnet.last_discovery_at = None
+                await _mark_unfinished(db, subnet_id, reason)
                 await db.commit()
                 logger.info(
                     "ipam.discovery.skipped_unsweepable",
@@ -376,6 +382,12 @@ async def _dispatch_due_async() -> int:
                     minutes=interval
                 )
                 if not due or queue.waiting(str(s.id)):
+                    continue
+                # Marked as never sweepable, and still so (#6384): a resize to
+                # a sweepable size brings it back.
+                if s.discovery_unfinished_reason in ("ipv6", "too_large") and (
+                    enumerate_hosts(str(s.network)) is None
+                ):
                     continue
                 # Don't even queue a suppressed subnet (#722). The task
                 # re-checks and would bail anyway; skipping here keeps a

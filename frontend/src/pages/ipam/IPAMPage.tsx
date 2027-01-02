@@ -3,6 +3,7 @@ import { putBack } from "@/lib/putBack";
 import { useSinglePress } from "@/hooks/useSinglePress";
 import { displayHost } from "@/lib/host-display";
 import { countNoun, pluralize } from "@/lib/count-noun";
+import { WORK_GOES_ON, workGoesOn } from "@/lib/long-write";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
 import {
@@ -5167,6 +5168,18 @@ function UnfinishedSweepNotice({
   everSwept: boolean;
 }) {
   const at = new Date(sweep.at).toLocaleString();
+  if (sweep.reason === "too_large" || sweep.reason === "ipv6") {
+    return (
+      <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+        This subnet is not swept:{" "}
+        {sweep.reason === "ipv6"
+          ? "IPv6 subnets cannot be swept"
+          : "it is larger than a /20"}
+        . Allocated but not seen cannot be relied on: it may list addresses that
+        nothing has looked at.
+      </p>
+    );
+  }
   if (sweep.reason === "running") {
     return (
       <p className="rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">
@@ -9478,6 +9491,8 @@ export function OrphansModal({
   const qc = useQueryClient();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [purgeError, setPurgeError] = useState<string | null>(null);
+  // #6334 — after a 504 the purge is still running: no second run.
+  const [stillRunning, setStillRunning] = useState(false);
   // Only the orphans — not the whole subnet (#1256).
   const {
     data: addrs,
@@ -9489,17 +9504,26 @@ export function OrphansModal({
   });
   const orphans = (addrs ?? []).filter((a) => a.status === "orphan");
 
+  const refreshLists = () => {
+    qc.invalidateQueries({ queryKey: ["addresses", subnetId] });
+    qc.invalidateQueries({ queryKey: ["dns-records"] });
+    qc.invalidateQueries({ queryKey: ["dns-group-records"] });
+    qc.invalidateQueries({ queryKey: ["dns-zones"] });
+    qc.invalidateQueries({ queryKey: ["subnets"] });
+    qc.invalidateQueries({ queryKey: ["blocks"] });
+  };
   const mut = useMutation({
     mutationFn: () => ipamApi.purgeOrphans(subnetId, Array.from(selected)),
     // A refused purge (404 subnet in Trash, 403, 502) says why, not nothing (#2992).
-    onError: (err) => setPurgeError(formatApiError(err, "Purge failed")),
+    onError: (err) => {
+      const running = workGoesOn(err, refreshLists);
+      setStillRunning(running);
+      setPurgeError(
+        running ? WORK_GOES_ON : formatApiError(err, "Purge failed"),
+      );
+    },
     onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["addresses", subnetId] });
-      qc.invalidateQueries({ queryKey: ["dns-records"] });
-      qc.invalidateQueries({ queryKey: ["dns-group-records"] });
-      qc.invalidateQueries({ queryKey: ["dns-zones"] });
-      qc.invalidateQueries({ queryKey: ["subnets"] });
-      qc.invalidateQueries({ queryKey: ["blocks"] });
+      refreshLists();
       onClose();
     },
   });
@@ -9600,7 +9624,7 @@ export function OrphansModal({
                 Cancel
               </button>
               <button
-                disabled={selected.size === 0 || mut.isPending}
+                disabled={selected.size === 0 || mut.isPending || stillRunning}
                 onClick={() => {
                   setPurgeError(null);
                   mut.mutate();
@@ -13247,6 +13271,25 @@ export function BulkEditAddressesModal({
     for (const k of Object.keys(t)) existingTagKeys.add(k);
   }
 
+  // #6334 — after a 504 the edit is still running: no second run.
+  const [stillRunning, setStillRunning] = useState(false);
+  const refreshLists = () => {
+    // Cross-subnet edit (no subnetId) → invalidate broadly so every
+    // affected subnet's list refetches.
+    qc.invalidateQueries({
+      queryKey: subnetId ? ["addresses", subnetId] : ["addresses"],
+    });
+    qc.invalidateQueries({ queryKey: ["dns-records"] });
+    qc.invalidateQueries({ queryKey: ["dns-group-records"] });
+    qc.invalidateQueries({ queryKey: ["dns-zones"] });
+    qc.invalidateQueries({ queryKey: ["subnets"] });
+    qc.invalidateQueries({ queryKey: ["blocks"] });
+    qc.invalidateQueries({ queryKey: ["ip-aliases"] });
+    // The global search counts reservations from its rows (#7396).
+    qc.invalidateQueries({ queryKey: ["ip-search"] });
+    if (subnetId)
+      qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
+  };
   const mutation = useMutation({
     mutationFn: () => {
       assertBoxesComplete();
@@ -13317,21 +13360,7 @@ export function BulkEditAddressesModal({
     },
     onSuccess: (res) => {
       if (res === null) return;
-      // Cross-subnet edit (no subnetId) → invalidate broadly so every
-      // affected subnet's list refetches.
-      qc.invalidateQueries({
-        queryKey: subnetId ? ["addresses", subnetId] : ["addresses"],
-      });
-      qc.invalidateQueries({ queryKey: ["dns-records"] });
-      qc.invalidateQueries({ queryKey: ["dns-group-records"] });
-      qc.invalidateQueries({ queryKey: ["dns-zones"] });
-      qc.invalidateQueries({ queryKey: ["subnets"] });
-      qc.invalidateQueries({ queryKey: ["blocks"] });
-      qc.invalidateQueries({ queryKey: ["ip-aliases"] });
-      // The global search counts reservations from its rows (#7396).
-      qc.invalidateQueries({ queryKey: ["ip-search"] });
-      if (subnetId)
-        qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
+      refreshLists();
       const skippedReasons = [
         ...new Set(Object.values(res.skipped_reasons ?? {})),
       ];
@@ -13364,7 +13393,13 @@ export function BulkEditAddressesModal({
       }
     },
     onError: (err: unknown) => {
-      setError(formatApiError(err, "Failed to apply bulk edit"));
+      const running = workGoesOn(err, refreshLists);
+      setStillRunning(running);
+      setError(
+        running
+          ? WORK_GOES_ON
+          : formatApiError(err, "Failed to apply bulk edit"),
+      );
     },
   });
 
@@ -13672,7 +13707,9 @@ export function BulkEditAddressesModal({
               setError(null);
               mutation.mutate();
             }}
-            disabled={!hasChanges || zonesPending || mutation.isPending}
+            disabled={
+              !hasChanges || zonesPending || mutation.isPending || stillRunning
+            }
             title={
               zonesPending
                 ? "Waiting for the subnet's DNS zones to load"
@@ -13723,21 +13760,27 @@ export function BulkDeleteAddressesModal({
   // #6135 — the list above is capped, so the aliases are also totalled.
   const aliasTotal = chosen.reduce((n, a) => n + (a.alias_count ?? 0), 0);
 
+  // #6334 — after a 504 the delete is still running: no second run.
+  const [stillRunning, setStillRunning] = useState(false);
+  const refreshLists = () => {
+    qc.invalidateQueries({
+      queryKey: subnetId ? ["addresses", subnetId] : ["addresses"],
+    });
+    // Refresh subnet utilization (tree dot + space-table "Used IPs") the way
+    // the single-delete path does — bulk-delete was missing this (#509).
+    qc.invalidateQueries({ queryKey: ["subnets"] });
+    qc.invalidateQueries({ queryKey: ["blocks"] });
+    qc.invalidateQueries({ queryKey: ["dns-records"] });
+    qc.invalidateQueries({ queryKey: ["dns-group-records"] });
+    qc.invalidateQueries({ queryKey: ["dns-zones"] });
+    if (subnetId)
+      qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
+  };
+
   const mutation = useMutation({
     mutationFn: () => ipamApi.bulkDeleteAddresses({ ip_ids: ipIds, permanent }),
     onSuccess: (res) => {
-      qc.invalidateQueries({
-        queryKey: subnetId ? ["addresses", subnetId] : ["addresses"],
-      });
-      // Refresh subnet utilization (tree dot + space-table "Used IPs") the way
-      // the single-delete path does — bulk-delete was missing this (#509).
-      qc.invalidateQueries({ queryKey: ["subnets"] });
-      qc.invalidateQueries({ queryKey: ["blocks"] });
-      qc.invalidateQueries({ queryKey: ["dns-records"] });
-      qc.invalidateQueries({ queryKey: ["dns-group-records"] });
-      qc.invalidateQueries({ queryKey: ["dns-zones"] });
-      if (subnetId)
-        qc.invalidateQueries({ queryKey: ["subnet-aliases", subnetId] });
+      refreshLists();
       if (res.skipped.length > 0) {
         const reasons = Object.values(res.skipped_reasons ?? {});
         setError(
@@ -13751,7 +13794,11 @@ export function BulkDeleteAddressesModal({
       }
     },
     onError: (err: unknown) => {
-      setError(formatApiError(err, "Failed to delete"));
+      const running = workGoesOn(err, refreshLists);
+      setStillRunning(running);
+      setError(
+        running ? WORK_GOES_ON : formatApiError(err, "Failed to delete"),
+      );
     },
   });
 
@@ -13838,7 +13885,7 @@ export function BulkDeleteAddressesModal({
               setError(null);
               mutation.mutate();
             }}
-            disabled={mutation.isPending}
+            disabled={mutation.isPending || stillRunning}
             className={cn(
               "rounded-md px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50",
               permanent

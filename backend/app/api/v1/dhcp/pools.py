@@ -38,6 +38,7 @@ from app.services.dhcp.pool_occupancy import (
     compute_pool_occupancy_batch,
 )
 from app.services.dhcp.windows_writethrough import push_pool_change
+from app.services.lock_order import lock_scope_for_pool_write
 
 router = APIRouter(tags=["dhcp"], dependencies=[Depends(require_resource_permission("dhcp_pool"))])
 
@@ -459,7 +460,9 @@ async def list_pools(scope_id: uuid.UUID, db: DB, _: CurrentUser) -> list[PoolRe
 async def create_pool(
     scope_id: uuid.UUID, body: PoolCreate, db: DB, user: CurrentUser
 ) -> PoolResponse:
-    scope = await db.get(DHCPScope, scope_id)
+    # #7483 — held to commit, before the checks below read anything.
+    live = await lock_scope_for_pool_write(db, scope_id)
+    scope = await db.get(DHCPScope, scope_id) if live else None
     if scope is None:
         raise HTTPException(status_code=404, detail="Scope not found")
     if body.options_override:
@@ -541,6 +544,11 @@ async def create_pool(
 async def update_pool(
     pool_id: uuid.UUID, body: PoolUpdate, db: DB, user: CurrentUser
 ) -> PoolResponse:
+    # #7483 — lock the pool's scope first, then read the pool: the half of the
+    # range this edit does not send comes from what another edit committed.
+    scope_id = await db.scalar(select(DHCPPool.scope_id).where(DHCPPool.id == pool_id))
+    if scope_id is not None and not await lock_scope_for_pool_write(db, scope_id):
+        raise HTTPException(status_code=404, detail="Scope not found")
     pool = await db.get(DHCPPool, pool_id)
     if pool is None:
         raise HTTPException(status_code=404, detail="Pool not found")
@@ -649,8 +657,10 @@ async def update_pool(
         changed_fields=changed_keys(before, changes),
         new_value=body.model_dump(mode="json", exclude_unset=True),
     )
-    await db.commit()
+    # #6340 — read back before the commit: it frees the row for a delete.
+    await db.flush()
     await db.refresh(pool)
+    await db.commit()
     resp = PoolResponse.model_validate(pool, from_attributes=True)
     resp.warnings = notes
     # #4027 — same notice as create (#2445), when the edit moved the range or

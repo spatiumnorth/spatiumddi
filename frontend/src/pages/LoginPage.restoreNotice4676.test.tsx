@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  *
- * The "Restore applied" notice reaches the sign-in page the operator lands
+ * The restore notice reaches the sign-in page the operator lands
  * on (#4676). The 401 handler sets location.href = "/login", and before that
  * full load arrives the old page's protected-route redirect may mount a
  * LoginPage that is about to be thrown away. That mount must not eat the
@@ -70,6 +70,8 @@ describe("restore notice on the sign-in page (#4676)", () => {
     // The real /login load, and a reload of it.
     render(<LoginPage />);
     expect(screen.getByText(NOTICE)).toBeTruthy();
+    // No answer came, so it must not say that the restore went in (#7476).
+    expect(screen.queryByText(/applied/i)).toBeNull();
     cleanup();
     render(<LoginPage />);
     expect(screen.getByText(NOTICE)).toBeTruthy();
