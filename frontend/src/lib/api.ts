@@ -3616,6 +3616,9 @@ export interface BackupManifestPreviewResponse {
    *  Absent from a server older than #2949. */
   restorable?: boolean;
   restore_refusal?: string | null;
+  /** The database dump is encrypted too (#1362); the same passphrase that
+   *  opens secrets.enc opens it. */
+  archive_encrypted?: boolean;
   /** True for an Exclude-secrets archive: restoring it clears every local
    *  password, session and API token, so nobody can sign in afterwards
    *  (#5433). Absent from an older server; the manifest carries the same
@@ -3827,6 +3830,8 @@ export interface BackupTarget {
    * healthy.
    */
   write_only: boolean;
+  /** The database dump is encrypted as well as secrets.enc (#1362). */
+  encrypt_archive?: boolean;
   last_run_status: string;
   last_run_at: string | null;
   last_run_filename: string | null;
@@ -3861,6 +3866,7 @@ export interface BackupTargetCreate extends StepUpFields {
   retention_keep_last_n?: number | null;
   retention_keep_days?: number | null;
   write_only?: boolean;
+  encrypt_archive?: boolean;
 }
 
 export interface BackupTargetUpdate extends StepUpFields {
@@ -3874,6 +3880,7 @@ export interface BackupTargetUpdate extends StepUpFields {
   retention_keep_last_n?: number | null;
   retention_keep_days?: number | null;
   write_only?: boolean;
+  encrypt_archive?: boolean;
   drill_enabled?: boolean;
   drill_cron?: string | null;
 }

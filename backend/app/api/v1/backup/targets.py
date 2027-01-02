@@ -231,6 +231,9 @@ class BackupTargetCreate(BaseModel):
     retention_keep_last_n: int | None = Field(default=None, ge=1, le=10_000)
     retention_keep_days: int | None = Field(default=None, ge=1, le=10_000)
     write_only: bool = False
+    # Encrypt the database dump as well as secrets.enc (#1362). Opt-in: off
+    # for a new target, like the rows that pre-date the option.
+    encrypt_archive: bool = False
     stepup_password: str | None = None
     stepup_totp_code: str | None = None
 
@@ -264,6 +267,7 @@ class BackupTargetUpdate(BaseModel):
     retention_keep_last_n: int | None = Field(default=None, ge=1, le=10_000)
     retention_keep_days: int | None = Field(default=None, ge=1, le=10_000)
     write_only: bool | None = None
+    encrypt_archive: bool | None = None
     drill_enabled: bool | None = None
     drill_cron: str | None = Field(default=None, max_length=120)
     stepup_password: str | None = None
@@ -299,6 +303,7 @@ class BackupTargetResponse(BaseModel):
     retention_keep_last_n: int | None
     retention_keep_days: int | None
     write_only: bool
+    encrypt_archive: bool = False
     last_run_status: str
     last_run_at: datetime | None
     last_run_filename: str | None
@@ -344,6 +349,7 @@ def _to_response(t: BackupTarget) -> BackupTargetResponse:
         retention_keep_last_n=t.retention_keep_last_n,
         retention_keep_days=t.retention_keep_days,
         write_only=t.write_only,
+        encrypt_archive=t.encrypt_archive,
         last_run_status=t.last_run_status,
         last_run_at=t.last_run_at,
         last_run_filename=t.last_run_filename,
@@ -375,8 +381,8 @@ def _sent_in_the_clear(value: Any) -> bool:
 
 def _update_needs_stepup(row: BackupTarget, driver: Any, payload: dict[str, Any]) -> bool:
     """Whether an update asks for the step-up, judged on what it would change
-    in the stored row: a new address, path or login, another hint or write-only
-    mode, or turning the target on. Turning it off and the small edits do not.
+    in the stored row: a new address, path or login, another hint, write-only
+    mode or archive encryption, or turning the target on. Turning it off and the small edits do not.
     A field not named here asks.
 
     A passphrase or secret sent in the clear always asks, the stored one
@@ -391,6 +397,9 @@ def _update_needs_stepup(row: BackupTarget, driver: Any, payload: dict[str, Any]
                 return True
         elif key == "write_only":
             if value is not None and _resolve_write_only(driver, value) != row.write_only:
+                return True
+        elif key == "encrypt_archive":
+            if value is not None and value != row.encrypt_archive:
                 return True
         elif key == "passphrase_hint":
             if value is not None and value != row.passphrase_hint:
@@ -554,6 +563,7 @@ async def create_target(
         retention_keep_last_n=body.retention_keep_last_n,
         retention_keep_days=body.retention_keep_days,
         write_only=write_only,
+        encrypt_archive=body.encrypt_archive,
         next_run_at=next_run,
     )
     db.add(row)
@@ -573,6 +583,7 @@ async def create_target(
                 "enabled": body.enabled,
                 "schedule_cron": body.schedule_cron,
                 "write_only": write_only,
+                "encrypt_archive": body.encrypt_archive,
                 "stepup_method": method,
             },
         )
@@ -836,6 +847,7 @@ async def update_target(
         "retention_keep_last_n",
         "retention_keep_days",
         "drill_enabled",
+        "encrypt_archive",
     ):
         if key in payload:
             # An explicit null on a NOT NULL column means "leave it"

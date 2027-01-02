@@ -25,7 +25,11 @@ import asyncpg
 import structlog
 
 from app.services.appliance.access import SSH, WEB_UI, Door, effective_doors
-from app.services.backup.archive import _copy_unescape, extract_archive_members
+from app.services.backup.archive import (
+    _copy_unescape,
+    extract_archive_members,
+    manifest_encrypted,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -156,8 +160,7 @@ def _row_from_script(script: bytes) -> dict[str, Any] | None:
     return row
 
 
-async def _archive_values(archive_bytes: bytes) -> dict[str, Any] | None:
-    _, dump, dump_format, _ = extract_archive_members(archive_bytes)
+async def _archive_values(dump: bytes, dump_format: str) -> dict[str, Any] | None:
     if dump_format != "custom":
         row = await asyncio.to_thread(_row_from_script, dump)
     else:
@@ -185,7 +188,16 @@ async def preview_warnings(archive_bytes: bytes, current: Any, address: str | No
     """What the manifest preview says, before anything is restored, about the
     archive's restrictions. ``current`` is the install's settings row."""
     try:
-        restored = await _archive_values(archive_bytes)
+        manifest, dump, dump_format, _ = extract_archive_members(archive_bytes)
+        if manifest_encrypted(manifest):
+            # The preview has no passphrase, so it cannot look (#1362). The
+            # restore itself does, and keeps this install's own restriction.
+            return [
+                "This archive's database is encrypted, so its Web UI and SSH source "
+                "restrictions cannot be checked before the restore. One that does not "
+                "include your address is not applied, and the restore's result says so."
+            ]
+        restored = await _archive_values(dump, dump_format)
     except Exception as exc:  # noqa: BLE001 — the preview never fails for this
         logger.warning("backup_preview_access_restrictions_unreadable", error=str(exc))
         return []
