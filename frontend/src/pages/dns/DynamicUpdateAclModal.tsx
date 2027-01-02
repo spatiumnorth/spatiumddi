@@ -31,8 +31,9 @@ import { FormError } from "@/components/ui/form-error";
 // space isn't stripped on every keystroke (the parsed array drives logic + save).
 type Row = UpdateAclEntryInput & { _key: number; _types_text?: string };
 
-// BIND update-policy ruletypes that take a name argument.
-const NAMED_SCOPES = ["subdomain", "name", "wildcard", "self"];
+// BIND update-policy ruletypes that take a name argument. The self family
+// (self, selfsub, selfwild) matches on the signing key alone: no name is sent.
+const NAMED_SCOPES = ["subdomain", "name", "wildcard"];
 
 type AclModalProps = {
   groupId: string;
@@ -400,7 +401,13 @@ function DynamicUpdateAclForm({
                             <option value="subdomain">subdomain of…</option>
                             <option value="name">exact name…</option>
                             <option value="wildcard">wildcard…</option>
-                            <option value="self">self…</option>
+                            <option value="self">self (own name only)</option>
+                            <option value="selfsub">
+                              self + below (own name and everything under it)
+                            </option>
+                            <option value="selfwild">
+                              below self (everything under own name)
+                            </option>
                           </select>
                           {needsName(r) && (
                             <input

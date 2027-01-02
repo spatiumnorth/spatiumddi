@@ -8,7 +8,7 @@ Defaults FALSE, so no existing target changes under a running schedule. The
 API defaults it to TRUE for a target created after this lands.
 
 Revision ID: c7e19a4b5d28
-Revises: a4c7e1b92d63
+Revises: d5b2c7e41a96
 Create Date: 2026-11-13
 """
 
@@ -16,7 +16,7 @@ from alembic import op
 import sqlalchemy as sa
 
 revision = "c7e19a4b5d28"
-down_revision = "a4c7e1b92d63"
+down_revision = "d5b2c7e41a96"
 branch_labels = None
 depends_on = None
 

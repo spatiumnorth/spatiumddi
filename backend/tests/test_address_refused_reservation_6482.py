@@ -159,7 +159,14 @@ async def test_a_refused_bulk_edit_says_so(
     (warning,) = resp.json()["warnings"]
     assert warning.startswith(f"{TARGET}: ") and "stored as reserved" in warning
     assert (await _row(db_session, subnet.id, TARGET)).status == "reserved"
-    assert await _audited_status(db_session, row_id, "update") == "reserved"
+    # The status did not change, so the audit row does not list it (#883).
+    entry = (
+        await db_session.execute(
+            select(AuditLog).where(AuditLog.resource_id == str(row_id), AuditLog.action == "update")
+        )
+    ).scalar_one()
+    assert "status" not in (entry.changed_fields or [])
+    assert "static_dhcp" not in str(entry.new_value)
 
 
 @pytest.mark.asyncio
