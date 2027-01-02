@@ -39,6 +39,27 @@ PACK_MIN_RUN = 32
 PACK_MAX_RUN = 100_000
 
 
+#: The feature token an agent sends to say it fetches block list entries apart
+#: from the config bundle, by their SHA-256 (#4041).
+FEATURE_BLOCKLIST_STREAM = "blocklist-stream"
+
+
+def reads_blocklist_stream(header: str | None) -> bool:
+    from app.services.dns.soa_timers import agent_features
+
+    features = agent_features(header)
+    # The stored entries are the packed shape.
+    return FEATURE_BLOCKLIST_STREAM in features and FEATURE_PACKED_BLOCKLISTS in features
+
+
+def stream_marker(digest: str) -> dict[str, Any]:
+    """What a bundle's ``entries`` holds in place of the entries. It is a run
+    with nothing to expand, so an agent that cannot fetch them (rolled back
+    under a control plane that still serves the bundle) fails the apply and
+    keeps its last config, rather than loading an empty block list."""
+    return {"packed": {}, "count": 0, "domains_gz": None, "entries_sha256": digest}
+
+
 def renders_packed_blocklists(header: str | None) -> bool:
     from app.services.dns.soa_timers import agent_features
 

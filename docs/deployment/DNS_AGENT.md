@@ -254,6 +254,53 @@ its next heartbeat) is sent the per-entry shape. The cache holds the packed
 bundle as received, so a restart with the control plane down renders from it
 alone. Measured on three catalogue lists: 69 MB down to the figures in the PR.
 
+### Block list entries rendered once and fetched apart (#4041)
+
+Reading, packing, hashing and compressing the entries is most of what a render
+of a group with block lists costs, and they rarely change. Each response-policy
+zone's `entries` are therefore rendered once per content and shape into
+`dns_blocklist_render`, and every later render, for any server, copies or names
+that row without reading an entry.
+
+The row's key is a hash of everything the build reads: the entry and exception
+rows through `dns_blocklist_revision` (moved by a database trigger on every
+write to either table, whoever writes, #7245), and everything else the render
+reads itself and hashes in (which lists, in which order, their block mode,
+sinkhole address and enabled flag, the zone's name, the shape, the release). So
+a list change cannot be missed by a writer forgetting to say so. One render
+builds a missing row while the others wait for its commit (an advisory lock
+held by the transaction, so a failed build frees it). A row is kept while any
+stored bundle names it (`dns_agent_bundle.blocklist_keys`). The revision is one
+for all lists, so the first render after any list changes builds every zone
+again.
+
+An agent that sends `blocklist-stream` in `X-Spatium-Agent-Features` (recorded
+as `dns_server.agent_reads_blocklist_stream`) is also sent a smaller bundle:
+each zone keeps its name, view, exceptions and `rpz_sha256`, and its `entries`
+is one element naming them by SHA-256:
+
+```json
+{"packed": {}, "count": 0, "domains_gz": null, "entries_sha256": "<hex>"}
+```
+
+It fetches the ones it does not hold from
+`GET /api/v1/dns/agents/blocklist/{sha256}` (gzip), keeps them in
+`config/blocklists/`, and puts them in place before the bundle is cached or
+applied. So `current.json` and `previous.json` hold the whole bundle as before:
+a restart with the control plane down, a revert and an older agent image read
+them unchanged. A record change in a group with lists costs one small bundle and
+no entry download; views with the same lists download them once.
+
+The bundle's ETag covers the names, so an entry edit moves it and the agent
+confirms it runs the change like any other (#7660). If the entries cannot be
+had (503 with `Retry-After` when no stored bundle names that hash any more),
+nothing is saved, applied or reported as running; the daemon keeps its last
+config, the agent tries again, and after three tries in a row the server shows
+as degraded. The named element has nothing an agent without the feature can
+expand, so one served such a bundle by mistake fails the apply instead of
+loading an empty list. Every other agent is sent the entries embedded, byte for
+byte as before.
+
 ### Stored bundles — rendered once, served as bytes (#1111)
 
 The bundle the long-poll hands out is **not assembled in the request**. It
@@ -540,6 +587,7 @@ config/
   current.json                   # last AgentConfigBundle FETCHED from the control plane
   current.etag
   fetch.json.part                # a fetched body while it is parsed (#2029); removed after, and at start
+  blocklists/<sha256>.json.gz    # block list entries the current bundle names (#4041), checked on every read
   previous.json                  # last bundle that APPLIED cleanly — the revert target
   previous.etag
   quarantine.json                # etag of a bundle that failed to apply, + its backoff
@@ -922,6 +970,7 @@ heartbeat body is strict and an agent can be upgraded before its control plane.
 | `POST /dns/agents/heartbeat` | agent → CP | every 30 s (jittered ±3 s) |
 | `POST /dns/agents/goodbye` | agent → CP | once, when the agent is told to stop (§2, engine switch) |
 | `GET  /dns/agents/config` | agent → CP | continuous long-poll |
+| `GET  /dns/agents/blocklist/{sha256}` | agent → CP | when a bundle names block list entries the agent does not hold (#4041) |
 | `POST /dns/agents/ops/{op_id}/ack` | agent → CP | piggybacked on heartbeat; separate endpoint reserved for out-of-band recovery |
 | `POST /dns/agents/admin/rendered-config`, `POST /dns/agents/admin/rndc-status` | admin UI → CP → agent | pull-through for rendered config / `rndc status` |
 

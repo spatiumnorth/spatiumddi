@@ -451,6 +451,11 @@ a time, writes each batch into the gzipped body as it goes, and hashes the
 two ETags from spool files, so what it holds no longer grows with the group's
 record count. The stored bytes and both ETags are unchanged, byte for byte.
 
+Block list entries are rendered once per content and reused until a list
+changes, so a record change does not read them again (#4041, see "Block list
+entries rendered once and fetched apart" in
+[`DNS_AGENT.md`](../deployment/DNS_AGENT.md)).
+
 Measured on a synthetic group of 20,000 zones (a forward and a reverse zone
 per site, the scale-lab shape), one render and store, peak RSS of the worker
 process (about 127 MB before the render starts):

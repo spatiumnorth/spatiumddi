@@ -38,6 +38,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.versions import canonical_version
 from app.models.dns import DNSAgentBundle, DNSServer
+from app.services.dns import blocklist_stream
 
 logger = structlog.get_logger(__name__)
 
@@ -284,6 +285,8 @@ async def store(
     render_ms: int,
     rendered_by: str,
     packed_blocklists: bool = False,
+    stream_shape: bool = False,
+    blocklist_keys: list[str] | None = None,
 ) -> DNSAgentBundle | None:
     """Insert one rendered bundle and mirror it onto the server row.
 
@@ -320,6 +323,8 @@ async def store(
         "app_version": app_version,
         "renderer_revision": RENDERER_REVISION,
         "packed_blocklists": packed_blocklists,
+        "blocklist_stream": stream_shape,
+        "blocklist_keys": blocklist_keys or None,
     }
     insert_stmt = pg_insert(DNSAgentBundle).values(
         id=uuid.uuid4(), server_id=server.id, dirty_watermark=dirty_watermark, **payload
@@ -398,6 +403,8 @@ async def store(
         )
     )
     await prune(db, server.id)
+    # #4041 — after the bundles, so what only a dropped one named goes too.
+    await blocklist_stream.prune(db)
     # The caller's instance must see what SQL just wrote (expire_on_commit is
     # False everywhere, so nothing else would reload it).
     await db.refresh(server)

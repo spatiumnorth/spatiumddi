@@ -102,6 +102,8 @@ async def render_and_store(
         render_ms=render_ms,
         rendered_by=rendered_by,
         packed_blocklists=rendered.packed_blocklists,
+        stream_shape=rendered.blocklist_stream,
+        blocklist_keys=rendered.blocklist_keys,
     )
     return RenderOutcome(
         bundle=row,

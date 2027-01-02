@@ -29,6 +29,11 @@ the per-entry shape to every other.
 bundle it runs (``running_etag``) and which zones of it are not served
 (``unserved_zones``). Under views the control plane marks a record change
 ``applied`` from that; for an agent without it, when the bundle is rendered.
+
+``blocklist-stream`` (#4041) — the agent fetches block list entries apart from
+the config bundle (``GET /api/v1/dns/agents/blocklist/{sha256}``) and puts them
+back in place (``blocklist_stream``). The bundle of a server whose agent said
+so names them instead of carrying them; every other agent's carries them.
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ FEATURES: tuple[str, ...] = (
     "soa-timers",
     "served-serials",
     "packed-blocklists",
+    "blocklist-stream",
     "running-config",
 )
 

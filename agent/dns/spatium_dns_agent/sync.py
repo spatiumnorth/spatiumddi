@@ -19,7 +19,7 @@ from typing import Any
 import httpx
 import structlog
 
-from . import features
+from . import blocklist_stream, features
 from .admin_pusher import push_rendered_config
 from .apply_guard import (
     BOOT_HOLD_MAX_WAIT_SECONDS,
@@ -154,6 +154,11 @@ SERVED_REPORT_MAX_DEFER_SECONDS = 600.0
 
 # What ``_applied_in_batches`` yields for an op no batch covered.
 _UNBATCHED = object()
+
+# #4041 — between two tries for block list entries that could not be had, and
+# how many in a row before the server row says so.
+BLOCKLIST_RETRY_SECONDS = 5.0
+BLOCKLIST_FAILURES_REPORTED = 3
 
 # #2309 — how often the key directory is re-checked between structural
 # applies, so a zone's key files go when its grace period ends.
@@ -305,6 +310,8 @@ class SyncLoop:
     _draining = False
     _served_deferred_since: float | None = None
     _ops_touched_zones: set[str] | None = None
+    # #4041 — polls in a row whose block list entries could not be had.
+    _blocklist_failures = 0
     #: #6011 — the BIND9 signature watch; None for every other driver.
     dnssec_guard: Any = None
 
@@ -1483,6 +1490,18 @@ class SyncLoop:
             self._current_etag = None
             return
 
+        # #4041 — a bundle may name its block list entries instead of carrying
+        # them: fill them in before anything reads, caches or applies it. One
+        # whose entries cannot be had is not saved, applied or reported as
+        # running; the daemon keeps what it serves and the next poll tries
+        # again. (A head-only reply, #5025, has no body.)
+        named: set[str] = set()
+        if not head_only:
+            attached = self._attach_blocklists(bundle)
+            if attached is None:
+                return
+            named = attached
+
         # #882 — the quarantine names ONE bundle. If the control plane is no
         # longer serving it, the operator has saved something else and the
         # record is moot: drop it now rather than let ``retry_due`` keep
@@ -1500,6 +1519,7 @@ class SyncLoop:
         # saved again (#5025): ``current.json`` is that body.
         if not head_only:
             save_config(self.cfg.state_dir, bundle, etag)
+            blocklist_stream.prune(self.cfg.state_dir, named)
 
         # #170 Wave C1 — fleet-upgrade / reboot / SNMP / NTP trigger
         # writes moved to the supervisor's heartbeat loop. The
@@ -1912,6 +1932,34 @@ class SyncLoop:
             log.info("sync_refused_zone_released", zones=list(released)[:10])
             self._current_etag = None
             self._current_structural_etag = None
+
+    def _attach_blocklists(self, bundle: dict[str, Any]) -> set[str] | None:
+        """``blocklist_stream.attach``; None when the entries could not be had."""
+        try:
+            named = blocklist_stream.attach(bundle, self.cfg.state_dir, self._client)
+        except (
+            blocklist_stream.BlocklistUnavailable,
+            httpx.HTTPError,
+            OSError,
+            ValueError,
+        ) as e:
+            log.warning("sync_blocklist_entries_unavailable", error=str(e))
+            self._return_unapplied_ops(bundle, "the block lists it goes with could not be fetched")
+            self._blocklist_failures += 1
+            if self._blocklist_failures >= BLOCKLIST_FAILURES_REPORTED:
+                self.heartbeat.daemon_status = {
+                    **self.heartbeat.daemon_status,
+                    "status": "degraded",
+                    "reason": f"blocklist_fetch_failed: {truncate_error(str(e))}",
+                }
+            self._boot_hold_fallback()
+            self._stop.wait(BLOCKLIST_RETRY_SECONDS)
+            return None
+        self._blocklist_failures = 0
+        reason = str(self.heartbeat.daemon_status.get("reason") or "")
+        if reason.startswith("blocklist_fetch_failed"):
+            self.heartbeat.daemon_status = {"status": "ok"}
+        return named
 
     def _applied_fingerprint(self, bundle: dict[str, Any]) -> str | None:
         """The structural etag to record for a bundle the driver just applied.

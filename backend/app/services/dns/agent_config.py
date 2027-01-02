@@ -77,8 +77,9 @@ from app.models.dns import (
 from app.models.settings import PlatformSettings
 from app.services.appliance.ntp import ntp_bundle
 from app.services.appliance.snmp import snmp_bundle
-from app.services.dns.agent_bundle_store import WIRE_JSON, BodyWriter
-from app.services.dns.blocklist_pack import EntryPacker, pack_entries
+from app.services.dns import blocklist_stream
+from app.services.dns.agent_bundle_store import RENDERER_REVISION, WIRE_JSON, BodyWriter
+from app.services.dns.blocklist_pack import EntryPacker, pack_entries, stream_marker
 from app.services.dns.dnssec_trust import (
     effective_dnssec_validation,
     render_as_initial_key,
@@ -848,6 +849,10 @@ class EncodedBody:
     has_views: bool
     # #4040 — the blocklist entries went out as packed runs.
     packed_blocklists: bool = False
+    # #4041 — the body names the entries instead of carrying them.
+    blocklist_stream: bool = False
+    # #4041 — the ``dns_blocklist_render`` rows the body was written from.
+    blocklist_keys: list[str] = field(default_factory=list)
 
 
 #: Blocklist entries read, serialised and hashed per step of the streamed
@@ -859,18 +864,11 @@ BLOCKLIST_RENDER_BATCH = 5000
 @dataclass(frozen=True)
 class _StreamedEntries:
     """One RPZ zone whose entries the streamed render writes in itself: the
-    zone's dict carries ``mark`` in place of its ``entries`` list, and (a
-    BIND9 bundle, #2157) ``hash_mark`` in place of its content hash, which
-    ``hasher`` accumulates as the entries stream past."""
+    zone's dict carries ``mark`` in place of its ``entries`` list, and the
+    stored render ``key`` is what goes there (#4041)."""
 
     mark: str
-    lists: list[Any]
-    hash_mark: str | None = None
-    hasher: Any = None
-    # #4040 — the server's agent reads packed runs of entries.
-    pack: bool = False
-    # #6418 — the longest entry that fits under this zone's name.
-    max_len: int = MAX_NAME_LEN
+    key: str
 
 
 @dataclass(frozen=True)
@@ -911,6 +909,8 @@ class _Assembled:
     has_views: bool
     streamed: list[_StreamedEntries] = field(default_factory=list)
     zones: _StreamedZones | None = None
+    # #4041 — every stored block list render the assembly used.
+    blocklist_keys: list[str] = field(default_factory=list)
 
 
 def _placeholder() -> str:
@@ -1268,6 +1268,50 @@ async def _stream_zones(
     return records
 
 
+async def _build_entries(
+    db: AsyncSession,
+    lists: list[blocklist_stream.ListSpec],
+    rpz_zone_name: str,
+    *,
+    packed: bool,
+    hashed: bool,
+) -> blocklist_stream.Built:
+    """One RPZ zone's entries as ``dns_blocklist_render`` keeps them (#4041),
+    read a batch at a time and held only gzipped. It may read nothing that is
+    not in ``blocklist_stream.render_key``."""
+    # The build takes the specs: they have every attribute these read.
+    sources: list[Any] = list(lists)
+    if not await has_entries(db, sources):
+        return blocklist_stream.Built(present=False)
+    max_len = max_rendered_length(rpz_zone_name)
+    exceptions = sorted(e for e in await exception_domains(db, sources) if len(e) <= max_len)
+    hasher = _rpz_hasher(rpz_zone_name, exceptions) if hashed else None
+    wire, canon = BodyWriter(), BodyWriter()
+    digest = hashlib.sha256()
+
+    def write(data: bytes) -> None:
+        digest.update(data)
+        wire.write(data)
+
+    await _stream_zone_entries(
+        db,
+        sources,
+        (canon.write,),
+        write,
+        packed,
+        hasher.update if hasher is not None else None,
+        max_len,
+    )
+    return blocklist_stream.Built(
+        present=True,
+        exceptions=exceptions,
+        digest=digest.hexdigest(),
+        rpz_sha256=_rpz_hash_value(hasher) if hasher is not None else None,
+        wire_gz=wire.finish(),
+        canon_gz=canon.finish(),
+    )
+
+
 async def encode_bundle_body(db: AsyncSession, server: DNSServer) -> EncodedBody:
     """``render_bundle_body``, serialised and gzipped as the store keeps it:
     the same bytes, ETag and structural ETag, without ever holding the group's
@@ -1293,23 +1337,18 @@ async def encode_bundle_body(db: AsyncSession, server: DNSServer) -> EncodedBody
     spools are hashed in behind them.
 
     Placeholders serialise exactly once each: the zones are one list, each RPZ
-    zone holds one ``entries`` (and, in a BIND9 bundle, one content hash,
-    #2157, which follows its entries in every document), and
-    ``structural_etag`` is one key.
+    zone holds one ``entries``, and ``structural_etag`` is one key.
+
+    #4041 — the entries themselves are not read here unless a list changed:
+    they are replayed from ``dns_blocklist_render``, or, for an agent that
+    fetches them apart, only named.
     """
     assembled = await _assemble(db, server, stream=True)
     body = assembled.body
     plan = assembled.zones
     assert plan is not None  # stream=True always plans the zones
-    # Every blocklist placeholder in document order: each RPZ zone's entries,
-    # then (#2157) its content hash, which is known only once those entries
-    # have streamed.
-    seq: list[tuple[str, _StreamedEntries, bool]] = []
-    for zone in assembled.streamed:
-        seq.append((zone.mark, zone, False))
-        if zone.hash_mark is not None:
-            seq.append((zone.hash_mark, zone, True))
-    bl_marks = [mark for mark, _zone, _is_hash in seq]
+    # Every blocklist placeholder in document order: each RPZ zone's entries.
+    bl_marks = [zone.mark for zone in assembled.streamed]
     n = len(bl_marks)
     structural_mark = _placeholder()
     body["structural_etag"] = structural_mark
@@ -1337,27 +1376,12 @@ async def encode_bundle_body(db: AsyncSession, server: DNSServer) -> EncodedBody
     try:
         writer.write(wire_parts[0])
         records = await _stream_zones(db, plan, writer.write, etag_spool, structural_spool)
-        for i, (_mark, zone, is_hash) in enumerate(seq):
+        for i, zone in enumerate(assembled.streamed):
             structural_hash.update(structural_parts[i])
             etag_hash.update(etag_parts[i])
             writer.write(wire_parts[1 + i])
-            if is_hash:
-                value = _rpz_hash_value(zone.hasher)
-                hashed = json.dumps(value, **_ETAG_JSON).encode("utf-8")
-                structural_hash.update(hashed)
-                etag_hash.update(hashed)
-                writer.write(json.dumps(value, **WIRE_JSON).encode("utf-8"))
-                continue
             hashes = (structural_hash.update, etag_hash.update)
-            await _stream_zone_entries(
-                db,
-                zone.lists,
-                hashes,
-                writer.write,
-                zone.pack,
-                zone.hasher.update if zone.hasher is not None else None,
-                zone.max_len,
-            )
+            await blocklist_stream.replay(db, zone.key, hashes, writer.write)
 
         structural_hash.update(structural_parts[n])
         structural_spool.drain(structural_hash.update)
@@ -1388,6 +1412,8 @@ async def encode_bundle_body(db: AsyncSession, server: DNSServer) -> EncodedBody
         records=records,
         has_views=assembled.has_views,
         packed_blocklists=bool(server.agent_renders_packed_blocklists),
+        blocklist_stream=bool(server.agent_reads_blocklist_stream),
+        blocklist_keys=assembled.blocklist_keys,
     )
 
 
@@ -2238,41 +2264,49 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     # #4040 — an agent that reads packed entries is sent them packed.
     packs = bool(server.agent_renders_packed_blocklists)
 
+    # #4041 — an agent that fetches the entries apart is sent their SHA-256.
+    splits = bool(server.agent_reads_blocklist_stream)
+    blocklist_keys: list[str] = []
+
     async def _streamed_zone(
         lists: list[Any] | None, rpz_zone_name: str, view_name: str | None
     ) -> bool:
         # #1662 — the zone exactly as below, with a placeholder for its
-        # entries, which ``encode_bundle_body`` streams in. A zone with no
-        # entry is left out, as below; an entry deleted between this check and
-        # the stream leaves a zone with none, and the delete has marked the
-        # bundle, so the next render drops it.
-        if not lists or not await has_entries(db, lists):
+        # entries, which ``encode_bundle_body`` writes in. #4041 — they come
+        # from the stored render, built now only if no render has read these
+        # lists as they are. A zone with no entry is left out, as below.
+        if not lists:
             return False
+        specs = [blocklist_stream.ListSpec.of(bl) for bl in lists]
+        packed = packs or splits
+        key = blocklist_stream.render_key(
+            revision=await blocklist_stream.list_revision(db),
+            renderer=RENDERER_REVISION,
+            rpz_zone_name=rpz_zone_name,
+            lists=specs,
+            packed=packed,
+            hashed=rpz_hashes,
+        )
+        stored = await blocklist_stream.get_or_build(
+            db,
+            key,
+            lambda: _build_entries(db, specs, rpz_zone_name, packed=packed, hashed=rpz_hashes),
+        )
+        blocklist_keys.append(key)
+        if not stored.present:
+            return False
+        assert stored.digest is not None
         mark = _placeholder()
-        exceptions = _exceptions_payload(await exception_domains(db, lists), rpz_zone_name)
         zone_dict: dict[str, Any] = {
             "rpz_zone_name": rpz_zone_name,
-            "entries": mark,
-            "exceptions": exceptions,
+            "entries": [stream_marker(stored.digest)] if splits else mark,
+            "exceptions": stored.exceptions,
             "view_name": view_name,
         }
-        zone = (
-            _StreamedEntries(
-                mark=mark,
-                lists=lists,
-                hash_mark=_placeholder(),
-                hasher=_rpz_hasher(rpz_zone_name, exceptions),
-                pack=packs,
-                max_len=max_rendered_length(rpz_zone_name),
-            )
-            if rpz_hashes
-            else _StreamedEntries(
-                mark=mark, lists=lists, pack=packs, max_len=max_rendered_length(rpz_zone_name)
-            )
-        )
-        if zone.hash_mark is not None:
-            zone_dict[RPZ_CONTENT_HASH_KEY] = zone.hash_mark
-        streamed.append(zone)
+        if stored.rpz_sha256 is not None:
+            zone_dict[RPZ_CONTENT_HASH_KEY] = stored.rpz_sha256
+        if not splits:
+            streamed.append(_StreamedEntries(mark=mark, key=key))
         blocklists_payload.append(zone_dict)
         return True
 
@@ -2610,6 +2644,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         has_views=has_views,
         streamed=streamed,
         zones=zones_streamed,
+        blocklist_keys=blocklist_keys,
     )
 
 
