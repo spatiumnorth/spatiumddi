@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -169,6 +169,8 @@ class PoolResponse(BaseModel):
     # #6740 — set by the list: ``class_restriction`` names a class the group
     # does not have, so no client gets an address from the pool.
     class_missing: bool | None = None
+    # #7442 — set by create / update: what a Windows server did not take.
+    warnings: list[str] = Field(default_factory=list)
     created_at: datetime
     modified_at: datetime
 
@@ -511,7 +513,8 @@ async def create_pool(
     pool = DHCPPool(scope_id=scope_id, **body.model_dump())
     db.add(pool)
     await db.flush()
-    await push_pool_change(db, pool, action="create")
+    notes: list[str] = []
+    await push_pool_change(db, pool, action="create", warnings=notes)
     collect_wake(dhcp_group_channel(scope.group_id))
     write_audit(
         db,
@@ -533,6 +536,7 @@ async def create_pool(
     )
     resp = PoolResponse.model_validate(pool, from_attributes=True)
     resp.existing_ips_in_range = existing or None
+    resp.warnings = notes
     return resp
 
 
@@ -631,8 +635,15 @@ async def update_pool(
     for k, v in changes.items():
         setattr(pool, k, v)
     await db.flush()
+    notes: list[str] = []
     await push_pool_change(
-        db, pool, action="update", prev_start=prev_start, prev_end=prev_end, prev_type=prev_type
+        db,
+        pool,
+        action="update",
+        prev_start=prev_start,
+        prev_end=prev_end,
+        prev_type=prev_type,
+        warnings=notes,
     )
     if scope is not None:
         collect_wake(dhcp_group_channel(scope.group_id))
@@ -651,6 +662,7 @@ async def update_pool(
     await db.refresh(pool)
     await db.commit()
     resp = PoolResponse.model_validate(pool, from_attributes=True)
+    resp.warnings = notes
     # #4027 — same notice as create (#2445), when the edit moved the range or
     # made the pool dynamic; a rename of an unchanged range stays quiet.
     if (

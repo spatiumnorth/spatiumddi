@@ -25,6 +25,7 @@ from app.drivers.dhcp import get_driver, is_cloud
 from app.models.dhcp import DHCPScope, DHCPServer
 from app.models.ipam import Subnet
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
+from app.services.dhcp.windows_write_mark import note_writing
 from app.services.dhcp.windows_writethrough import ScopeRewrite, push_scope_upsert
 
 logger = structlog.get_logger(__name__)
@@ -176,6 +177,7 @@ async def switch_off(
                 if is_cloud(server.driver):
                     await push_cloud_scope_upsert(db, scope, active=False)
                 else:
+                    await note_writing(db, [server])
                     await get_driver(server.driver).set_scope_state(  # type: ignore[attr-defined]
                         server, scope_id, active=False
                     )

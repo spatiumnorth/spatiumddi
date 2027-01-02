@@ -28,6 +28,7 @@ import {
 import { GROUP_FAILOVER_QUERY_KEY, useGroupFailover } from "./windowsFailover";
 import { v6ScopeLacksHa, v6ScopeNoHaNote } from "@/lib/dhcpHa";
 import { FormError } from "@/components/ui/form-error";
+import { SavedNoticeModal } from "@/components/ui/saved-notice-modal";
 import { listReadErrorMessage } from "@/lib/refusal";
 
 // A refusal raised by the dialog's own checks before anything is sent; its
@@ -206,6 +207,8 @@ function ScopeModalForm({
     { address: string; status: string; hostname: string }[] | null
   >(null);
   const poolNoticeRef = useRef<typeof poolNotice>(null);
+  // #7442 — what the save says a Windows server did not take.
+  const [notes, setNotes] = useState<string[]>([]);
   // 409 + X-Adoption-Required from a cloud (FortiGate) group member: a DHCP
   // server already exists on the interface that SpatiumDDI didn't create
   // (#865). Holds the provider detail so we can offer an adopt-and-retry —
@@ -765,7 +768,7 @@ function ScopeModalForm({
       poolNoticeRef.current = existing?.length ? existing : null;
       return created;
     },
-    onSuccess: () => {
+    onSuccess: (saved) => {
       // Invalidate every shape of the scope query so the DHCP page
       // picks up the new row without a hard reload:
       //   * ``dhcp-scopes-subnet`` — IPAM's subnet-panel list
@@ -783,8 +786,10 @@ function ScopeModalForm({
           queryKey: ["dhcp-scopes-subnet", scope.subnet_id],
         });
       }
+      const said = saved.warnings ?? [];
+      setNotes(said);
       if (poolNoticeRef.current) setPoolNotice(poolNoticeRef.current);
-      else onClose();
+      else if (said.length === 0) onClose();
     },
     onError: (e) => {
       if (isAdoptionRequired(e)) {
@@ -807,6 +812,11 @@ function ScopeModalForm({
       }
     },
   });
+
+  if (notes.length > 0 && !poolNotice)
+    return (
+      <SavedNoticeModal title="Scope saved" notes={notes} onClose={onClose} />
+    );
 
   return (
     <Modal
@@ -1380,6 +1390,11 @@ function ScopeModalForm({
               Scope and pool created — {poolNotice.length} existing IP
               {poolNotice.length !== 1 ? "s" : ""} in the pool's range:
             </p>
+            {notes.map((note) => (
+              <p key={note} className="text-xs break-words">
+                {note}
+              </p>
+            ))}
             <ul className="text-xs space-y-0.5 max-h-32 overflow-y-auto">
               {poolNotice.map((ip) => (
                 <li key={ip.address} className="font-mono">

@@ -1368,6 +1368,21 @@ class DHCPConfigOp(UUIDPrimaryKeyMixin, Base):
 DHCPRecordOp = DHCPConfigOp
 
 
+class DHCPWindowsWriteMark(Base):
+    """How many write-throughs a Windows DHCP server has begun (#7443).
+
+    A lease pull compares it before and after its read
+    (``services.dhcp.windows_write_mark``). No foreign key: the row is written
+    on a connection of its own, which must never wait for a lock on
+    ``dhcp_server`` that the writer's own transaction holds.
+    """
+
+    __tablename__ = "dhcp_windows_write_mark"
+
+    server_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    writes: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default="0")
+
+
 class DHCPLeaseHistory(UUIDPrimaryKeyMixin, Base):
     """Historical record of a DHCP lease that left the active set.
 

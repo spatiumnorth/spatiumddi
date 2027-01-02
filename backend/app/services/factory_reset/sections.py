@@ -237,6 +237,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dhcp_discover_rate",
             "dhcp_config_op",
             "dhcp_fingerprint",
+            "dhcp_windows_write_mark",
         ),
         cascade_dependents=(
             "dhcp_agent_bundle",

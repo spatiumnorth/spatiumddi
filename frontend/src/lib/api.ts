@@ -10527,6 +10527,8 @@ export interface DHCPOption {
 }
 
 export interface DHCPScope {
+  // #7442 — on a create / update: what a Windows server did not take.
+  warnings?: string[];
   id: string;
   subnet_id: string;
   // Scopes belong to groups, not individual servers — every member of
@@ -11617,6 +11619,8 @@ export interface DHCPFleetPoolOccupancy {
 }
 
 export interface DHCPPool {
+  // #7442 — on a create / update: what a Windows server did not take.
+  warnings?: string[];
   id: string;
   scope_id: string;
   name: string;
