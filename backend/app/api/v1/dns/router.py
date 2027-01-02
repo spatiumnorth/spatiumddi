@@ -110,7 +110,9 @@ from app.core.stored_secret_guard import (
     winrm_port,
 )
 from app.core.update_nulls import (
+    AUDIT_INCOMPLETE_KEY,
     apply_clear_list,
+    audit_deleted_row,
     audit_diff,
     audit_value,
     changed_keys,
@@ -9415,6 +9417,10 @@ async def update_zone(
                         f"{_exc_text(exc).rstrip('. ')}. The change was not saved in SpatiumDDI."
                     ),
                 ) from exc
+    diff = audit_diff(before, changes)
+    if unsign_old_value is not None:
+        # The DS set an unsign cleared (#7391).
+        diff["old_value"] = {**(diff["old_value"] or {}), **unsign_old_value}
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -9424,18 +9430,7 @@ async def update_zone(
             resource_type="dns_zone",
             resource_id=str(zone.id),
             resource_display=zone.name,
-            # ``unsign_old_value``: the DS set an unsign cleared (#7391).
-            **(
-                audit_diff(before, changes)
-                if unsign_old_value is None
-                else {
-                    **audit_diff(before, changes),
-                    "old_value": {
-                        **(audit_diff(before, changes)["old_value"] or {}),
-                        **unsign_old_value,
-                    },
-                }
-            ),
+            **diff,
             result="success",
         )
     )
@@ -13409,7 +13404,7 @@ async def update_record(
                 resource_id=str(record.id),
                 resource_display=record.fqdn,
                 changed_fields=["icon"],
-                old_value={"icon": before_icon},
+                old_value={"icon": before_icon, AUDIT_INCOMPLETE_KEY: []},
                 new_value={"icon": record.icon},
                 result="success",
             )
@@ -13793,6 +13788,7 @@ async def delete_record(
         await db.commit()
         return
 
+    deleted_row = await audit_deleted_row(db, record)  # #883
     await db.delete(record)
     await _check_render()
     await _push_delete()
@@ -13805,6 +13801,7 @@ async def delete_record(
             resource_type="dns_record",
             resource_id=str(record.id),
             resource_display=record.fqdn,
+            old_value=deleted_row,
             result="success",
         )
     )
@@ -14490,6 +14487,7 @@ async def bulk_delete_records(
                     resource_type="dns_record",
                     resource_id=str(rec.id),
                     resource_display=rec.fqdn,
+                    old_value=await audit_deleted_row(db, rec),
                     result="success",
                 )
             )

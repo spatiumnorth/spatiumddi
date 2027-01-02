@@ -37,6 +37,7 @@ from app.api.deps import DB, CurrentUser
 from app.api.pagination import MAX_PAGE
 from app.api.v1.dhcp._audit import write_audit
 from app.core.permissions import require_resource_permission, user_has_permission
+from app.core.update_nulls import audit_row_diff, lock_stored_values
 from app.models.ipam import IPAddress, NATMapping, Subnet
 from app.services.ipam.live_address import get_live_address
 
@@ -538,6 +539,7 @@ async def update_nat_mapping(
             ),
         )
 
+    before = await lock_stored_values(db, row)
     for key, value in patch.items():
         setattr(row, key, value)
 
@@ -549,6 +551,9 @@ async def update_nat_mapping(
     if "external_ip" in patch:
         row.external_ip_address_id = await _resolve_ip_to_address_id(db, patch["external_ip"])
 
+    # Read back as stored (an address may be sent in another spelling).
+    await db.flush()
+    await db.refresh(row, attribute_names=list(before))
     write_audit(
         db,
         user=user,
@@ -556,8 +561,7 @@ async def update_nat_mapping(
         resource_type="nat_mapping",
         resource_id=str(row.id),
         resource_display=row.name,
-        changed_fields=list(patch.keys()),
-        new_value=patch,
+        **audit_row_diff(before, row),
     )
     await db.commit()
     await db.refresh(row)
