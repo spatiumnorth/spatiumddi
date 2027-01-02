@@ -25,6 +25,11 @@ front, so the form says them rather than leaving them to be discovered:
   listing too; it answers 409 naming this kind.
 * **Retention is the receiver's job.** Artifactory cleanup policies, a
   Nexus task, an S3 lifecycle rule.
+* **Each connection test leaves a file**, under a name of its own,
+  because some receivers never write over a file: Gitea's registry and
+  a Nexus repository as its form makes it refuse that (#7139). A rule
+  of the receiver that keeps the newest few files counts these too, and
+  then each test costs an archive; one that goes by age does not.
 
 Pair it with a second, readable destination if the archives need to be
 verifiable — which they do.
@@ -55,6 +60,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -211,8 +218,11 @@ class HttpsPutDestination(BackupDestination):
                 "downloads, and cannot be restore-drilled — its recovery readiness "
                 "reads UNVERIFIED, not healthy. Retention is the receiver's job "
                 "(an Artifactory cleanup policy, a Nexus task, an S3 lifecycle "
-                "rule). Pair it with a readable destination if the archives need "
-                "to be verifiable."
+                "rule). Each connection test leaves one more file of 16 bytes there, "
+                "with a name that starts with spatiumddi-test. A rule that keeps a "
+                "number of files or versions counts these files like archives, so use "
+                "one that goes by age. Pair it with a readable destination if the "
+                "archives need to be verifiable."
             ),
         ),
         ConfigFieldSpec(
@@ -508,8 +518,15 @@ class HttpsPutDestination(BackupDestination):
                 ),
             }
 
-        probe_name = "spatiumddi-test-probe.bin"
+        # The file stays, and a receiver may refuse to write over it. So each
+        # test has a name of its own, or only the first one passes (#7139).
+        stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+        probe_name = f"spatiumddi-test-{stamp}-{secrets.token_hex(3)}.bin"
         url = _target_url(config, probe_name)
+
+        def refused(why: str) -> dict[str, Any]:
+            return {"ok": False, "error": f"the test file {probe_name!r} was not taken: {why}"}
+
         try:
             resp = await self._send(
                 config=config,
@@ -518,52 +535,42 @@ class HttpsPutDestination(BackupDestination):
                 content_type="application/octet-stream",
             )
         except BackupDestinationError as exc:
-            return {"ok": False, "error": str(exc)}
+            return refused(str(exc))
 
         method = _method(config)
         if resp.status_code == 405:
             # The most common misconfiguration by a distance, and the one
             # a bare "405" reads as a network fault. Name the fix.
             other = "POST" if method == "PUT" else "PUT"
-            return {
-                "ok": False,
-                "error": (
-                    f"the receiver does not accept {method} at this URL (405). "
-                    f"Try method={other} — Nexus raw repositories take PUT, some "
-                    "internal receivers only take POST."
-                ),
-            }
+            return refused(
+                f"the receiver does not accept {method} at this URL (405). "
+                f"Try method={other} — Nexus raw repositories take PUT, some "
+                "internal receivers only take POST."
+            )
         if resp.status_code in (401, 403):
-            return {
-                "ok": False,
-                "error": (
-                    f"authentication failed ({resp.status_code}) — check the auth mode "
-                    f"and credential. Response: {resp.text[:200]}"
-                ),
-            }
+            return refused(
+                f"authentication failed ({resp.status_code}) — check the auth mode "
+                f"and credential. Response: {resp.text[:200]}"
+            )
         if resp.status_code in (301, 302, 303, 307, 308):
-            return {
-                "ok": False,
-                "error": (
-                    f"the receiver redirected to {safe_url(resp.headers.get('location', '?'))!r}. "
-                    "Redirects are not followed (that would re-send the archive and its "
-                    "credential to an unchecked address) — configure the final URL."
-                ),
-            }
+            return refused(
+                f"the receiver redirected to {safe_url(resp.headers.get('location', '?'))!r}. "
+                "Redirects are not followed (that would re-send the archive and its "
+                "credential to an unchecked address) — configure the final URL."
+            )
         if resp.status_code // 100 != 2:
-            return {
-                "ok": False,
-                "error": f"{method} returned {resp.status_code}: {resp.text[:200]}",
-            }
+            return refused(f"{method} returned {resp.status_code}: {resp.text[:200]}")
         return {
             "ok": True,
             # There is no delete verb, so the probe object stays. Say so
             # rather than letting the operator find a stray file later
-            # and wonder what wrote it.
+            # and wonder what wrote it. Not "remove it": Gitea's page
+            # removes the archives of the same version with it.
             "probe_retained": True,
             "detail": (
                 f"{method} to {safe_url(url)} returned {resp.status_code}. This destination cannot "
-                f"delete, so the 16-byte probe object {probe_name!r} is left on the "
-                "receiver — remove it there if it is in the way."
+                f"delete, so the 16-byte test file {probe_name!r} stays on the receiver, one more "
+                "with each test. A rule there that keeps a number of files or versions counts it "
+                "like an archive, so use a rule by age."
             ),
         }

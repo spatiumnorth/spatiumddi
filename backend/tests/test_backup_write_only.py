@@ -20,6 +20,7 @@ construction, so it is the case that exercises the forcing logic.
 from __future__ import annotations
 
 import errno
+import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -751,7 +752,8 @@ async def test_the_probe_still_runs_on_a_collection_url(monkeypatch):
         config={"url": "https://nexus.internal-example.test/repository/backups"}
     )
     assert result["ok"] is True
-    assert sent["url"].endswith("/spatiumddi-test-probe.bin")
+    # A name of its own for each test (#7139).
+    assert re.search(r"/spatiumddi-test-\d{8}-\d{6}-[0-9a-f]{6}\.bin$", sent["url"])
 
 
 async def _noop():
