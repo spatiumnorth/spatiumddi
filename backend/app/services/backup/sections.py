@@ -311,6 +311,9 @@ SECTIONS: tuple[Section, ...] = (
             # (same placement as dns_server_zone_state in the DNS section).
             "dhcp_failover_relationship",
             "dhcp_server_scope_state",
+            # #7443 — the write-through counter a lease pull compares. No FK;
+            # listed so a restore of this section does not leave it behind.
+            "dhcp_windows_write_mark",
             "dhcp_scope",
             "dhcp_pool",
             "dhcp_static_assignment",

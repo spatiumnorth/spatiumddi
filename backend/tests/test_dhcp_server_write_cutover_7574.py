@@ -11,6 +11,7 @@ from sqlalchemy import delete, select
 
 from app.core.crypto import encrypt_dict
 from app.models.dhcp import DHCPScope, DHCPServer, DHCPStaticAssignment
+from app.services.dhcp.windows_write_mark import read_write_mark
 from tests._dhcp_standins import SOURCE, Forti, Windows, install
 from tests.test_cutover import _Switch
 from tests.test_cutover import switch as switch  # noqa: F401 — the fixture
@@ -205,6 +206,33 @@ async def test_way_back_does_not_switch_on_over_an_unread_windows(
     res = await switch.post("rollback")
 
     assert res.status_code == 502, res.text
+    assert world.serving() == [SOURCE]
+
+
+@pytest.mark.parametrize("step", ["rollback", "failed cutover"])
+async def test_a_pull_sees_the_new_server_being_switched_off(
+    switch: _Switch, monkeypatch: pytest.MonkeyPatch, step: str
+) -> None:
+    # #7443: a lease pull that reads it meanwhile must drop what it read.
+    world = await _world(switch, monkeypatch, "windows")
+    seen: list[bool] = []
+    real = world.windows.set_scope_state
+
+    async def switching(server: Any, scope_id: str, *, active: bool) -> None:
+        if server.name == NEW and not active:
+            async with switch.sessions() as pull:
+                seen.append((await read_write_mark(pull, server.id)).writing)
+        await real(server, scope_id, active=active)
+
+    monkeypatch.setattr(world.windows, "set_scope_state", switching)
+    if step == "rollback":
+        assert (await switch.post("cutover", force=True)).status_code == 200
+        assert (await switch.post("rollback")).status_code == 200
+    else:
+        world.windows.lost.add((NEW, "set_on"))
+        world.fail("restore")
+        assert (await switch.post("cutover", force=True)).status_code == 502
+    assert seen == [True]
     assert world.serving() == [SOURCE]
 
 

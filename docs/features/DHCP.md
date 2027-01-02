@@ -2760,9 +2760,17 @@ A scope that an earlier release wrote without a pool keeps handing out the whole
 
 **A server that does not have the scope** (a replaced server, one that joined the group later, or a scope deleted on Windows) gets it from the next save together with its exclusions and reservations, all or nothing, and it is switched on only once they are there (#7386).
 
+**An exclusion outside the scope's range (#7442).** Windows may refuse an excluded range that lies outside the range it hands out. The save goes through, says which server did not take it, and keeps the range in SpatiumDDI: none of those addresses is handed out there anyway. A sync keeps an excluded range that lies wholly outside the scope's range, as it cannot be on the server; one inside the range that was removed on Windows is removed here too.
+
 ### 15.5a When a write fails
 
 A scope, reservation or exclusion save that Windows refuses changes nothing: SpatiumDDI reads each target before writing and puts back what a failed write had already changed, on every server of the group. The error says if a server could not be put back or checked (#6182). An IP address import works row by row: a row whose reservation Windows refuses is not stored as Static DHCP (a new address is stored as `allocated`, an existing one keeps its earlier status and MAC), and the row is listed in the result's errors (#6177).
+
+### 15.5b A sync while SpatiumDDI is writing
+
+A save reaches Windows one cmdlet at a time. A lease pull, manual or periodic, never merges what it read from a server while SpatiumDDI was writing to it (#7443): if a write was under way when the read began, or began before the pull had merged it, the pull changes nothing. **Sync Leases** then answers 409 and says so, and the periodic pull tries again at its next run. A save never waits for a pull. Writes are noted in PostgreSQL, so this holds across API pods and the worker, and a writer that dies leaves nothing locked. A change made on the Windows server itself is not covered by this: it comes in at the next pull as before.
+
+If a save failed and could not be undone, do what its message says before the next sync, which deletes here what the server no longer holds. For a scope the save was creating: delete the half-made scope on Windows, then click **Save**.
 
 ### 15.6 What is not written to Windows
 

@@ -1567,6 +1567,14 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
     # lock and subnet / block row locks until commit, and the MAC-block
     # reconcile that follows is another WinRM call (#3345, #3354).
     result = await pull_leases_from_server(db, s, apply=True, recount=False)
+    if result.server_written:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "SpatiumDDI was writing to this server while it was being read, so nothing "
+                "was changed; run Sync again once the save is done."
+            ),
+        )
     if result.busy:
         # #2262 — the scheduled pull (or another Sync) is reconciling this
         # server right now; two at once used to insert the same lease twice.
