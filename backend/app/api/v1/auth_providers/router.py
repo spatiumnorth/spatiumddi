@@ -883,6 +883,8 @@ _BIND_NAME = re.compile(
     r"|[\w.-]+\\[\w.$ -]+",  # DOMAIN\user
     re.IGNORECASE | re.DOTALL,
 )
+_URL_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+_BLANK_OR_CONTROL = re.compile(r"[\s\x00-\x1f\x7f]")
 _URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
 _USER_INFO_IN_TEXT = re.compile(r"[^\s'\"<>]+:[^\s'\"<>]*@(?=[\w.\[-])")
 
@@ -891,7 +893,11 @@ def _without_user_info(value: str) -> str:
     """An address as the audit row keeps it: scheme, host, port and path. What
     stands before an ``@``, a query and a fragment go, and so does a value that
     is no address: a form field may hold anything, and the row is permanent."""
-    scheme, sep, rest = value.strip().rpartition("://")
+    value = value.strip()
+    scheme, sep, rest = value.rpartition("://")
+    # More than one address in the field, or text around it: none of it is kept.
+    if (sep and not _URL_SCHEME.fullmatch(scheme)) or _BLANK_OR_CONTROL.search(value):
+        return "(not an address)"
     try:
         parts = urlsplit(f"//{rest}")
     except ValueError:
