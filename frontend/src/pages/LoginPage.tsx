@@ -1,4 +1,9 @@
-import { useEffect, useState, type FormEvent } from "react";
+import {
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+} from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "@/hooks/useAuth";
 import { authApi, type PublicAuthProvider } from "@/lib/api";
@@ -7,6 +12,12 @@ import {
   hasRestoreInFlight,
   restoreClearedPasswords,
 } from "@/lib/restoreInFlight";
+import {
+  finishSignOut,
+  SIGN_OUT_RETRY_MS,
+  signOutPending,
+  subscribeSignOut,
+} from "@/lib/pendingSignOut";
 import { KeyRound, ShieldCheck } from "lucide-react";
 
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
@@ -95,6 +106,17 @@ export function LoginPage() {
   const initialError = humanizeError(searchParams.get("error"));
 
   const [step, setStep] = useState<Step>({ kind: "password" });
+  // A sign-out the server has not confirmed: try again until it does.
+  const signOutOpen = useSyncExternalStore(subscribeSignOut, signOutPending);
+  useEffect(() => {
+    if (!signOutOpen) return;
+    void finishSignOut();
+    const again = window.setInterval(
+      () => void finishSignOut(),
+      SIGN_OUT_RETRY_MS,
+    );
+    return () => window.clearInterval(again);
+  }, [signOutOpen]);
   const [restoreApplied] = useState(hasRestoreInFlight);
   const [passwordsCleared] = useState(restoreClearedPasswords);
   const [username, setUsername] = useState("");
@@ -238,6 +260,17 @@ export function LoginPage() {
                 : "Sign in to your account"}
             </p>
           </div>
+
+          {signOutOpen && (
+            <div
+              role="status"
+              className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+            >
+              The server has not confirmed your sign-out yet, so your session
+              may still be open. This page keeps trying; leave it open until
+              this message goes away.
+            </div>
+          )}
 
           {restoreApplied && (
             <div
@@ -465,6 +498,20 @@ export function LoginPage() {
                         ? `/api/v1/auth/${p.id}/authorize`
                         : undefined
                     }
+                    onClick={(e) => {
+                      if (!signOutPending()) return;
+                      // The provider's answer loads this page afresh, and the
+                      // sign-out still owed would then end the new session.
+                      e.preventDefault();
+                      const href = e.currentTarget.href;
+                      void finishSignOut().then((done) => {
+                        if (done) window.location.assign(href);
+                        else
+                          setError(
+                            "The server has not confirmed your sign-out yet. Try again in a moment.",
+                          );
+                      });
+                    }}
                     aria-disabled={!ackSatisfied}
                     className={
                       ackSatisfied
