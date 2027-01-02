@@ -292,6 +292,87 @@ def write_seen_keys(state_dir: Path, zone: str, records: list[dict[str, Any]]) -
     os.replace(tmp, path)
 
 
+# The values behind those keys (#7658). A second file, so that an older agent
+# still finds the keys file exactly as it wrote it and ignores this one.
+# ``{"version": 1, "rrsets": {"<owner> <TYPE>": {"seen": [set, ...], "gone": n}}}``
+# where a set is a sorted list of ``[ttl, rdata]`` in dig's spelling, the
+# newest first (empty when the last sweep no longer found the RRset), followed
+# by the earlier distinct ones. The earlier ones matter because the bundle can
+# lag the sweep: a value named served before and the bundle still lists is old
+# news, not a change made by the control plane.
+_SEEN_HISTORY = 8
+#: Sweeps a vanished RRset is still remembered for (a day at 180 s).
+_SEEN_GONE_MAX = 480
+
+RRsetHistory = list[list[tuple[str, str]]]
+
+
+def seen_values_path(state_dir: Path, zone: str, view: str | None = None) -> Path:
+    base = state_dir / _SEEN_DIR
+    if view is not None:
+        base = base / "views" / view
+    return base / f"{zone.rstrip('.').lower()}.values"
+
+
+def write_seen_values(
+    state_dir: Path, zone: str, answer: str, view: str | None = None
+) -> None:
+    """Record the values one sweep read off ``zone`` (``view``'s copy), from
+    the AXFR answer itself: the parsed records collapse TXT whitespace."""
+    current: dict[str, list[tuple[str, str]]] = {}
+    for line in answer.splitlines():
+        parts = line.strip().split(None, 4)
+        if len(parts) < 5 or parts[0].startswith(";") or parts[2] != "IN":
+            continue
+        owner, ttl, _cls, rtype, rdata = parts
+        if rtype.upper() in _IGNORED_TYPES:
+            continue
+        current.setdefault(f"{owner.lower()} {rtype.upper()}", []).append((ttl, rdata))
+    previous = read_seen_values(state_dir, zone, view, check_keys=False) or {}
+    rrsets: dict[str, dict[str, Any]] = {}
+    for key in current.keys() | previous.keys():
+        now = sorted(set(current.get(key, [])))
+        history, gone = previous.get(key, ([], 0))
+        gone = 0 if now else gone + 1
+        if gone > _SEEN_GONE_MAX:
+            continue
+        # An empty reading stays: it says the name was read without a value.
+        older = [s for s in history if s != now]
+        rrsets[key] = {"seen": [now, *older][:_SEEN_HISTORY], "gone": gone}
+    path = seen_values_path(state_dir, zone, view)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"version": 1, "rrsets": rrsets}, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def read_seen_values(
+    state_dir: Path, zone: str, view: str | None = None, *, check_keys: bool = True
+) -> dict[str, tuple[RRsetHistory, int]] | None:
+    """``{key: (history, sweeps gone)}``, or None when nothing can be told:
+    no file (first start after an upgrade), an unreadable or unknown one, or,
+    without views, one older than the keys file. The last means an older
+    agent ran since (a downgrade), and its sweeps did not write this file."""
+    path = seen_values_path(state_dir, zone, view)
+    try:
+        if check_keys and view is None:
+            keys = seen_keys_path(state_dir, zone)
+            if keys.stat().st_mtime_ns > path.stat().st_mtime_ns:
+                return None
+        data = json.loads(path.read_text())
+        if data["version"] != 1:
+            return None
+        return {
+            key: (
+                [[(str(t), str(r)) for t, r in s] for s in entry["seen"]],
+                int(entry["gone"]),
+            )
+            for key, entry in data["rrsets"].items()
+        }
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
 def read_seen_keys(state_dir: Path, zone: str) -> set[str] | None:
     """What the last sweep read off ``zone``, or None when nothing is known."""
     try:
@@ -465,6 +546,7 @@ class IngestWorker:
         if not _saw_soa(res.stdout):
             log.warning("dns_ingest_axfr_no_soa", zone=zname)
             return None
+        self._answer = res.stdout
         return parse_axfr(res.stdout, zname)
 
     def _read_live_zone(
@@ -537,6 +619,8 @@ class IngestWorker:
         if targets is None:
             return
         for target in targets:
+            # Set by the BIND9 read only; PowerDNS has no BIND driver to tell.
+            self._answer: str | None = None
             records = self._read_live_zone(target.zone, target.key)
             if records is None:
                 continue
@@ -546,6 +630,16 @@ class IngestWorker:
                 # would overwrite it with that view's records.
                 try:
                     write_seen_keys(self.cfg.state_dir, target.zone, records)
+                except OSError as exc:
+                    log.warning(
+                        "dns_ingest_seen_write_failed", zone=target.zone, error=str(exc)
+                    )
+            # After the keys file, which it must not be older than.
+            if self._answer is not None:
+                try:
+                    write_seen_values(
+                        self.cfg.state_dir, target.zone, self._answer, target.view
+                    )
                 except OSError as exc:
                     log.warning(
                         "dns_ingest_seen_write_failed", zone=target.zone, error=str(exc)
@@ -638,6 +732,8 @@ __all__ = [
     "parse_axfr",
     "parse_pdns_zone",
     "read_seen_keys",
+    "read_seen_values",
     "seen_keys_path",
     "write_seen_keys",
+    "write_seen_values",
 ]

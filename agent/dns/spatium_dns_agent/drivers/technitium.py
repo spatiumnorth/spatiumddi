@@ -1807,7 +1807,7 @@ def _transfer_access(
         names = sorted(set(wanted) | set(own or []))
         if not names:
             return "Deny", [], [], missing
-    elif own and acl and all(a.startswith("!") for a in acl):
+    elif own and all(a.startswith("!") for a in acl):
         return "Allow", [], own, missing
     if not acl:
         return "Deny", [], [], missing

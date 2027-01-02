@@ -863,11 +863,11 @@ def _axfr_grants(
     The source is the one BIND9 renders ``allow-transfer`` from (#734): the
     zone's ``allow_transfer`` when set, else the server options', in BIND's
     vocabulary. A TSIG key is granted only when that list names it (#4568),
-    unlike BIND9, which grants every bundle key: PowerDNS signs the NOTIFY it
-    sends for a zone with the first key in ``TSIG-ALLOW-AXFR``, so a key
-    granted unasked made a secondary that lacks it reject every NOTIFY. The
-    control plane never signs a transfer from a PowerDNS server
-    (``AXFR_TSIG_DRIVERS``), so it needs no grant. PowerDNS's
+    as on BIND9, but with no key of the control plane's own: PowerDNS signs
+    the NOTIFY it sends for a zone with the first key in
+    ``TSIG-ALLOW-AXFR``, so a key granted unasked made a secondary that lacks
+    it reject every NOTIFY. The control plane never signs a transfer from a
+    PowerDNS server (``AXFR_TSIG_DRIVERS``), so it needs no grant. PowerDNS's
     ``ALLOW-AXFR-FROM`` is a list of subnets with no negation and no named
     ACLs, so:
 
