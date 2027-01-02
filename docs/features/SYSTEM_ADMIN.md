@@ -91,7 +91,16 @@ control plane is doing without standing up a separate Prometheus
   no results, and editing what a policy checks (`target_kind`,
   `target_filter`, `check_kind`, `check_args`) clears its last pass
   until it runs again. The conformity PDF reports the same set and
-  prints each policy's as-of time (#2278).
+  prints each policy's as-of time (#2278). **Latest results** on the
+  Conformity page and **Currently failing** on the Dashboard list the
+  same rows, the failures first (#6794); "Every evaluation" on the
+  Conformity page lists the history, in which a failure stays after it
+  was put right. A framework's pass rate is its passes out of what was
+  judged: pass, warn and fail. "Not applicable" is no part of it, and
+  where nothing was judged a dash stands in its place (#6796). The
+  number of "not applicable" results stands beside the rate. A check that
+  broke is counted there too: choose "Not applicable" in the list of
+  results, and its row says "check raised ...".
 - **Copilot Usage** — Operator Copilot token / cost observability.
 
 Backend at `app/api/v1/admin/postgres.py` (5 endpoints) +
@@ -1934,10 +1943,10 @@ proactive: prove steady state and produce the auditor PDF.
   - `e911_port_binding_evidence_fresh` — switch-port ERL bindings sit on devices that are still polled
 - 22 disabled seed policies covering PCI-DSS / HIPAA / SOC2 + the vertical registries: PCI dedicated VRF, PCI owner_assigned, PCI no admin ports, PCI alert coverage, PCI no stale IPs, HIPAA dedicated VRF, internet-facing alert coverage, voice-not-internet-facing, voice subnets reach an ERL, in-use ERLs provider-validated, switch-port ERL bindings on polled devices, multicast-collision-free, audit log immutable, no LAN-wide control-plane ports, AV flows in declared range, AV flows record PTP domain, one BBMD per subnet, unique BACnet device instances, plausible BACnet vendor ids, OT devices match subnet Purdue level, OT subnets declare a zone, fragile subnets marked do-not-probe
 - `pass→fail` transitions emit `AlertEvent` rows against the policy's wired alert rule when set, so conformity drift surfaces in the existing alerts dashboard
-- Append-only `ConformityResult` history indexed twice (by policy and by resource) so both natural drilldowns hit an index — answers "every result for this policy" + "every policy that touched this resource" in O(log n)
+- Append-only `ConformityResult` history indexed twice (by policy and by resource) so both natural drilldowns hit an index — answers "every result for this policy" + "every policy that touched this resource" in O(log n). `GET /conformity/results` answers with that history, newest first; with `?current=true` it answers with what holds now, each enabled policy's most recent evaluation, and `X-Total-Count` says how many results match before `limit` cuts the list (#6794)
 - Auditor-facing **PDF export** via `reportlab` — per-framework summary table, per-policy section with pass / warn / fail counts, enumerated failing rows with diagnostic JSON pretty-printed beneath, trailer with a SHA-256 hash over `(result_id, status)` tuples so the auditor can verify post-generation tampering. `GET /conformity/export.pdf` with optional `?framework=` filter
 - New `conformity` permission resource type plus two new built-in roles: **Auditor** (read-only) suitable for an external auditor account, **Compliance Editor** (admin) for the team that authors and tunes policies
-- Frontend `/admin/conformity` page with per-framework summary cards, policies table (toggle / re-eval / edit / delete inline), filterable results panel with diagnostic JSON drill-in. Platform Insights gains a Conformity card with deep-link
+- Frontend `/admin/conformity` page with per-framework summary cards, policies table (toggle / re-eval / edit / delete inline), filterable results panel (the latest evaluation, or every evaluation) with diagnostic JSON drill-in. Platform Insights gains a Conformity card with deep-link
 
 ### Soft-delete + 30-day Trash
 
