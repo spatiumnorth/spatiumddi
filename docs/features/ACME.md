@@ -281,7 +281,6 @@ server whose renders are slow: an agent receives the record with its
 next render, which takes about 30 s at a million records, so the wait
 is two of that server's slowest recent renders plus 10 s, capped at
 55 s so it ends before the web frontend's 60 s proxy timeout (#1184).
-If the agent is unreachable or the wait runs out, the endpoint
 In a group with views the server has to load the whole config that carries
 the record, so the wait is also for the load (two more renders' worth, still
 capped at 55 s).

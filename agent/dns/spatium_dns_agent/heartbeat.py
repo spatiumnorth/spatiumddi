@@ -139,9 +139,9 @@ class HeartbeatClient:
 
     def report_running(self, report: dict[str, Any]) -> None:
         """Take what the agent now runs (#7660) and, when that or the apply
-        verdict changed, send the next heartbeat now: a record change of a split-horizon group counts as
-        applied, and an ACME wait ends, only once this arrives. Called from the
-        sync thread."""
+        verdict changed, send the next heartbeat now: a record change of a
+        split-horizon group counts as applied, and an ACME wait ends, only once
+        this arrives. Called from the sync thread."""
         self.running_report = report
         noted = (report, self.config_apply.as_dict())
         if noted == self._noted:
