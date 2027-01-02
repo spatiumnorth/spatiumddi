@@ -206,7 +206,8 @@ The spelling is checked on the other ways in as well (#1347):
   one into it, is refused (422) when the group's servers would then drop
   a raw option already stored on one of its scopes: a Windows server
   joining a group whose scopes hold `code:43`, say. The refusal names the
-  scopes and keys, so they can be re-keyed or removed first.
+  scopes and keys. Note their values and remove them, add the server,
+  then set them again in the spelling the group now takes.
 - **The importer.** Options arrive in the source server's spelling (the
   Windows importer keeps an unmapped option as `opt-NN`). They are re-keyed
   to the target group's spelling on commit, and any no server in the group
@@ -2822,9 +2823,17 @@ A scope that an earlier release wrote without a pool keeps handing out the whole
 
 **A server that does not have the scope** (a replaced server, one that joined the group later, or a scope deleted on Windows) gets it from the next save together with its exclusions and reservations, all or nothing, and it is switched on only once they are there (#7386).
 
+**An exclusion outside the scope's range (#7442).** Windows may refuse an excluded range that lies outside the range it hands out. The save goes through, says which server did not take it, and keeps the range in SpatiumDDI: none of those addresses is handed out there anyway. A sync keeps an excluded range that lies wholly outside the scope's range, as it cannot be on the server; one inside the range that was removed on Windows is removed here too.
+
 ### 15.5a When a write fails
 
 A scope, reservation or exclusion save that Windows refuses changes nothing: SpatiumDDI reads each target before writing and puts back what a failed write had already changed, on every server of the group. The error says if a server could not be put back or checked (#6182). An IP address import works row by row: a row whose reservation Windows refuses is not stored as Static DHCP (a new address is stored as `allocated`, an existing one keeps its earlier status and MAC), and the row is listed in the result's errors (#6177).
+
+### 15.5b A sync while SpatiumDDI is writing
+
+A save reaches Windows one cmdlet at a time. A lease pull, manual or periodic, never merges what it read from a server while SpatiumDDI was writing to it (#7443): if a write was under way when the read began, or began before the pull had merged it, the pull changes nothing. **Sync Leases** then answers 409 and says so, and the periodic pull tries again at its next run. A save never waits for a pull. Writes are noted in PostgreSQL, so this holds across API pods and the worker, and a writer that dies leaves nothing locked. A change made on the Windows server itself is not covered by this: it comes in at the next pull as before.
+
+If a save failed and could not be undone, do what its message says before the next sync, which deletes here what the server no longer holds. For a scope the save was creating: delete the half-made scope on Windows, then click **Save**.
 
 ### 15.6 What is not written to Windows
 
@@ -2834,7 +2843,7 @@ There is no config push: Windows DHCP has no whole-config entry point. Scopes (w
 
 Everything above treats Windows as a supported *backend*. When the goal is to stop using it, the guided **Windows cutover** surface (feature module `migration.cutover`, ships **disabled**, `/api/v1/migration/cutover`, superadmin) drives the switch per scope: parity against the live server (lease time, pools, reservations, options), the lease handover, the switch itself, and a decommission checklist.
 
-Two things matter here. The **lease handover** exists because the DHCP importer (§8) deliberately skips live leases — so a naive switch hands clients to a Kea with an empty lease database, and the first renewal offers a fresh pool address to a client still using the one Windows gave it. The handover promotes each live Windows lease to a reservation (stamped `import_source="windows_cutover"`) so a renewing client keeps the address it already holds. And the **switch is ordered**: the Windows scope is deactivated *before* the managed scope is activated, so the two never answer the same subnet at once; if the managed side then fails to come up, the Windows scope is re-activated. Rollback reverses it, with the recovery-time expectation stated as the scope's lease time. See [MIGRATION.md](MIGRATION.md#windows--spatiumddi-cutover-756).
+Two things matter here. The **lease handover** exists because the DHCP importer (§8) deliberately skips live leases — so a naive switch hands clients to a Kea with an empty lease database, and the first renewal offers a fresh pool address to a client still using the one Windows gave it. The handover promotes each live Windows lease to a reservation (stamped `import_source="windows_cutover"`) so a renewing client keeps the address it already holds. And the **switch is ordered**: the Windows scope is deactivated *before* the managed scope is activated, so the two never answer the same subnet at once; if the managed side then fails to come up, the Windows scope is re-activated. A Windows DHCP server or a FortiGate as the managed side has no agent: the handover, the switch and the way back write the scope to it, and the old server is activated again only once that one reads switched off. Rollback reverses it, with the recovery-time expectation stated as the scope's lease time. See [MIGRATION.md](MIGRATION.md#windows--spatiumddi-cutover-756).
 
 ### 15.8 Two or more Windows servers in one group (issue #1110)
 

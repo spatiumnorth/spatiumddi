@@ -358,7 +358,8 @@ async def _wait_cnpg_instances_ready(
     *,
     timeout_s: float,
 ) -> tuple[bool, dict[str, Any]]:
-    """Poll until the CNPG Cluster reads ``readyInstances == spec.instances``.
+    """Poll until the CNPG Cluster reads ``readyInstances == spec.instances``
+    and every standby follows the primary.
 
     Returns ``(ok, detail)``. Reuses ``safety.check_cnpg_instances_ready``,
     the read the post-run verification uses. ``ok`` with no cluster name, a
@@ -366,6 +367,12 @@ async def _wait_cnpg_instances_ready(
     mirroring ``_step_verify_primary_moved``). Any other non-ok verdict —
     short an instance, kubeapi unreachable, a non-200 — keeps polling until
     ``timeout_s``.
+
+    #7069 — CNPG counts a standby as Ready that does not replicate (#2856), and
+    draining the next node would then leave the database one live copy. So once
+    the count is right, ``preflight.check_database_copies`` is asked too: a
+    copy that does not follow is waited for like one that is not Ready. Where
+    that cannot be read, the count stands alone, as before.
 
     Callers run this only where the node being upgraded is SCHEDULABLE:
     after its uncordon, or before its cordon. Waiting while it is cordoned
@@ -377,13 +384,19 @@ async def _wait_cnpg_instances_ready(
     deadline = time.monotonic() + timeout_s
     while True:
         check = safety.check_cnpg_instances_ready(cluster_name, namespace=namespace)
+        waiting_for = check.message
         if check.level == "ok" or (check.level == "warn" and check.detail.get("status") == 404):
-            return True, {
-                "cnpg_ready_instances": check.detail.get("ready_instances"),
-                "cnpg_spec_instances": check.detail.get("spec_instances"),
-            }
+            copies = await preflight.check_database_copies(
+                cluster_name=cluster_name, namespace=namespace
+            )
+            if copies.level != "fail":
+                return True, {
+                    "cnpg_ready_instances": check.detail.get("ready_instances"),
+                    "cnpg_spec_instances": check.detail.get("spec_instances"),
+                }
+            waiting_for = copies.detail["reason"]
         if time.monotonic() >= deadline:
-            return False, {"cnpg_wait_error": check.message, "cnpg_wait_timeout_s": timeout_s}
+            return False, {"cnpg_wait_error": waiting_for, "cnpg_wait_timeout_s": timeout_s}
         await asyncio.sleep(_POLL_INTERVAL_S)
 
 
@@ -553,7 +566,7 @@ async def _step_preflight(
         return step.finish(
             False,
             error=(
-                f"CNPG instances not all ready within {cnpg_timeout_s:.0f}s: "
+                f"CNPG instances not all ready and replicating within {cnpg_timeout_s:.0f}s: "
                 f"{cnpg_detail.get('cnpg_wait_error')}"
             ),
             overall=report.overall,
@@ -1726,8 +1739,8 @@ async def _step_cluster_verify(
         return step.finish(
             False,
             error=(
-                f"CNPG instances not all ready within {cnpg_timeout_s:.0f}s "
-                f"after uncordon: {cnpg_detail.get('cnpg_wait_error')}"
+                f"CNPG instances not all ready and replicating within "
+                f"{cnpg_timeout_s:.0f}s after uncordon: {cnpg_detail.get('cnpg_wait_error')}"
             ),
             **cnpg_detail,
         )

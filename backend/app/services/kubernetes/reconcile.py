@@ -41,6 +41,7 @@ Design notes:
 from __future__ import annotations
 
 import ipaddress
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -70,6 +71,7 @@ from app.services.integration_ownership import (
     drop_wrapper_block,
     follow_resized_networks,
     move_stays_in_space,
+    networks_to_mirror,
     owned_addresses_in_space,
     owned_by_other_integration,
     owned_subnets_in_space,
@@ -83,7 +85,6 @@ from app.services.kubernetes.client import (
     KubernetesClient,
     KubernetesClientError,
 )
-from app.services.lock_order import claim_mirror_subnets
 
 logger = structlog.get_logger(__name__)
 
@@ -417,8 +418,15 @@ async def _apply_blocks_and_subnets(
         summary=summary,
     )
     desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
-    desired_subnets = await claim_mirror_subnets(  # #6273
-        db, cluster.ipam_space_id, desired_subnets, lambda d: d.network, summary.warnings
+    desired_subnets = await networks_to_mirror(
+        db,
+        "kubernetes_cluster_id",
+        cluster.id,
+        cluster.ipam_space_id,
+        desired_subnets,
+        lambda d: d.network,
+        summary.warnings,
+        plan.hold,
     )
     # Load every block in the space so we can do enclosing lookups.
     block_rows = (
@@ -600,6 +608,7 @@ async def _apply_addresses(
     # for the full rationale.
     desired_addrs = list(desired_map.keys())
     claimed_dirty: set[Any] = set()
+    unnamed: dict[tuple[Any, str], IPAddress] = {}
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
@@ -614,6 +623,9 @@ async def _apply_addresses(
                 summary.warnings.append(
                     f"address {row.address} owned by another Kubernetes cluster; not claiming"
                 )
+                continue
+            if row.unnamed_cloud_secondary and row.user_modified_at is None:
+                unnamed[row.subnet_id, str(row.address)] = row
                 continue
             if owned_by_other_integration(row, "kubernetes_cluster_id"):
                 summary.warnings.append(
@@ -667,6 +679,13 @@ async def _apply_addresses(
         if subnet is None:
             summary.skipped_no_subnet += 1
             continue
+        if addr not in current and (subnet.id, addr) in unnamed:
+            # On EKS a pod has a secondary address of its node. The cloud mirror
+            # knows the address, and the cluster whose it is (#7008).
+            current[addr] = row = unnamed[subnet.id, addr]
+            await claim_address(
+                db, row, "kubernetes_cluster_id", cluster.id, desired_map, summary.warnings
+            )
         if addr in current:
             row = current[addr]
             changed = False
@@ -737,6 +756,9 @@ async def _apply_records(
     desired: list[_DesiredRecord],
     summary: ReconcileSummary,
 ) -> None:
+    # Read again: the group may have been changed while the cluster was being
+    # read, and its update handler has then taken the old group's names out.
+    await db.refresh(cluster, ["dns_group_id"])
     if cluster.dns_group_id is None:
         return
 
@@ -840,6 +862,38 @@ async def _apply_records(
             summary.records_created += 1
 
     await queue_mirror_record_changes(db, changes)
+
+
+async def remove_names_left_in_group(
+    db: AsyncSession,
+    cluster: KubernetesCluster,
+    *,
+    old_group_id: uuid.UUID,
+    new_group_id: uuid.UUID | None,
+) -> int:
+    """Take the cluster's names out of the DNS group it is leaving (#7611).
+
+    A name with a zone in the new group stays: the next sync moves it there.
+    Only the change of the group says which one is being left. A sync cannot: a
+    zone that Move zone took elsewhere looks the same to it, and keeps its
+    names. Returns how many were removed.
+    """
+    zones = []
+    if new_group_id is not None:
+        rows = await db.execute(select(DNSZone).where(DNSZone.group_id == new_group_id))
+        zones = list(rows.scalars().all())
+    own = (
+        select(DNSRecord)
+        .join(DNSZone, DNSZone.id == DNSRecord.zone_id)
+        .where(DNSRecord.kubernetes_cluster_id == cluster.id, DNSZone.group_id == old_group_id)
+    )
+    changes = MirrorRecordChanges()
+    for row in (await db.execute(own)).scalars().all():
+        if _find_zone_for_fqdn(zones, row.fqdn) is None:
+            changes.delete(row)
+            await db.delete(row)
+    await queue_mirror_record_changes(db, changes)
+    return len(changes.deletes)
 
 
 # ── Entry point ───────────────────────────────────────────────────────

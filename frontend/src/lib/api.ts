@@ -908,7 +908,9 @@ export interface SubnetReconciliation {
       | "do_not_probe"
       | "discovery_disabled"
       | "subnet_missing"
-      | "subnet_resized";
+      | "subnet_resized"
+      | "too_large"
+      | "ipv6";
   } | null;
   /** Addresses the latest sweep could not ping (#6038). */
   not_probed: number;
@@ -6301,6 +6303,12 @@ export interface DNSServerSyncResult {
   notes?: string[];
   notes_total?: number;
   items: DNSZoneSyncItem[];
+  /** From a sync job, which lists at most 100 zones of each kind: how many
+   *  failed zones, zones with push errors, and zones with repaired records it
+   *  only counted (#7614). */
+  failed_items_more?: number;
+  push_error_items_more?: number;
+  repaired_items_more?: number;
 }
 
 export interface DNSPerServerSyncItem {
@@ -6335,6 +6343,8 @@ export interface DNSSyncJobServerSummary extends Omit<
   zones_on_server_count: number;
   failed_items: DNSZoneSyncItem[];
   failed_items_total: number;
+  /** Of `failed_items_total`, those with an `error`; the rest had push errors. */
+  error_items_total?: number;
   repaired_items?: DNSZoneSyncItem[];
   repaired_items_total?: number;
 }
@@ -6393,6 +6403,13 @@ export function isSyncJobFinished(job: DNSSyncJob): boolean {
   );
 }
 
+function unlistedFailures(r: DNSSyncJobServerSummary) {
+  const listed = r.failed_items.filter((it) => it.error).length;
+  const failed = (r.error_items_total ?? listed) - listed;
+  const all = (r.failed_items_total ?? 0) - r.failed_items.length;
+  return { failed_items_more: failed, push_error_items_more: all - failed };
+}
+
 /** A finished job as the result dialog draws it. Zone rows are the failed
  *  zones only: a 20,000-zone walk does not keep 20,000 rows. */
 export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
@@ -6422,6 +6439,10 @@ export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
         ? {
             ...s.result,
             zones_on_server: [],
+            ...unlistedFailures(s.result),
+            repaired_items_more:
+              (s.result.repaired_items_total ?? 0) -
+              (s.result.repaired_items?.length ?? 0),
             items: [
               ...s.result.failed_items,
               ...(s.result.repaired_items ?? []),
@@ -7738,7 +7759,7 @@ export interface ResolverInfo {
 export interface PropagationResolverResult {
   resolver: string;
   name: string | null;
-  status: "ok" | "nxdomain" | "timeout" | "error";
+  status: "ok" | "nodata" | "nxdomain" | "timeout" | "error";
   rtt_ms: number | null;
   answers: string[];
   error: string | null;
@@ -7812,6 +7833,7 @@ export interface ZoneDnssecInfo {
   dnssec_synced_at: string | null;
   /** #7391 — an unsigned zone's DS set from when it was last unsigned. */
   unsigned_ds_records?: string[];
+  earlier_ds_records?: string[];
   // #4566 — when the DS set replaced an earlier one (keys regenerated or
   // rolled on the server); null for the first DS after signing.
   dnssec_ds_changed_at?: string | null;
@@ -8352,6 +8374,17 @@ export const dnsApi = {
         `/dns/groups/${groupId}/zones/${zoneId}/dnssec/ack-ds-change`,
       )
       .then((r) => r.data),
+  ackZoneDnssecDsRemoved: (
+    groupId: string,
+    zoneId: string,
+    dsRecords: string[],
+  ) =>
+    api
+      .post<ZoneDnssecInfo>(
+        `/dns/groups/${groupId}/zones/${zoneId}/dnssec/ds-removed`,
+        { ds_records: dsRecords },
+      )
+      .then((r) => r.data),
   rolloverZoneDnssecKey: (groupId: string, zoneId: string, keyTag: number) =>
     api
       .post<{
@@ -8824,6 +8857,8 @@ export interface DNSSheetImportPreview {
   unchanged: DNSSheetRecordChange[];
   errors: DNSSheetRowIssue[];
   skipped: DNSSheetRowIssue[];
+  /** What the file's columns mean for the zone, in words (#7275). */
+  notes?: string[];
 }
 
 export interface DNSSheetImportCommit {
@@ -11025,6 +11060,8 @@ export interface DHCPOption {
 }
 
 export interface DHCPScope {
+  // #7442 — on a create / update: what a Windows server did not take.
+  warnings?: string[];
   id: string;
   subnet_id: string;
   // Scopes belong to groups, not individual servers — every member of
@@ -12121,6 +12158,8 @@ export interface DHCPFleetPoolOccupancy {
 }
 
 export interface DHCPPool {
+  // #7442 — on a create / update: what a Windows server did not take.
+  warnings?: string[];
   id: string;
   scope_id: string;
   name: string;
@@ -13584,6 +13623,12 @@ export interface ConformityResult {
   diagnostic: Record<string, unknown> | null;
 }
 
+export interface ConformityResultPage {
+  items: ConformityResult[];
+  /** How many results match in all; null when the server did not count them. */
+  total: number | null;
+}
+
 export interface ConformityFrameworkRollup {
   framework: string;
   policies_total: number;
@@ -13649,6 +13694,10 @@ export const conformityApi = {
     api
       .post<ConformityEvaluateResult>(`/conformity/policies/${id}/evaluate`)
       .then((r) => r.data),
+  // ``current``: only what holds now, each enabled policy's most recent
+  // evaluation, with the number of results that match (X-Total-Count), so a
+  // page can say how many it did not draw. Without it the rows of every
+  // evaluation, which carry no total (#6794).
   listResults: (
     params: {
       policy_id?: string;
@@ -13656,12 +13705,14 @@ export const conformityApi = {
       resource_id?: string;
       status?: ConformityStatus;
       since?: string;
+      current?: boolean;
       limit?: number;
     } = {},
-  ) =>
-    api
-      .get<ConformityResult[]>("/conformity/results", { params })
-      .then((r) => r.data),
+  ): Promise<ConformityResultPage> =>
+    api.get<ConformityResult[]>("/conformity/results", { params }).then((r) => {
+      const total = Number(r.headers?.["x-total-count"] ?? NaN);
+      return { items: r.data, total: Number.isFinite(total) ? total : null };
+    }),
   summary: () =>
     api.get<ConformitySummary>("/conformity/summary").then((r) => r.data),
   listCheckKinds: () =>
@@ -15192,12 +15243,23 @@ export interface CSRImportPayload {
   activate?: boolean;
 }
 
+export interface CertificateActivationRisk {
+  ca_key_unreadable: boolean;
+  /** Remote appliances that could not verify a new certificate. */
+  stranded_appliances: string[];
+}
+
 export const applianceTlsApi = {
   list: () =>
     api.get<ApplianceCertificate[]>("/appliance/tls").then((r) => r.data),
   get: (id: string) =>
     api
       .get<ApplianceCertificateDetail>(`/appliance/tls/${id}`)
+      .then((r) => r.data),
+  // #7305 — what a new Web UI certificate would cost right now.
+  activationRisk: () =>
+    api
+      .get<CertificateActivationRisk>("/appliance/tls/activation-risk")
       .then((r) => r.data),
   // Public certificate PEM, for a standalone agent's TLS_CA_PATH (#4660).
   downloadPem: (id: string) =>
@@ -23981,6 +24043,8 @@ export interface BlockPushOut {
   push_status: BlockPushStatus;
   last_pushed_at: string | null;
   last_error: string | null;
+  /** The device had the value before this block, so a lift leaves it there. */
+  there_before: boolean;
 }
 
 export interface NetworkBlock {

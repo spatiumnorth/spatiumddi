@@ -60,8 +60,10 @@ class FindNetworkBlocksArgs(BaseModel):
         "detect→block loop (#601). Each row carries kind, value, reason, "
         "source (manual / new_device / rogue_dhcp), enabled state, optional "
         "expiry, and the per-target push status (pushed / pending / error) "
-        "on each armed OPNsense firewall / UniFi controller. Use for 'what's "
-        "blocked upstream?' or 'did the block for aa:bb:… land?'. Read-only."
+        "on each armed OPNsense firewall / UniFi controller. A push with "
+        "there_before was on the device before the block, so lifting the block "
+        "leaves it blocked there. Use for 'what's blocked upstream?' or 'did "
+        "the block for aa:bb:… land?'. Read-only."
     ),
     args_model=FindNetworkBlocksArgs,
     category="read",
@@ -114,6 +116,7 @@ async def find_network_blocks(
                         "target_id": str(p.target_id),
                         "push_status": p.push_status,
                         "last_error": p.last_error,
+                        "there_before": p.there_before,
                     }
                     for p in pushes.get(b.id, [])
                 ],

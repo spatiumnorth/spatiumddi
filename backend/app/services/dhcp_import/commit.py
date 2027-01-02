@@ -171,6 +171,9 @@ class CommitScopeResult:
     addresses_freed: list[str] = field(default_factory=list)
     # #6197 — whether the written scope is enabled; None when none was written.
     is_active: bool | None = None
+    # #7576 — MACs whose reservation an Overwrite removed or moved: taken off a
+    # server SpatiumDDI writes itself.
+    stale_macs: list[str] = field(default_factory=list)
     # What happened to the scope's IPAM addresses; joins the result's warnings.
     warnings: list[str] = field(default_factory=list)
 
@@ -2091,6 +2094,7 @@ async def _commit_one_scope(
     addresses_removed: list[str] = []
     addresses_returned: list[str] = []
     pools_removed = reservations_removed = 0
+    stale_macs: list[str] = []
     # Subnets whose counters this scope moves (#3354).
     touched_subnets: set[uuid.UUID] = set()
     # The ``ip_address`` audit rows, added once every address is written:
@@ -2176,6 +2180,13 @@ async def _commit_one_scope(
         await db.refresh(existing, ["pools", "statics"])
         replaced_pools = list(existing.pools)
         replaced_statics = [st for st in existing.statics if st.id in old_static_ids]
+        again = {_reservation_key(r.ip_address, r.mac_address, r.duid) for r in reservations}
+        stale_macs = [
+            str(st.mac_address)
+            for st in replaced_statics
+            if st.mac_address
+            and _reservation_key(st.ip_address, st.mac_address, st.duid) not in again
+        ]
         addresses_removed = [str(p.row.address) for p in overwrite.removed]
         pools_removed, reservations_removed = len(replaced_pools), len(replaced_statics)
         await _lock_overwrite(db, subnet, overwrite, reservations)
@@ -2424,6 +2435,7 @@ async def _commit_one_scope(
         subnet_id=str(subnet.id),
         subnet_created=subnet_created,
         is_active=is_active,
+        stale_macs=stale_macs,
         pools_created=pools_created,
         reservations_created=res_created,
         addresses_kept=addresses_kept,

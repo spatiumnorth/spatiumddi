@@ -817,7 +817,7 @@ async def list_dhcp_mac_blocks(
     ]
     if args.group_id and args.enabled is None and not args.reason:
         wanted = args.mac_address.lower() if args.mac_address else None
-        for server in await server_deny_entries(db, uuid.UUID(args.group_id)):
+        for server in await server_deny_entries(db, uuid.UUID(args.group_id), user):
             if server["error"] or server["read_at"] is None:
                 out.append(
                     {

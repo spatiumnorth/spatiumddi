@@ -41,7 +41,7 @@ from app.core.denial_audit import AgentAuthRefused
 from app.core.dns_names import validate_hostname
 from app.core.http_etag import etag_matches, format_etag
 from app.core.jwt_compat import JWTError
-from app.core.redis_client import make_async_redis
+from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis
 from app.core.versions import is_installed_target
 from app.drivers.dns import get_driver as get_dns_driver
 from app.drivers.dns import is_agentless
@@ -1171,7 +1171,9 @@ async def _bounded_inline(db: AsyncSession, server: DNSServer) -> DNSAgentBundle
     # Any: the redis stubs type eval() as ``Awaitable[str] | str``.
     client: Any = None
     try:
-        client = make_async_redis(settings.redis_url, socket_connect_timeout=2.0)
+        client = make_async_redis(
+            settings.redis_url, socket_connect_timeout=2.0, socket_timeout=ANSWER_TIMEOUT_SECONDS
+        )
         if await client.exists(backoff_key) or not await client.set(
             lock_key, token, nx=True, ex=_INLINE_LOCK_SECONDS
         ):

@@ -2584,6 +2584,18 @@ register(
 # agent config bundle to wake (contrast the DNS / DHCP imports).
 
 
+# How many of a NetBox or phpIPAM import's warnings a proposal shows.
+_IMPORT_WARNINGS = 20
+
+
+def _with_warnings(text: str, preview: Any) -> str:
+    """``text``, and under it what the import renames and what it leaves out (#7157)."""
+    lines = [text, *preview.warnings[:_IMPORT_WARNINGS]]
+    if len(preview.warnings) > _IMPORT_WARNINGS:
+        lines.append(f"And {len(preview.warnings) - _IMPORT_WARNINGS} more warnings.")
+    return "\n".join(lines)
+
+
 class CommitNetboxImportArgs(BaseModel):
     base_url: str = Field(description="NetBox base URL, e.g. https://netbox.example.com")
     token: str = Field(description="NetBox API token (not persisted).")
@@ -2606,7 +2618,8 @@ class CommitNetboxImportArgs(BaseModel):
     status: str | None = Field(default=None, description="NetBox prefix/address status slug.")
     family: Literal[4, 6] | None = Field(default=None, description="Address family filter (4 / 6).")
     within_include: str | None = Field(
-        default=None, description="Only prefixes within (and including) this CIDR."
+        default=None,
+        description="Only prefixes and IP addresses within (and including) this CIDR.",
     )
 
 
@@ -2642,10 +2655,11 @@ async def _netbox_import_pull(db: AsyncSession, args: CommitNetboxImportArgs) ->
 
 def _netbox_preview_text(preview: Any) -> str:
     conflicts = len(preview.conflicts)
-    return (
+    return _with_warnings(
         f"Import {len(preview.subnets)} subnet(s) / {len(preview.addresses)} address(es) / "
         f"{len(preview.blocks)} block(s) / {len(preview.vrfs)} VRF(s) from {preview.source}"
-        + (f"; {conflicts} conflict(s) will be SKIPPED" if conflicts else "")
+        + (f"; {conflicts} conflict(s) will be SKIPPED" if conflicts else ""),
+        preview,
     )
 
 
@@ -2661,7 +2675,8 @@ async def _preview_commit_netbox_import(
     except ValueError as exc:
         return PreviewResult(ok=False, detail=str(exc))
     if not (preview.subnets or preview.addresses or preview.blocks):
-        return PreviewResult(ok=False, detail="No IPAM rows found to import from NetBox")
+        why = _with_warnings("No IPAM rows found to import from NetBox", preview)
+        return PreviewResult(ok=False, detail=why)
     return PreviewResult(ok=True, detail="ready", preview_text=_netbox_preview_text(preview))
 
 
@@ -2673,7 +2688,7 @@ async def _apply_commit_netbox_import(
 
     preview = await _netbox_import_pull(db, args)
     if not (preview.subnets or preview.addresses or preview.blocks):
-        raise ValueError("No IPAM rows found to import from NetBox")
+        raise ValueError(_with_warnings("No IPAM rows found to import from NetBox", preview))
     result = await commit_import(
         db,
         preview=preview,
@@ -2693,6 +2708,7 @@ async def _apply_commit_netbox_import(
         "addresses_created": result.addresses_created,
         "total_skipped": result.total_skipped,
         "total_failed": result.total_failed,
+        "warnings": result.warnings[:_IMPORT_WARNINGS],
     }
 
 
@@ -2791,7 +2807,8 @@ async def _preview_commit_phpipam_import(
     except ValueError as exc:
         return PreviewResult(ok=False, detail=str(exc))
     if not (preview.subnets or preview.addresses or preview.blocks):
-        return PreviewResult(ok=False, detail="No IPAM rows found to import from phpIPAM")
+        why = _with_warnings("No IPAM rows found to import from phpIPAM", preview)
+        return PreviewResult(ok=False, detail=why)
     return PreviewResult(ok=True, detail="ready", preview_text=_netbox_preview_text(preview))
 
 
@@ -2803,7 +2820,7 @@ async def _apply_commit_phpipam_import(
 
     preview = await _phpipam_import_pull(db, args)
     if not (preview.subnets or preview.addresses or preview.blocks):
-        raise ValueError("No IPAM rows found to import from phpIPAM")
+        raise ValueError(_with_warnings("No IPAM rows found to import from phpIPAM", preview))
     result = await commit_import(
         db,
         preview=preview,
@@ -2823,6 +2840,7 @@ async def _apply_commit_phpipam_import(
         "addresses_created": result.addresses_created,
         "total_skipped": result.total_skipped,
         "total_failed": result.total_failed,
+        "warnings": result.warnings[:_IMPORT_WARNINGS],
     }
 
 

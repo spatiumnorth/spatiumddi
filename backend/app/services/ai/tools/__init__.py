@@ -92,6 +92,7 @@ from app.services.ai.tools.base import (
     effective_tool_names,
     is_rate_limit_refusal,
     register_tool,
+    with_limit_note,
 )
 
 __all__ = [
@@ -105,4 +106,5 @@ __all__ = [
     "register_tool",
     "effective_tool_names",
     "is_rate_limit_refusal",
+    "with_limit_note",
 ]

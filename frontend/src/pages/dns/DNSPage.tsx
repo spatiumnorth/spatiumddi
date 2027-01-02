@@ -191,6 +191,7 @@ import {
   type DNSTSIGKey,
   type WindowsDNSCredentials,
   type DNSGroupSyncResult,
+  type DNSServerSyncResult,
   type DNSSyncJob,
   isSyncJobFinished,
   syncJobToGroupResult,
@@ -580,8 +581,11 @@ function CloudSetupGuide({ driver }: { driver: CloudDNSDriver }) {
               <code className="font-mono">
                 route53:ChangeResourceRecordSets
               </code>{" "}
-              on the hosted zone for writes. Then generate an access key and
-              paste the key ID + secret above.
+              for record writes, and{" "}
+              <code className="font-mono">route53:CreateHostedZone</code> +{" "}
+              <code className="font-mono">route53:DeleteHostedZone</code> to add
+              zones and delete them for good (a key without these two cannot).
+              Then generate an access key and paste the key ID + secret above.
             </p>
           </div>
         )}
@@ -643,11 +647,11 @@ function CloudSetupGuide({ driver }: { driver: CloudDNSDriver }) {
               , give it a name and{" "}
               <span className="font-medium text-foreground">Write</span> scope
               (the DNS API rides the same personal access token), then paste it
-              above. The domains you manage must already be added under{" "}
+              above. Domains already under{" "}
               <span className="font-medium text-foreground">
                 Networking → Domains
-              </span>
-              .
+              </span>{" "}
+              can be imported; Add Zone adds a new one there for you.
             </p>
           </div>
         )}
@@ -2972,6 +2976,15 @@ function DnssecCard({
     },
     onError: (e: ApiError) => setError(formatApiError(e, "Acknowledge failed")),
   });
+  const removedDsMut = useMutation({
+    mutationFn: (records: string[]) =>
+      dnsApi.ackZoneDnssecDsRemoved(groupId, zoneId, records),
+    onSuccess: () => {
+      setError(null);
+      invalidate();
+    },
+    onError: (e: ApiError) => setError(formatApiError(e, "Acknowledge failed")),
+  });
   const rolloverMut = useMutation({
     mutationFn: (keyTag: number) =>
       dnsApi.rolloverZoneDnssecKey(groupId, zoneId, keyTag),
@@ -2985,6 +2998,7 @@ function DnssecCard({
   const enabled = info.data?.dnssec_enabled ?? initiallyEnabled;
   const dsRecords = info.data?.dnssec_ds_records ?? [];
   const unsignedDs = info.data?.unsigned_ds_records ?? [];
+  const earlierDs = info.data?.earlier_ds_records ?? [];
   const syncedAt = info.data?.dnssec_synced_at ?? null;
   const dsChangedAt = info.data?.dnssec_ds_changed_at ?? null;
   const keys = info.data?.keys ?? [];
@@ -3204,11 +3218,12 @@ function DnssecCard({
         }
       />
 
-      {!enabled && unsignedDs.length > 0 && (
+      {unsignedDs.length > 0 && (
         <div>
           <div className="mb-1 text-xs text-muted-foreground">
-            DS records the zone had when it was unsigned. None of them may stay
-            at the parent: remove any that is still there.
+            {enabled
+              ? "DS records handed out before, for keys that are being replaced or are gone. Remove any that is still at the parent."
+              : "DS records the zone had when it was unsigned. None of them may stay at the parent: remove any that is still there."}
           </div>
           <ul className="space-y-1">
             {unsignedDs.map((ds, idx) => (
@@ -3218,17 +3233,35 @@ function DnssecCard({
               >
                 <code className="flex-1 break-all font-mono text-[11px]">
                   {ds}
+                  {!enabled && earlierDs.includes(ds) && (
+                    <span className="block font-sans text-muted-foreground">
+                      from an earlier signing
+                    </span>
+                  )}
                 </code>
                 <button
                   type="button"
-                  onClick={() => copyDs(idx, ds)}
+                  // Its own numbers: the signed zone's list below counts
+                  // from 0 too.
+                  onClick={() => copyDs(-1 - idx, ds)}
                   className="shrink-0 rounded border px-2 py-0.5 text-[10px] hover:bg-accent"
                 >
-                  {copiedIdx === idx ? "Copied" : "Copy"}
+                  {copiedIdx === -1 - idx ? "Copied" : "Copy"}
                 </button>
               </li>
             ))}
           </ul>
+          <button
+            type="button"
+            className="mt-1 text-xs underline disabled:opacity-50"
+            disabled={removedDsMut.isPending}
+            onClick={() => removedDsMut.mutate(unsignedDs)}
+            {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
+          >
+            {unsignedDs.length === 1
+              ? "It is gone from the parent"
+              : "All of these are gone from the parent"}
+          </button>
         </div>
       )}
 
@@ -4861,7 +4894,7 @@ const ACK_LABELS: Record<string, string> = {
   dnssec_rollover:
     "I understand this zone will be re-signed with new keys, and DNSSEC validation fails until I publish the new DS record at the registrar.",
   lost_update_grants:
-    "I understand the listed dynamic-update grants will be deleted, and the clients using them can no longer update this zone.",
+    "I understand the listed grants to TSIG keys are lost: a dynamic-update grant is deleted, a key the target's ACL does not name is refused, and the clients using them are turned away.",
   tsig_key_differs:
     "I understand the listed TSIG keys have another secret or algorithm in the target group, and whatever holds the current one is refused after the move.",
 };
@@ -16143,9 +16176,13 @@ export function SyncWithServersResultModal({
   progress?: DNSSyncJob | null;
   onClose: () => void;
 }) {
-  // Zones whose own sync failed, across every server (#4953).
+  // Zones whose own sync failed, across every server (#4953). A job lists
+  // only the first 100 of a server; the rest are counted too (#7614).
+  const failedOf = (res: DNSServerSyncResult | null) =>
+    (res?.items ?? []).filter((it) => it.error).length +
+    Math.max(0, res?.failed_items_more ?? 0);
   const failedZones = (result?.items ?? []).reduce(
-    (n, srv) => n + (srv.result?.items ?? []).filter((it) => it.error).length,
+    (n, srv) => n + failedOf(srv.result),
     0,
   );
   return (
@@ -16274,6 +16311,7 @@ export function SyncWithServersResultModal({
                 key={srv.server_id}
                 className="rounded-md border"
                 open={
+                  failedOf(srv.result) > 0 ||
                   !!srv.error ||
                   (srv.result?.zones_pushed_to_server?.length ?? 0) > 0 ||
                   (srv.result?.zones_imported?.length ?? 0) > 0 ||
@@ -16304,8 +16342,8 @@ export function SyncWithServersResultModal({
                       ? "failed"
                       : srv.result
                         ? `${srv.result.zones_attempted} zone${srv.result.zones_attempted === 1 ? "" : "s"}${
-                            srv.result.items.some((it) => it.error)
-                              ? `, ${srv.result.items.filter((it) => it.error).length} failed`
+                            failedOf(srv.result)
+                              ? `, ${failedOf(srv.result)} failed`
                               : ""
                           }`
                         : "—"}
@@ -16484,6 +16522,33 @@ export function SyncWithServersResultModal({
                             </tbody>
                           </table>
                         </div>
+                      )}
+                      {(srv.result.failed_items_more ?? 0) > 0 && (
+                        <p className="text-[11px] text-muted-foreground">
+                          and {srv.result.failed_items_more} more failed{" "}
+                          {srv.result.failed_items_more === 1
+                            ? "zone"
+                            : "zones"}{" "}
+                          not listed
+                        </p>
+                      )}
+                      {(srv.result.push_error_items_more ?? 0) > 0 && (
+                        <p className="text-[11px] text-muted-foreground">
+                          and {srv.result.push_error_items_more} more{" "}
+                          {srv.result.push_error_items_more === 1
+                            ? "zone"
+                            : "zones"}{" "}
+                          with push errors not listed
+                        </p>
+                      )}
+                      {(srv.result.repaired_items_more ?? 0) > 0 && (
+                        <p className="text-[11px] text-muted-foreground">
+                          and {srv.result.repaired_items_more} more{" "}
+                          {srv.result.repaired_items_more === 1
+                            ? "zone"
+                            : "zones"}{" "}
+                          with repaired records not listed
+                        </p>
                       )}
                     </>
                   )}

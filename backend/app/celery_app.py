@@ -802,6 +802,13 @@ celery_app.conf.update(
             "task": "app.tasks.pcap.prune_captures",
             "schedule": crontab(hour=3, minute=45),
         },
+        # Hourly (:35 UTC), end nmap scans that have waited or run for two
+        # days: their job is lost, and an automatic one holds a profiling
+        # place of its subnet (#7253).
+        "nmap-lost-scans": {
+            "task": "app.tasks.nmap.end_lost_scans",
+            "schedule": crontab(minute=35),
+        },
         # Every 5 min, reap IGMP-snooping membership rows whose
         # ``last_seen_at`` is older than 30 min — see issue #126
         # Phase 4 Wave 2. Manual / sap_announce rows survive.

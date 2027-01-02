@@ -691,8 +691,12 @@ function ConfigureForm({
               Target DHCP server group
             </label>
             <p className="mb-2 text-[11px] text-muted-foreground">
-              Imported scopes land in this group. Pick one with at least one Kea
-              server so the agent renders them on its next sync.
+              Imported scopes land in this group. A Kea server takes them on its
+              next sync. SpatiumDDI writes each enabled scope to a Windows DHCP
+              server or a FortiGate itself during the import, and reports the
+              ones it could not write.
+              {source === "windows_dhcp" &&
+                " A Windows server you import from into its own group is not written."}
             </p>
             <select
               id="dhcpimport-target-dhcp-server-group"

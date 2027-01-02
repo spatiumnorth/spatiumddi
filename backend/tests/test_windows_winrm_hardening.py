@@ -328,6 +328,11 @@ async def _run_push(monkeypatch, *, prev_mac, prev_ip, cur_mac, cur_ip):
 
     monkeypatch.setattr(wt, "push_cloud_scope_upsert", fake_cloud_push)
 
+    async def fake_note_writing(*args, **kwargs):  # #7443, needs a real database
+        return None
+
+    monkeypatch.setattr(wt, "note_writing", fake_note_writing)
+
     class FakeDB:
         async def get(self, model, key):
             return SimpleNamespace(id="s", group_id="g")

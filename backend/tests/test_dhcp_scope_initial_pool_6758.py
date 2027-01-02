@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 import pytest
 from httpx import AsyncClient
@@ -19,7 +20,7 @@ from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 
 @pytest.mark.asyncio
 async def test_a_refused_initial_pool_leaves_no_scope(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     user = User(
         username=f"u-{uuid.uuid4().hex[:8]}",
@@ -54,9 +55,14 @@ async def test_a_refused_initial_pool_leaves_no_scope(
     assert r.status_code == 422 and "not inside" in r.text, r.text
     assert (await db_session.execute(select(DHCPScope))).scalars().all() == []
 
+    async def _push(*_a: Any, warnings: list[str], **_k: Any) -> None:
+        warnings.append("dc1 did not take all of it")
+
+    monkeypatch.setattr("app.api.v1.dhcp.scopes.push_scope_upsert", _push)
     r = await client.post(url, json=body("10.20.21.199"), headers=headers)
     assert r.status_code == 201, r.text
     assert [a["address"] for a in r.json()["initial_pool_existing_ips"]] == ["10.20.21.15"]
+    assert r.json()["warnings"] == ["dc1 did not take all of it"]  # #7442
     (pool,) = (await db_session.execute(select(DHCPPool))).scalars().all()
     assert (str(pool.end_ip), pool.pool_type, pool.name) == ("10.20.21.199", "dynamic", "default")
 

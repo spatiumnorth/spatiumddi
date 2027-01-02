@@ -138,6 +138,7 @@ from app.services.agents.container_oom import (
     verdict_needs_write,
 )
 from app.services.api_token_scopes import token_outbound, token_write
+from app.services.appliance import postgres_instances
 from app.services.appliance.apt import apt_bundle
 from app.services.appliance.ca import (
     ApplianceCAKeyUnreadable,
@@ -2519,6 +2520,10 @@ class SupervisorHeartbeatResponse(BaseModel):
     # HelmChartConfig. ``{}`` / ``enabled: false`` = asynchronous. A
     # supervisor that predates the field ignores it (the key is just unread).
     desired_postgres_synchronous: dict[str, Any] = Field(default_factory=dict)
+    # #7107 — how many replicas stream now, while the setting above is saved
+    # with durability ``required``: the seed asks for no more than there are.
+    # ``None`` = not needed, or not known.
+    postgres_streaming_replicas: int | None = None
     # #272 Phase 9 — dead-node replacement. Hostnames of k8s Nodes the
     # SEED should evict (delete the Node → k3s removes the etcd member).
     # Populated from rows flagged ``evict_requested``; only the
@@ -4381,6 +4386,8 @@ async def _supervisor_heartbeat(
     metallb_bgp_enabled = bool(cfg_row.metallb_bgp_enabled) if cfg_row else False
     metallb_bgp_peers = list(cfg_row.metallb_bgp_peers or []) if cfg_row else []
     metallb_bgp_advertisements = list(cfg_row.metallb_bgp_advertisements or []) if cfg_row else []
+    # #1261 — synchronous Postgres replication (only the seed acts).
+    postgres_synchronous = dict(cfg_row.postgres_synchronous or {}) if cfg_row else {}
     # Issue #165 — operator-set timezone. Empty string = no override.
     # Canonicalised again here: a legacy alias saved before #4416 is still
     # in the column, and the host image would refuse it.
@@ -4634,7 +4641,13 @@ async def _supervisor_heartbeat(
         desired_metallb_bgp_peers=metallb_bgp_peers,
         desired_metallb_bgp_advertisements=metallb_bgp_advertisements,
         metallb_hold_frrk8s_external=_frrk8s_external_hold(row),
-        desired_postgres_synchronous=(dict(cfg_row.postgres_synchronous or {}) if cfg_row else {}),
+        desired_postgres_synchronous=postgres_synchronous,
+        postgres_streaming_replicas=(
+            await postgres_instances.count_streaming_replicas(db)
+            if postgres_synchronous.get("enabled")
+            and postgres_synchronous.get("data_durability") != "preferred"
+            else None
+        ),
         desired_trusted_proxy_cidrs=usable_entries(cfg_row.trusted_proxy_cidrs if cfg_row else []),
         evict_node_names=evict_names,
         replace_node_names=replace_names,
@@ -5800,6 +5813,7 @@ async def delete_appliance(
         )
     )
     await db.commit()
+    await publish_wake(appliance_channel(row.id))
     await start_dns_removals([s.id for s in dns_servers])
     await start_dhcp_removals([s.id for s in dhcp_servers])
     await db.refresh(row)
@@ -5861,6 +5875,7 @@ async def reauthorize_appliance(
         )
     )
     await db.commit()
+    await publish_wake(appliance_channel(row.id))
     await db.refresh(row)
     logger.info(
         "appliance_reauthorized",

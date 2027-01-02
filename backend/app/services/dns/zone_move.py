@@ -192,6 +192,9 @@ class ZoneMovePlan:
     # with neither. So it is remapped by key name, or DELETED.
     acl_rows_remapped: int = 0
     acl_keys_lost: list[str] = field(default_factory=list)
+    #: #7604 — keys a named ACL of the zone's lists grants here and the
+    #: target's ACL of that name does not.
+    acl_list_keys_lost: list[str] = field(default_factory=list)
 
     # Pools follow their zone (they are attached by ``zone_id``, and their
     # health checks run from the control plane rather than the group's
@@ -749,6 +752,77 @@ async def _acl_key_names(db: AsyncSession, zone: DNSZone) -> set[str]:
     return names
 
 
+def _granted_keys(
+    elements: list[tuple[str, bool]],
+    acls: dict[str, list[tuple[str, bool]]],
+    seen: frozenset[str] = frozenset(),
+) -> tuple[set[str], set[str]]:
+    """Normalised names of the TSIG keys an address-match list lets in, with
+    ``*`` for ``any``, and beside ``*`` the keys it refuses all the same: those
+    denied ahead of every ``any`` of the list.
+
+    First match wins, so a negated element takes its keys out of what follows.
+    A negation inside a nested ACL only means "no match" there, as in BIND.
+    """
+    granted: set[str] = set()
+    denied: set[str] = set()
+    refused: set[str] | None = None  # None until an ``any`` is reached
+    for raw, negate in elements:
+        value = (raw or "").strip()
+        negated = negate or value.startswith("!")
+        value = value.lstrip("!").strip()
+        inner: set[str] = set()
+        if key := key_reference(value):
+            keys = {normalize_tsig_name(key)}
+        elif value.lower() == "any":
+            keys = {"*"}
+        elif (name := is_name_reference(value)) and name not in seen:
+            keys, inner = _granted_keys(acls.get(name, []), acls, seen | {name})
+        else:
+            continue
+        if negated:
+            denied |= keys
+            continue
+        if "*" in keys:
+            excluded = (denied | inner) - granted - {"*"}
+            refused = excluded if refused is None else refused & excluded
+        granted |= keys - denied
+    return granted, (refused or set()) - granted
+
+
+def _lets_in(key: str, granted: set[str], refused: set[str]) -> bool:
+    return key in granted or ("*" in granted and key not in refused)
+
+
+async def _acl_list_keys_lost(
+    db: AsyncSession, zone: DNSZone, target_group_id: uuid.UUID
+) -> set[str]:
+    """Keys one of the zone's lists lets in through a named ACL here, and no
+    longer does with the target's ACL of that name (#7604).
+
+    A name the target lacks altogether is ``acl_names_lost``, a refusal.
+    """
+    if not _acl_references(zone):
+        return set()
+    mine = await _acl_definitions(db, zone.group_id)
+    theirs = await _acl_definitions(db, target_group_id)
+    lost: set[str] = set()
+    for values in (zone.allow_query, zone.allow_transfer, zone.also_notify):
+        elements = [(str(v), False) for v in values or []]
+        names = {n for v, _ in elements if (n := is_name_reference(v))}
+        if not names <= theirs.keys():
+            continue
+        here = _granted_keys(elements, mine)
+        there = _granted_keys(elements, theirs)
+        # Named here, or let in by ``any`` here and refused by name there.
+        lost |= {
+            key
+            for key in (here[0] | there[1]) - {"*"}
+            if _lets_in(key, *here) and not _lets_in(key, *there)
+        }
+    return lost
+
+
 async def _source_key_rows(db: AsyncSession, group_id: uuid.UUID) -> dict[str, DNSTSIGKey]:
     rows = (
         await db.execute(
@@ -779,10 +853,16 @@ async def _compare_keys(
     """
     used = await _zone_key_names(db, zone)
     by_acl = await _acl_key_names(db, zone) - used
-    if not used and not by_acl:
+    # An ACL that says ``any`` names no key here and still lets one in.
+    acl_lost = await _acl_list_keys_lost(db, zone, target_group.id)
+    if not used and not by_acl and not acl_lost:
         return
     source = await group_key_material(db, zone.group_id)
     target = await group_key_material(db, target_group.id)
+    # Only a key that is rendered today: defined here, with a secret that opens.
+    plan.acl_list_keys_lost = sorted(
+        name for name in acl_lost if name in source and source[name][1] is not None
+    )
     rows = await _source_key_rows(db, zone.group_id)
     for name in sorted(used | by_acl):
         mine = source.get(name)
@@ -1433,6 +1513,17 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
             f"first with the same name, algorithm and secret."
         )
         plan.required_acknowledgements.append(ACK_LOST_UPDATE_GRANTS)
+
+    if plan.acl_list_keys_lost:
+        plan.warnings.append(
+            f"TSIG key(s) {', '.join(plan.acl_list_keys_lost)} are let in by an ACL of the "
+            f"zone's lists here and not by the target group's ACL of the same name. After the "
+            f"move whatever holds such a key is refused by the target's servers. To keep them "
+            f"working, add them to that ACL in the target first (a key the target does not "
+            f"have is created there with the same name, algorithm and secret)."
+        )
+        if ACK_LOST_UPDATE_GRANTS not in plan.required_acknowledgements:
+            plan.required_acknowledgements.append(ACK_LOST_UPDATE_GRANTS)
 
     if plan.acl_names_lost:
         plan.warnings.append(

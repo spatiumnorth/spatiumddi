@@ -107,7 +107,7 @@ import {
   type AlertEvent,
   type ConfigApplyStatus,
   type AlertRule,
-  type ConformityResult,
+  type ConformityResultPage,
   type ConformitySummary,
   type NetworkDashboardSummary,
   type IntegrationsDashboardSummary,
@@ -136,6 +136,7 @@ import {
 import { DHCPTrafficCard, DNSQueryRateCard } from "@/components/MetricsCharts";
 import { HA_V4_ONLY_NOTE } from "@/lib/dhcpHa";
 import { activityTone } from "@/lib/activity-tone";
+import { passRate, passRateText } from "@/lib/conformity";
 import {
   isPartialApply,
   PARTIAL_APPLY_EXPLAIN,
@@ -3570,7 +3571,11 @@ function ServerRow({
         <StatusIcon className="h-3 w-3 text-muted-foreground/50" />
       </div>
       <span className="w-20 flex-shrink-0 text-right text-muted-foreground">
-        {!isEnabled ? "disabled" : lastSeen ? humanTime(lastSeen) : "never"}
+        {!isEnabled
+          ? "disabled"
+          : lastSeen
+            ? `checked ${humanTime(lastSeen)}`
+            : "never"}
       </span>
     </div>
   );
@@ -5071,7 +5076,7 @@ function ComplianceKpi({
 //
 //   - Per-framework summary cards (pulls /conformity/summary).
 //   - "Generate audit PDF" button (uses the authenticated blob fetch).
-//   - Recent failing results table (top 20 fail status).
+//   - Currently failing: what the Failing card counts, the first 20.
 //   - Quick link to /admin/conformity for full management.
 //
 // The companion Compliance tab covers the static + reactive picture
@@ -5091,9 +5096,11 @@ export function ConformityPanel() {
     refetchInterval: pollUnlessRefused(60_000),
     enabled: moduleOn && gate.may,
   });
-  const failingQ = useQuery<ConformityResult[]>({
-    queryKey: ["conformity-results", "fail-recent"],
-    queryFn: () => conformityApi.listResults({ status: "fail", limit: 20 }),
+  // What fails now, not the newest failures ever recorded (#6794).
+  const failingQ = useQuery<ConformityResultPage>({
+    queryKey: ["conformity-results", "failing-now"],
+    queryFn: () =>
+      conformityApi.listResults({ status: "fail", current: true, limit: 20 }),
     refetchInterval: pollUnlessRefused(60_000),
     enabled: moduleOn && gate.may,
   });
@@ -5137,17 +5144,14 @@ export function ConformityPanel() {
     );
   }
 
+  const failing = failingQ.data?.items ?? [];
+  const failingTotal = failingQ.data?.total ?? 0;
   const summary = summaryQ.data;
-  const totalEvaluated = summary
-    ? summary.overall_pass +
-      summary.overall_warn +
-      summary.overall_fail +
-      summary.overall_not_applicable
-    : 0;
-  const totalPassPct =
-    summary && totalEvaluated > 0
-      ? Math.round((summary.overall_pass / totalEvaluated) * 100)
-      : 0;
+  const overallRate = passRate({
+    pass_count: summary?.overall_pass ?? 0,
+    warn_count: summary?.overall_warn ?? 0,
+    fail_count: summary?.overall_fail ?? 0,
+  });
 
   return (
     <div className="space-y-5">
@@ -5158,11 +5162,12 @@ export function ConformityPanel() {
             Overall pass rate
           </p>
           <p className="mt-2 text-3xl font-bold tabular-nums">
-            {totalEvaluated > 0 ? `${totalPassPct}%` : "—"}
+            {passRateText(overallRate)}
           </p>
           <p className="text-[11px] text-muted-foreground">
             {summary?.overall_pass ?? 0} pass · {summary?.overall_fail ?? 0}{" "}
-            fail · {summary?.overall_warn ?? 0} warn
+            fail · {summary?.overall_warn ?? 0} warn ·{" "}
+            {summary?.overall_not_applicable ?? 0} not applicable
           </p>
         </div>
         <div className="rounded-lg border bg-card p-4">
@@ -5255,13 +5260,7 @@ export function ConformityPanel() {
       {summary && summary.frameworks.length > 0 && (
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
           {summary.frameworks.map((fw) => {
-            const fwTotal =
-              fw.pass_count +
-              fw.warn_count +
-              fw.fail_count +
-              fw.not_applicable_count;
-            const passPct =
-              fwTotal > 0 ? Math.round((fw.pass_count / fwTotal) * 100) : 0;
+            const rate = passRate(fw);
             return (
               <Link
                 key={fw.framework}
@@ -5276,14 +5275,16 @@ export function ConformityPanel() {
                 <p
                   className={cn(
                     "mt-2 text-xl font-bold tabular-nums",
-                    fw.fail_count > 0
-                      ? TONE_CLASS.bad.value
-                      : passPct >= 95
-                        ? TONE_CLASS.good.value
-                        : TONE_CLASS.warn.value,
+                    rate === null
+                      ? "text-muted-foreground"
+                      : fw.fail_count > 0
+                        ? TONE_CLASS.bad.value
+                        : rate >= 95
+                          ? TONE_CLASS.good.value
+                          : TONE_CLASS.warn.value,
                   )}
                 >
-                  {fwTotal === 0 ? "—" : `${passPct}%`}
+                  {passRateText(rate)}
                 </p>
                 <p className="text-[11px] text-muted-foreground">
                   <span className="text-emerald-600 dark:text-emerald-400">
@@ -5296,7 +5297,8 @@ export function ConformityPanel() {
                   ·{" "}
                   <span className="text-red-600 dark:text-red-400">
                     {fw.fail_count}f
-                  </span>
+                  </span>{" "}
+                  · <span>{fw.not_applicable_count}n/a</span>
                 </p>
               </Link>
             );
@@ -5308,7 +5310,7 @@ export function ConformityPanel() {
       <div className="rounded-lg border bg-card">
         <div className="flex items-center justify-between border-b px-4 py-2.5">
           <h3 className="text-xs font-semibold uppercase tracking-wider">
-            Recent failing results
+            Currently failing
           </h3>
           <Link
             to="/admin/conformity"
@@ -5325,15 +5327,15 @@ export function ConformityPanel() {
           <div className="px-4 py-6 text-center text-xs">
             <ListReadError error={failingQ.error} what="failing results" />
           </div>
-        ) : (failingQ.data ?? []).length === 0 ? (
+        ) : failing.length === 0 ? (
           <div className="px-4 py-6 text-center text-xs text-muted-foreground">
             <Check className="mx-auto mb-2 h-4 w-4 text-emerald-500" />
-            Nothing currently failing. Either no policies are enabled, or every
-            evaluated resource is in policy.
+            Nothing currently failing. Either no policies are enabled, or
+            nothing that was judged failed.
           </div>
         ) : (
           <ul className="divide-y max-h-96 overflow-auto">
-            {(failingQ.data ?? []).map((r) => (
+            {failing.map((r) => (
               <li key={r.id} className="px-4 py-2 text-xs">
                 <div className="flex items-baseline justify-between gap-2">
                   <span className="truncate font-medium">
@@ -5349,6 +5351,12 @@ export function ConformityPanel() {
               </li>
             ))}
           </ul>
+        )}
+        {failingTotal > failing.length && (
+          <p className="border-t px-4 py-2 text-[11px] text-muted-foreground">
+            Showing {failing.length} of {failingTotal.toLocaleString()} failing
+            results.
+          </p>
         )}
       </div>
     </div>

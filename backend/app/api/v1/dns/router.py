@@ -350,6 +350,7 @@ from app.services.dns.tld_registry import (
 from app.services.dns.tsig import (
     RESERVED_TSIG_PREFIX,
     group_key_names,
+    group_view_descriptors,
     normalize_tsig_name,
     rotate_group_tsig_key,
     tsig_secret_problem,
@@ -501,6 +502,7 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /groups/{group_id}/zones/{zone_id}/dnssec/unsign": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/dnssec/rollover": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/dnssec/ack-ds-change": _Z,
+    "POST /groups/{group_id}/zones/{zone_id}/dnssec/ds-removed": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/move/preview": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/move/commit": _Z,
     "GET /zone-templates": _Z,
@@ -9210,7 +9212,8 @@ async def update_zone(
                     f"zone {zone.name!r} holds {held} record(s){in_trash}, and a zone's name "
                     "cannot be changed while it does: each record's name, the name IPAM keeps "
                     "on its addresses and the PTR values it published would stay on the old "
-                    "name. Create a zone under the new name and move the records, or delete "
+                    "name. Create a zone under the new name and move the records (Export "
+                    "CSV here, then Import CSV there with the id column cleared), or delete "
                     "them first (and purge them from the Trash)."
                 ),
             )
@@ -9265,14 +9268,18 @@ async def update_zone(
                     f"cannot be changed to {new_type} while it does: a {new_type} zone is "
                     "not one SpatiumDDI serves records from, so they would be stored and "
                     "listed but served by nobody. Delete them first (and purge them from "
-                    "the Trash), or create the zone under the new type and move the records."
+                    "the Trash), or delete the zone and create it again under the new type; "
+                    "the old zone stays in the Trash with its records until it is purged."
                 ),
             )
         if new_type == "primary" and old_type in {"secondary", "stub"} and held == trashed:
             how = (
                 "Pull them first with Sync with server, then change the type."
                 if old_type == "secondary"
-                else "Add its records first, then change the type."
+                else (
+                    "Delete the zone and create it again as a primary zone; the old one "
+                    "stays in the Trash until it is purged."
+                )
             )
             raise HTTPException(
                 status_code=409,
@@ -10441,9 +10448,12 @@ class ZoneDNSSECInfo(BaseModel):
     # regenerated or rolled its keys), so it has to be published at the
     # parent again. None for the first DS after signing.
     dnssec_ds_changed_at: datetime | None = None
-    # #7391 — for an unsigned zone, the DS set it had when last unsigned: what
-    # to look for, and remove, at the parent.
+    # #7391 — the DS records unsigns of the zone cleared: what to look for, and
+    # remove, at the parent. While the zone is signed, only those of a key
+    # that is not in use again (#7605).
     unsigned_ds_records: list[str] = []
+    # #7605 — the ones among them that are not of the last unsign.
+    earlier_ds_records: list[str] = []
     keys: list[DNSSECKeyState] = []
     # #1762 — the zone is signed and its group has more than one DNS server,
     # each signing with its own keys; ``signing_servers`` is that count.
@@ -10556,10 +10566,12 @@ async def get_zone_dnssec_info(
     )
     signers = await dnssec_signers.signing_server_count(db, zone.group_id)
     unmanaged = bool(await dnssec_signers.unmanaged_signing_group_ids(db, {zone.group_id}))
+    left_ds, earlier_ds = await dnssec_signers.unsigned_ds_records(db, zone)
     return ZoneDNSSECInfo.model_validate(
         {
             "dnssec_ds_changed_at": await dnssec_signers.ds_changed_at(db, zone),
-            "unsigned_ds_records": await dnssec_signers.unsigned_ds_records(db, zone),
+            "unsigned_ds_records": left_ds,
+            "earlier_ds_records": earlier_ds,
             "dnssec_multi_signer": bool(zone.dnssec_enabled) and signers > 1,
             "signing_servers": signers,
             "signing_unmanaged": unmanaged,
@@ -10622,6 +10634,51 @@ async def acknowledge_zone_dnssec_ds_change(
         )
     )
     await db.commit()
+    return await get_zone_dnssec_info(group_id, zone_id, db, current_user)
+
+
+class DNSSECRemovedDSRequest(BaseModel):
+    #: The records the operator was shown, so one that an unsign adds
+    #: meanwhile is not dropped with them.
+    ds_records: list[str]
+
+
+@router.post(
+    "/groups/{group_id}/zones/{zone_id}/dnssec/ds-removed",
+    response_model=ZoneDNSSECInfo,
+)
+@token_write("Records the operator's DS-removed-at-parent statement as an audit row")
+async def acknowledge_zone_dnssec_ds_removed(
+    group_id: uuid.UUID,
+    zone_id: uuid.UUID,
+    body: DNSSECRemovedDSRequest,
+    db: DB,
+    current_user: SuperAdmin,
+) -> ZoneDNSSECInfo:
+    """The operator removed these DS records of an unsign at the parent (#7605).
+
+    They leave the DNSSEC card. SpatiumDDI cannot see the parent zone, so this
+    is the operator's word, recorded in the audit log; a later unsign that
+    clears one of them names it again.
+    """
+    zone = await _require_zone(group_id, zone_id, db, current_user)
+    left, _ = await dnssec_signers.unsigned_ds_records(db, zone)
+    removed = [d for d in left if d in set(body.ds_records)]
+    if removed:
+        db.add(
+            AuditLog(
+                user_id=current_user.id,
+                user_display_name=current_user.display_name,
+                auth_source=current_user.auth_source,
+                action=dnssec_signers.DS_REMOVED_AUDIT_ACTION,
+                resource_type="dns_zone",
+                resource_id=str(zone.id),
+                resource_display=zone.name,
+                new_value={"ds_records": removed},
+                result="success",
+            )
+        )
+        await db.commit()
     return await get_zone_dnssec_info(group_id, zone_id, db, current_user)
 
 
@@ -10859,6 +10916,9 @@ class ZoneMovePreviewResponse(BaseModel):
     records_widened_by_view: dict[str, int]
     acl_rows_remapped: int
     acl_keys_lost: list[str]
+    #: #7604 — TSIG key names the target's ACL of the same name does not let in
+    #: (needs the ``lost_update_grants`` acknowledgement).
+    acl_list_keys_lost: list[str] = []
     pools_repointed: int
     zone_state_rows: int
     pending_ops: int
@@ -10932,6 +10992,7 @@ class ZoneMovePreviewResponse(BaseModel):
             records_widened_by_view=plan.records_widened_by_view,
             acl_rows_remapped=plan.acl_rows_remapped,
             acl_keys_lost=plan.acl_keys_lost,
+            acl_list_keys_lost=plan.acl_list_keys_lost,
             pools_repointed=plan.pools_repointed,
             zone_state_rows=plan.zone_state_rows,
             pending_ops=plan.pending_ops,
@@ -11181,6 +11242,7 @@ async def move_zone_commit(
                     "records_cleared_inert": plan.records_cleared_inert,
                     "acl_rows_remapped": plan.acl_rows_remapped,
                     "acl_keys_lost": plan.acl_keys_lost,
+                    "acl_list_keys_lost": plan.acl_list_keys_lost,
                     "tsig_keys_copied": plan.keys_to_copy,
                     "tsig_keys_differ": plan.keys_differ,
                     "pools_repointed": plan.pools_repointed,
@@ -15597,6 +15659,9 @@ class SheetImportPreviewResponse(BaseModel):
     errors: list[SheetRowIssue]
     # Rows / records left alone on purpose, each with its reason.
     skipped: list[SheetRowIssue]
+    # #7275 — what the file's columns mean for the zone, in words: a heading
+    # that was not read, what the records keep, new records without a view.
+    notes: list[str] = Field(default_factory=list)
 
 
 class SheetImportCommitResponse(BaseModel):
@@ -15609,6 +15674,8 @@ class SheetImportCommitResponse(BaseModel):
     deleted: int
     unchanged: int
     skipped: list[SheetRowIssue] = Field(default_factory=list)
+    # As in the preview (#7275).
+    notes: list[str] = Field(default_factory=list)
     target_serial: int | None = None
     provider_warning: str | None = None
     # #6242 — see ``RecordResponse.zone_warning``.
@@ -15797,6 +15864,8 @@ async def _plan_sheet_import(
         views_by_name={v.name: v.id for v in views},
         mode=mode,
         validate=_sheet_row_validator(zone, gated, needs_absolute, await _ttl_limited(db, zone)),
+        view_descs=await group_view_descriptors(db, zone.group_id),
+        zone_view_id=zone.view_id,
     )
     return fmt, plan, {v.id: v.name for v in views}
 
@@ -15885,6 +15954,7 @@ async def import_zone_spreadsheet_preview(
         ],
         errors=[_sheet_issue(i) for i in plan.errors],
         skipped=[_sheet_issue(i) for i in plan.skipped],
+        notes=plan.notes,
     )
 
 
@@ -15966,7 +16036,7 @@ async def import_zone_spreadsheet_commit(
             (
                 u.candidate.record_type,
                 u.candidate.value if "value" in u.changed else None,
-                u.candidate.ttl,
+                u.candidate.ttl if "ttl" in u.changed else None,
             )
             for u in plan.updates
         ],
@@ -16103,6 +16173,7 @@ async def import_zone_spreadsheet_commit(
         deleted=len(plan.deletes),
         unchanged=len(plan.unchanged),
         skipped=[_sheet_issue(i) for i in plan.skipped],
+        notes=plan.notes,
         target_serial=target_serial,
         provider_warning=provider_warning,
         zone_warning=zone_warning,

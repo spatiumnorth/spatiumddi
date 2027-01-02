@@ -863,6 +863,7 @@ async def preview_dns_zone_move(
         "records_widened_by_view": plan.records_widened_by_view,
         "acl_rows_remapped": plan.acl_rows_remapped,
         "acl_keys_lost": plan.acl_keys_lost,
+        "acl_list_keys_lost": plan.acl_list_keys_lost,
         "pools_repointed": plan.pools_repointed,
         "dnssec_signed": plan.dnssec_signed,
         "acme_accounts": plan.acme_accounts,
@@ -1278,6 +1279,7 @@ class ExportDNSZoneRecordsArgs(BaseModel):
     args_model=ExportDNSZoneRecordsArgs,
     category="dns",
     module="core.dns",
+    tells_when_cut=True,  # ``truncated``
 )
 async def export_dns_zone_records(
     db: AsyncSession, user: User, args: ExportDNSZoneRecordsArgs

@@ -28,10 +28,10 @@ What this module does NOT do:
 
 * Roll back on Deployment failure. If the helm upgrade trips an
   ImagePullBackOff or the migrate Job fails, the orchestrator flips
-  the run to ``state='failed'`` + the operator owns recovery (helm
-  rollback / debug). Auto-rollback would mean the operator's chart
-  customisations get undone every time something hiccups; the issue
-  body's "forward-fix policy" decision applies here.
+  the run to ``state='failed'`` + the operator owns recovery (debug,
+  then have k3s apply the chart again). Auto-rollback would mean the
+  operator's chart customisations get undone every time something
+  hiccups; the issue body's "forward-fix policy" decision applies here.
 * Reconcile rouge HelmChartConfig writes from other operators.  We
   parse-modify-dump the existing valuesContent so supervisor-written
   cp-size / VIP overrides survive; the orchestrator owns just the
@@ -268,7 +268,7 @@ async def _wait_for_migrate_job(
                 return True, "succeeded", None
             if terminal == "failed":
                 # Cluster-side migrate failure — operator needs to
-                # debug + helm-rollback / re-run. We report cleanly.
+                # debug + have k3s apply the chart again. We report cleanly.
                 return False, "failed", f"migrate Job {name} failed"
         await asyncio.sleep(_POLL_INTERVAL_S)
     return False, None, f"timed out polling migrate Job {job_name or release!r}"

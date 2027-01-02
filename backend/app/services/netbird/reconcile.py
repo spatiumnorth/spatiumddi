@@ -60,6 +60,7 @@ from app.services.integration_ownership import (
     address_taken,
     addresses_in_space,
     move_stays_in_space,
+    networks_to_mirror,
     owned_addresses_in_space,
     owned_by_other_integration,
     owned_subnets_in_space,
@@ -68,7 +69,6 @@ from app.services.integration_ownership import (
     unowned_subnets_at,
 )
 from app.services.ipam.utilization import counts_toward_utilization
-from app.services.lock_order import claim_mirror_subnets
 from app.services.netbird.client import (
     NetbirdClient,
     NetbirdClientError,
@@ -227,8 +227,14 @@ async def _ensure_block_and_subnet(
         summary.warnings.append(f"unparseable CIDR on instance: {cidr!r}")
         return None
     cidr_norm = str(net)
-    if not await claim_mirror_subnets(  # #6273
-        db, instance.ipam_space_id, [cidr_norm], str, summary.warnings
+    if not await networks_to_mirror(
+        db,
+        "netbird_instance_id",
+        instance.id,
+        instance.ipam_space_id,
+        [cidr_norm],
+        str,
+        summary.warnings,
     ):
         return None
 

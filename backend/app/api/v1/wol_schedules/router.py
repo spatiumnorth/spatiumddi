@@ -980,6 +980,11 @@ async def delete_calendar(calendar_id: uuid.UUID, db: DB, current_user: CurrentU
     await db.commit()
 
 
+# The web server ends a request after 60 s, so Sync now gives the calendar's
+# server less than that, or its answer is never seen (#6946).
+SYNC_NOW_FETCH_SECONDS = 20.0
+
+
 @router.post(
     "/calendars/{calendar_id}/sync-now",
     response_model=CalendarSyncResult,
@@ -1005,7 +1010,7 @@ async def sync_calendar_now(
     try:
         # force=True: an explicit operator click may legitimately empty a
         # cleared calendar (the beat sweep keeps the zero-result guard).
-        summary = await sync_calendar(db, row, force=True)
+        summary = await sync_calendar(db, row, force=True, fetch_deadline=SYNC_NOW_FETCH_SECONDS)
     except Exception as exc:  # noqa: BLE001 — transient re-raise from the reconciler
         await db.refresh(row)
         write_audit(

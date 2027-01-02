@@ -31,7 +31,7 @@ vi.mock("@/lib/api", async () => {
       listPolicies: () => m.policies(),
       summary: vi.fn().mockResolvedValue(null),
       listCheckKinds: vi.fn().mockResolvedValue([]),
-      listResults: vi.fn().mockResolvedValue([]),
+      listResults: vi.fn().mockResolvedValue({ items: [], total: 0 }),
       exportPdf: (f?: string) => m.exportPdf(f),
     },
     e911Api: {

@@ -39,6 +39,7 @@ class FindCTWatchDomainsArgs(BaseModel):
         "Read-only; reads stored state and does not query any CT log."
     ),
     args_model=FindCTWatchDomainsArgs,
+    rows_key="domains",
     category="security",
     default_enabled=True,
     module=_MODULE,

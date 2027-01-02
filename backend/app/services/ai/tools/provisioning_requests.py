@@ -120,6 +120,7 @@ class FindProvisioningRequestsArgs(BaseModel):
     category="read",
     default_enabled=True,
     module=MODULE,
+    tells_when_cut=True,  # ``total``
 )
 async def find_provisioning_requests(
     db: AsyncSession, user: User, args: FindProvisioningRequestsArgs

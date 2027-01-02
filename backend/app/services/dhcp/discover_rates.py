@@ -305,12 +305,16 @@ async def watch_status(db: AsyncSession) -> dict[str, Any]:
 
     ``warning`` is set only when nothing is: the rule is then enabled (or about
     to be) with no data source behind it. An agent that never reported
-    (``discover_watch_state`` NULL) is not counted as running.
+    (``discover_watch_state`` NULL) is not counted as running, and nor is a
+    server the health check no longer hears from: its last word stands for
+    good (#7343).
     """
     servers = (await db.execute(select(DHCPServer))).scalars().all()
     kea = [s for s in servers if s.driver == "kea"]
     agentless = [s for s in servers if s.driver != "kea"]
-    running = [s.name for s in kea if s.discover_watch_state == "running"]
+    said_running = [s for s in kea if s.discover_watch_state == "running"]
+    gone = [s.name for s in said_running if s.status == "unreachable"]
+    running = [s.name for s in said_running if s.status != "unreachable"]
     failed = [s.name for s in kea if s.discover_watch_state == "failed"]
     warning: str | None = None
     if not running:
@@ -329,6 +333,8 @@ async def watch_status(db: AsyncSession) -> dict[str, Any]:
             )
             if failed:
                 warning += " Could not start on: " + ", ".join(sorted(failed)) + "."
+            if gone:
+                warning += " It ran on, but nothing is heard from: " + ", ".join(sorted(gone)) + "."
         if agentless:
             warning += " Windows DHCP servers cannot be watched."
     return {

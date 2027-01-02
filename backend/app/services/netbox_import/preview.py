@@ -19,8 +19,9 @@ in hand lives here, not in the pure mappers:
 * **Space assignment** — ``space_strategy="per_vrf"`` synthesises one
   :class:`ImportedSpace` per VRF (linked via ``vrf_name``) plus one
   ``"Global"`` space for the vrf=null table + aggregates; each prefix /
-  address resolves its ``space_name`` from its VRF. ``space_strategy=
-  "single"`` collapses everything into the operator-chosen
+  address resolves its ``space_name`` from its VRF. Two VRFs may have one
+  name in NetBox, so ``names.py`` gives each a name of its own (#7157).
+  ``space_strategy="single"`` collapses everything into the operator-chosen
   ``target_space_id`` space and the IR carries no ``ImportedSpace`` rows
   (the committer reuses the existing target space).
 * **Block-vs-subnet decision** — :func:`classify_prefixes` runs over the
@@ -39,7 +40,10 @@ dropping it silently.
 
 from __future__ import annotations
 
+import ipaddress
 import uuid
+from collections.abc import Awaitable
+from dataclasses import replace
 from typing import Any
 
 import structlog
@@ -55,8 +59,9 @@ from .canonical import (
     ImportedVRF,
     ImportPreview,
 )
-from .client import PULL_CEILING, NetBoxClient
+from .client import PULL_CEILING, NetBoxClient, NetBoxClientError, NetBoxFilterError
 from .fetch import (
+    count_addresses_without_tenant,
     fetch_aggregates,
     fetch_ip_addresses,
     fetch_ip_ranges,
@@ -67,6 +72,7 @@ from .fetch import (
     fetch_vlans,
     fetch_vrfs,
 )
+from .hosts import with_a_subnet
 from .mapping import (
     classify_prefixes,
     map_address,
@@ -79,6 +85,7 @@ from .mapping import (
     map_vlan,
     map_vrf,
 )
+from .names import VRFNames
 
 logger = structlog.get_logger(__name__)
 
@@ -88,14 +95,117 @@ logger = structlog.get_logger(__name__)
 GLOBAL_SPACE_NAME = "Global"
 
 
-def _space_name_for_vrf(vrf_id: Any, vrf_id_to_name: dict[Any, str]) -> str:
-    """Resolve the IPSpace name for a prefix/address by its VRF id.
+class BadFilterError(ValueError):
+    """A filter that nothing in a NetBox can match (#7159). It says what to type."""
 
-    ``vrf_id=None`` (the NetBox global table) → the Global space.
+
+def _slice(within: str | None) -> str | None:
+    """The network in Within (CIDR), as NetBox reads it. ``None`` when it is empty.
+
+    NetBox answers one that is no network with an empty list, which looks like
+    a NetBox with nothing in it.
     """
-    if vrf_id is None:
-        return GLOBAL_SPACE_NAME
-    return vrf_id_to_name.get(vrf_id, GLOBAL_SPACE_NAME)
+    if not within or not within.strip():
+        return None
+    try:
+        return str(ipaddress.ip_network(within.strip(), strict=False))
+    except ValueError:
+        raise BadFilterError(
+            f"Within (CIDR) takes one network, such as 10.0.0.0/8. {within!r} is not one."
+        ) from None
+
+
+async def _if_it_has_the_status(
+    pull: Awaitable[list[dict[str, Any]]],
+) -> list[dict[str, Any]] | None:
+    """The rows of a list, ``None`` when it does not know the status (#7159).
+
+    NetBox's prefixes and addresses have statuses of their own, and its
+    administrator can add some. So the list is asked, and may refuse.
+    """
+    try:
+        return await pull
+    except NetBoxFilterError as refusal:
+        if refusal.fields != {"status"}:
+            raise
+        return None
+
+
+async def _rows_in_scope(
+    nb: NetBoxClient, *, tenant_id: int | None, status: str | None, **more: Any
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
+    """The prefixes and addresses that the filters let through, and what to say of these."""
+    more |= {"tenant_id": tenant_id, "status": status}
+    prefixes = await _if_it_has_the_status(fetch_prefixes(nb, **more))
+    addresses = await _if_it_has_the_status(fetch_ip_addresses(nb, **more))
+    if prefixes is None and addresses is None:
+        raise BadFilterError(
+            f"NetBox has no status {status!r}, neither for prefixes nor for IP addresses. "
+            "A standard NetBox has container, active, reserved and deprecated for prefixes, "
+            "and active, reserved, deprecated, dhcp and slaac for IP addresses."
+        )
+    notes = []
+    if prefixes is None:
+        notes.append(
+            f"NetBox's prefixes have no status {status!r}, so this import has none. "
+            "It brings the addresses that have a subnet here already."
+        )
+    if addresses is None:
+        notes.append(f"NetBox's IP addresses have no status {status!r}, so this import has none.")
+
+    # ── Pull-ceiling guard (§3.8) — committer has no per-row cap, so the
+    # pull side is where we protect the worker from an OOM. ──
+    pulled_rows = len(prefixes or []) + len(addresses or [])
+    if pulled_rows > PULL_CEILING:
+        raise NetBoxClientError(
+            f"NetBox pull would import {pulled_rows} prefix+address rows, over the "
+            f"{PULL_CEILING} ceiling. Narrow the import with a vrf / tenant / status / "
+            "family / within_include filter and re-run."
+        )
+
+    if tenant_id is not None and prefixes and addresses is not None:
+        notes += await _note_on_the_tenant(nb, prefixes, status)
+    return prefixes or [], addresses or [], notes
+
+
+async def _note_on_the_tenant(
+    nb: NetBoxClient, prefixes: list[dict[str, Any]], status: str | None
+) -> list[str]:
+    """One line, when the tenant filter leaves out addresses in ``prefixes`` (#7159).
+
+    It is only a help, and the prefixes and addresses are here by then. So the
+    import goes on without it when NetBox does not answer.
+    """
+    try:
+        left_out, all_of_them = await count_addresses_without_tenant(nb, prefixes, status=status)
+    except NetBoxClientError as exc:
+        logger.warning("netbox_import.tenant_count_failed", endpoint=nb.base_url, error=str(exc))
+        return []
+    if not left_out:
+        return []
+    return [
+        f"{'' if all_of_them else 'At least '}{left_out} address(es) in this tenant's prefixes "
+        "have no tenant of their own in NetBox, so the tenant filter leaves them out. To import "
+        "them too, import again with a prefix in Within (CIDR) and without the tenant."
+    ]
+
+
+async def _vrfs_not_listed(
+    nb: NetBoxClient, raw_vrfs: list[dict[str, Any]], rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The VRFs that ``rows`` are in and ``raw_vrfs`` does not have (#7157).
+
+    The tenant filter holds for the VRFs too, but a tenant's prefix may be in a
+    VRF that is not the tenant's. A VRF that this token may not list is taken
+    from the short form that the prefix has of it.
+    """
+    listed = {v.get("id") for v in raw_vrfs}
+    missing = {
+        r["vrf"]["id"]: r["vrf"] for r in rows if r.get("vrf") and r["vrf"]["id"] not in listed
+    }
+    if missing:
+        missing.update({v["id"]: v for v in await fetch_vrfs(nb) if v["id"] in missing})
+    return list(missing.values())
 
 
 async def preview_netbox_import(
@@ -126,11 +236,12 @@ async def preview_netbox_import(
 
     ``filters`` forwards the operator's scope slice (``vrf_id`` /
     ``tenant_id`` / ``status`` / ``family`` / ``within_include``) to the
-    prefix / address / vrf / tenant pulls.
+    prefix / address / aggregate / vrf / tenant pulls.
 
     Raises :class:`NetBoxClientError` on an unreachable / unauthorised
-    NetBox. The pull ceiling (:data:`PULL_CEILING`) caps total
-    prefixes + addresses — over the ceiling the preview raises and asks
+    NetBox, and :class:`BadFilterError` on a status that neither list has or
+    a Within that is no network. The pull ceiling (:data:`PULL_CEILING`) caps
+    total prefixes + addresses — over the ceiling the preview raises and asks
     the operator to narrow scope with filters.
     """
     # local import so this module imports cleanly without the commit
@@ -142,21 +253,25 @@ async def preview_netbox_import(
     tenant_filter = filters.get("tenant_id")
     status_filter = filters.get("status")
     family_filter = filters.get("family")
-    within_include = filters.get("within_include")
+    within_include = _slice(filters.get("within_include"))
 
     warnings: list[str] = []
+    # Of the warnings, those on what is left out and where VRFs end up.
+    first: list[str] = []
 
     async with NetBoxClient(base_url=base_url, token=token, verify_tls=verify_tls) as nb:
         version = await nb.detect_version()
 
         # ── Dependency-ordered pulls. tenants → regions → sites → vrfs →
-        # aggregates → prefixes → ip-ranges → ip-addresses → vlans. ──
+        # aggregates → prefixes → ip-addresses → ip-ranges → vlans. ──
         raw_tenants = await fetch_tenants(nb, tenant_id=tenant_filter)
         raw_regions = await fetch_regions(nb)
         raw_sites = await fetch_sites(nb)
         raw_vrfs = await fetch_vrfs(nb, tenant_id=tenant_filter)
-        raw_aggregates = await fetch_aggregates(nb, tenant_id=tenant_filter)
-        raw_prefixes = await fetch_prefixes(
+        raw_aggregates = await fetch_aggregates(
+            nb, tenant_id=tenant_filter, family=family_filter, within_include=within_include
+        )
+        raw_prefixes, raw_addresses, notes = await _rows_in_scope(
             nb,
             vrf_id=vrf_filter,
             tenant_id=tenant_filter,
@@ -164,27 +279,12 @@ async def preview_netbox_import(
             family=family_filter,
             within_include=within_include,
         )
-        raw_ip_ranges = await fetch_ip_ranges(nb, vrf_id=vrf_filter)
-        raw_addresses = await fetch_ip_addresses(
-            nb,
-            vrf_id=vrf_filter,
-            tenant_id=tenant_filter,
-            status=status_filter,
-            family=family_filter,
+        first += notes
+        raw_ip_ranges = await fetch_ip_ranges(
+            nb, vrf_id=vrf_filter, family=family_filter, within_include=within_include
         )
+        raw_vrfs += await _vrfs_not_listed(nb, raw_vrfs, [*raw_prefixes, *raw_addresses])
         raw_vlans = await fetch_vlans(nb)
-
-    # ── Pull-ceiling guard (§3.8) — committer has no per-row cap, so the
-    # pull side is where we protect the worker from an OOM. ──
-    pulled_rows = len(raw_prefixes) + len(raw_addresses)
-    if pulled_rows > PULL_CEILING:
-        from .client import NetBoxClientError
-
-        raise NetBoxClientError(
-            f"NetBox pull would import {pulled_rows} prefix+address rows, over the "
-            f"{PULL_CEILING} ceiling. Narrow the import with a vrf / tenant / status / "
-            "family / within_include filter and re-run."
-        )
 
     # ── Customers ───────────────────────────────────────────────────── #
     customers: list[ImportedCustomer] = []
@@ -222,25 +322,25 @@ async def preview_netbox_import(
         if s.code:
             site_codes_seen.add(s.code)
 
-    # ── VRFs ────────────────────────────────────────────────────────── #
-    vrfs: list[ImportedVRF] = []
-    vrf_id_to_name: dict[Any, str] = {}
-    for v in raw_vrfs:
-        iv = map_vrf(v)
-        if iv.name:
-            vrfs.append(iv)
-            if iv.netbox_id is not None:
-                vrf_id_to_name[iv.netbox_id] = iv.name
+    # ── VRFs, each under a name of its own (#7157) ───────────────────── #
+    use_per_vrf = space_strategy == "per_vrf"
+    # By id: a row that moves while NetBox pages can be listed twice.
+    found = {iv.netbox_id: iv for iv in map(map_vrf, raw_vrfs) if iv.name}
+    names = await VRFNames.here(db, list(found.values()), source="netbox")
+    if use_per_vrf:
+        await names.name_spaces(db, reserved=GLOBAL_SPACE_NAME)
+    first += names.notes(reserved=GLOBAL_SPACE_NAME if use_per_vrf else None)
+    vrfs: list[ImportedVRF] = [replace(n.vrf, name=n.name) for n in names.all]
+    space_of_vrf: dict[Any, str] = {n.vrf.netbox_id: n.space for n in names.all}
 
     # ── Space strategy ─────────────────────────────────────────────────
     spaces: list[ImportedSpace] = []
-    use_per_vrf = space_strategy == "per_vrf"
     if use_per_vrf:
         # One IPSpace per VRF (linked via vrf_name) + a Global space.
         for iv in vrfs:
             spaces.append(
                 ImportedSpace(
-                    name=iv.name,
+                    name=space_of_vrf[iv.netbox_id],
                     vrf_name=iv.name,
                     is_default=False,
                     customer_name=iv.customer_name,
@@ -276,7 +376,9 @@ async def preview_netbox_import(
             # carry None so nothing in the IR pins a per-VRF space.
             return None
         vrf_id = vrf_brief.get("id") if isinstance(vrf_brief, dict) else None
-        return _space_name_for_vrf(vrf_id, vrf_id_to_name)
+        # ``None`` for a VRF without a name: the commit then says that it has no
+        # space for the row, where Global would take it for one in no VRF.
+        return GLOBAL_SPACE_NAME if vrf_id is None else space_of_vrf.get(vrf_id)
 
     # ── VLANs (synthetic router) — dedupe on vid + name ────────────────
     vlans: list[ImportedVLAN] = []
@@ -321,6 +423,8 @@ async def preview_netbox_import(
         if not use_per_vrf:
             ib.space_name = None
         blocks.append(ib)
+
+    aggregates = len(blocks)
 
     # ── Prefixes → blocks / subnets (classify whole pull parent-first) ──
     decisions = classify_prefixes(raw_prefixes)
@@ -386,6 +490,16 @@ async def preview_netbox_import(
         # most-specific imported subnet regardless.
         ia.space_name = _space_for(ip.get("vrf"))
         addresses.append(ia)
+    addresses, lost = await with_a_subnet(
+        db,
+        addresses,
+        subnets=subnets,
+        enclosing=blocks[aggregates:],
+        space_strategy=space_strategy,
+        target_space_id=target_space_id,
+        filtered=any(filters.values()),
+    )
+    first += lost
 
     preview = ImportPreview(
         source="netbox",
@@ -398,7 +512,7 @@ async def preview_netbox_import(
         subnets=subnets,
         addresses=addresses,
         conflicts=[],
-        warnings=warnings,
+        warnings=first + warnings,
     )
 
     # ── Conflict detection against the live DB (advisory; the committer
@@ -424,7 +538,7 @@ async def preview_netbox_import(
         subnets=len(subnets),
         addresses=len(addresses),
         conflicts=len(preview.conflicts),
-        warnings=len(warnings),
+        warnings=len(preview.warnings),
     )
 
     return preview

@@ -48,6 +48,7 @@ from app.services.integration_ownership import (
     drop_wrapper_block,
     follow_resized_networks,
     gateway_changed,
+    networks_to_mirror,
     owned_addresses_in_space,
     retire_vanished_subnet,
 )
@@ -59,7 +60,6 @@ from app.services.ipam.mirror_rows import (
 )
 from app.services.ipam.subnet_placeholders import sync_mirror_gateway_row
 from app.services.ipam.utilization import recount_subnets_and_blocks
-from app.services.lock_order import claim_mirror_subnets
 
 _BIGINT_MAX = 2**63 - 1
 
@@ -464,8 +464,15 @@ async def apply_subnets(
     under a wrong-CIDR parent."""
     plan = plan or ResizePlan()
     desired_subnets = [ms for ms in desired_subnets if ms.cidr not in plan.skip]
-    desired_subnets = await claim_mirror_subnets(  # #6273
-        db, space_id, desired_subnets, lambda ms: ms.cidr, summary.warnings
+    desired_subnets = await networks_to_mirror(
+        db,
+        owner.fk_attr,
+        target_id,
+        space_id,
+        desired_subnets,
+        lambda ms: ms.cidr,
+        summary.warnings,
+        plan.hold,
     )
     guard = other_ownership_fks(owner)
     all_subnets = (

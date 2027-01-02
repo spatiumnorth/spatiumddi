@@ -216,6 +216,7 @@ class RehearsalArgs(BaseModel):
         "differs, plus the matching items with the differences spelled out. Read-only."
     ),
     args_model=RehearsalArgs,
+    tells_when_cut=True,  # ``matching_items``
 )
 async def find_ddi_mirror_rehearsal(
     db: AsyncSession, user: User, args: RehearsalArgs

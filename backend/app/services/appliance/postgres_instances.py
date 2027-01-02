@@ -255,6 +255,30 @@ async def read_walsenders(db: AsyncSession) -> dict[str, str | None] | None:
     return out
 
 
+async def count_streaming_replicas(db: AsyncSession) -> int | None:
+    """How many replicas stream from the primary and replay what they get (#7107).
+
+    The base backup a new instance is made from streams as well (CNPG's
+    ``<instance>-join``), but never says how far it has replayed. ``None`` when
+    the list cannot be read, or hides the states from the app's role.
+    """
+    try:
+        async with db.begin_nested():
+            streaming, hidden = (
+                await db.execute(
+                    text(
+                        "SELECT count(DISTINCT application_name) "
+                        "FILTER (WHERE state = 'streaming' AND replay_lsn IS NOT NULL), "
+                        "bool_or(state IS NULL) FROM pg_stat_replication"
+                    )
+                )
+            ).one()
+    except Exception as exc:  # noqa: BLE001 - any failure means "unknown"
+        logger.info("postgres_walsenders_unreadable", error=str(exc)[:200])
+        return None
+    return None if hidden else streaming
+
+
 async def read_supervisor_verdicts(db: AsyncSession, now: datetime) -> dict[str, dict[str, Any]]:
     """Fresh verdicts the supervisors reported: ``looping`` / ``stuck``, and the
     copies they keep aside (#6609).
@@ -343,9 +367,11 @@ async def load_unhealthy_since() -> dict[str, datetime]:
     """Instance name -> when it was first seen unhealthy. Raises on a Redis
     failure; the caller treats that as "unknown", not as "recovered"."""
     from app.config import settings  # noqa: PLC0415
-    from app.core.redis_client import make_async_redis  # noqa: PLC0415
+    from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis  # noqa: PLC0415
 
-    r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+    r = make_async_redis(
+        settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+    )
     try:
         raw = await r.get(UNHEALTHY_SINCE_KEY)
     finally:
@@ -365,9 +391,11 @@ async def load_unhealthy_since() -> dict[str, datetime]:
 async def save_unhealthy_since(clocks: dict[str, datetime]) -> None:
     """Replace the stored clocks (an instance that recovered is dropped)."""
     from app.config import settings  # noqa: PLC0415
-    from app.core.redis_client import make_async_redis  # noqa: PLC0415
+    from app.core.redis_client import ANSWER_TIMEOUT_SECONDS, make_async_redis  # noqa: PLC0415
 
-    r = make_async_redis(settings.redis_url, socket_connect_timeout=2)
+    r = make_async_redis(
+        settings.redis_url, socket_connect_timeout=2, socket_timeout=ANSWER_TIMEOUT_SECONDS
+    )
     try:
         if clocks:
             payload = json.dumps({k: v.isoformat() for k, v in clocks.items()})

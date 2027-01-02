@@ -158,6 +158,20 @@ describe("Reconcile report of an unfinished sweep", () => {
     expect(text).toContain("No sweep has finished yet for this subnet.");
   });
 
+  it.each([
+    ["too_large", "it is larger than a /20"],
+    ["ipv6", "IPv6 subnets cannot be swept"],
+  ])("says that the subnet is not swept (%s, #6384)", async (reason, why) => {
+    const text = await openReport({
+      unfinished_sweep: { at: AT, reason },
+      last_discovery_at: null,
+    });
+
+    expect(text).toContain(`This subnet is not swept: ${why}.`);
+    expect(text).toContain("Allocated but not seen cannot be relied on");
+    expect(text).not.toContain("The last sweep was stopped");
+  });
+
   it("only says that a running sweep is running", async () => {
     const text = await openReport({
       unfinished_sweep: { at: AT, reason: "running" },

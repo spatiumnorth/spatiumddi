@@ -41,6 +41,9 @@ from typing import Any, Literal
 # #36 wire shape and stays).
 ImportSource = Literal["netbox", "phpipam"]
 
+# Operator-facing name of each source.
+SOURCE_LABELS: dict[str, str] = {"netbox": "NetBox", "phpipam": "phpIPAM"}
+
 # Per-entity conflict resolution. NO ``rename`` — NetBox entities are
 # keyed by CIDR / rd / name and can't be renamed (mirrors the DHCP
 # importer's ``ConflictAction``). Default ``skip`` so a fat-fingered

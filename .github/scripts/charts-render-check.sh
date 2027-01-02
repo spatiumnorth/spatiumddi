@@ -1615,7 +1615,8 @@ for want in 'idle_in_transaction_session_timeout: 1h' 'tcp_keepalives_idle: "60"
     fi
 done
 for want in 'idle_in_transaction_session_timeout=1h' 'tcp_keepalives_idle=60' \
-        'tcp_keepalives_interval=10' 'tcp_keepalives_count=6'; do
+        'tcp_keepalives_interval=10' 'tcp_keepalives_count=6' \
+        'max_locks_per_transaction=256'; do  # the last one: #7648, room for a full restore
     if ! grep -qF -- "- $want" "$OUT/umbrella-defaults.yaml"; then
         echo "   FAIL: the standalone Postgres render lacks: $want" >&2
         failures=$((failures + 1))

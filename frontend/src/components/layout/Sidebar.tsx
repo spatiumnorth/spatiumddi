@@ -773,10 +773,24 @@ export function Sidebar({
               effectiveCollapsed
                 ? "flex-col items-center gap-1"
                 : "items-center gap-1 pl-3",
+              // With an update on offer the version takes a line of its own
+              // and the icons go under it: beside the badge and three icons
+              // it was cut to "v." (#7597).
+              !effectiveCollapsed &&
+                updateAvailable &&
+                latestReleaseUrl &&
+                "flex-wrap justify-end",
             )}
           >
             {!effectiveCollapsed && (
-              <div className="flex min-w-0 flex-1 items-center gap-2">
+              <div
+                className={cn(
+                  "flex min-w-0 flex-1 items-center gap-2",
+                  updateAvailable && latestReleaseUrl && "basis-full flex-wrap",
+                )}
+                // A long build name still ends in "…"; all of it is here.
+                title={displayVersion ? `v${displayVersion}` : undefined}
+              >
                 <span className="truncate text-xs font-mono text-sidebar-muted-foreground/80">
                   {displayVersion && `v${displayVersion}`}
                 </span>

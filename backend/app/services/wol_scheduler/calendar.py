@@ -390,7 +390,10 @@ def fetch_caldav_events(
     win_start = datetime(anchor.year, anchor.month, anchor.day)
     win_end = win_start + timedelta(days=max(1, horizon_days))
 
-    client = caldav.DAVClient(url=url, username=username or None, password=password or None)
+    # Without a limit a server that answers nothing keeps this thread (#6946).
+    client = caldav.DAVClient(
+        url=url, username=username or None, password=password or None, timeout=60
+    )
     try:
         calendar = client.calendar(url=url)
         # ``expand=False`` — we run our own RRULE expansion in parse_ical so the

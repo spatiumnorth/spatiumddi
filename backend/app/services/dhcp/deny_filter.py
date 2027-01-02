@@ -22,7 +22,9 @@ import structlog
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from app.core.permissions import user_has_permission
 from app.drivers.dhcp.base import MACSyncResult
+from app.models.auth import User
 from app.models.dhcp import DHCPMACBlock, DHCPServer
 
 logger = structlog.get_logger(__name__)
@@ -117,8 +119,14 @@ def other_entries_warning(server_name: str, result: MACSyncResult) -> str | None
     )
 
 
-async def server_deny_entries(db: AsyncSession, group_id: uuid.UUID) -> list[dict[str, Any]]:
-    """Per Windows server of the group, the stored entries that are not SpatiumDDI's."""
+async def server_deny_entries(
+    db: AsyncSession, group_id: uuid.UUID, user: User
+) -> list[dict[str, Any]]:
+    """Per Windows server of the group, the stored entries that are not SpatiumDDI's.
+
+    The text of a failed sync is given to who may read the server; anybody else
+    is told only that it failed.
+    """
     servers = (
         await db.execute(
             select(DHCPServer)
@@ -153,7 +161,12 @@ async def server_deny_entries(db: AsyncSession, group_id: uuid.UUID) -> list[dic
                 "server_name": server.name,
                 "read_at": state.get("read_at"),
                 "enabled": state.get("enabled"),
-                "error": state.get("error"),
+                "error": (
+                    state.get("error")
+                    if not state.get("error")
+                    or user_has_permission(user, "read", "dhcp_server", server.id)
+                    else "the last sync failed"
+                ),
                 "entries": entries,
             }
         )

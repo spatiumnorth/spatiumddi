@@ -21,6 +21,7 @@ answers 202 at once and runs on in this process, to be followed at
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from typing import Any, Literal
 
@@ -74,6 +75,7 @@ from app.services.dhcp_import.canonical import (
     ImportPreview,
     ScopeConflict,
 )
+from app.services.dhcp_import.serve import FOREGROUND_SECONDS, write_imported_scopes
 from app.services.dns.record_ops import zone_provision_warnings
 from app.services.dns.sync_job import SyncJobStoreUnavailable
 from app.services.time_bound_grants import load_user_with_grants
@@ -458,6 +460,7 @@ def _actions(body: CommitIn) -> dict[str, ConflictAction]:
 async def _commit(
     db: DB, current_user: User, body: CommitIn, *, source: str, run: runs.ImportRun | None
 ) -> CommitOut:
+    started = time.monotonic()
     preview = _preview_from_pydantic(body.plan)
     result = await commit_import(
         db,
@@ -476,6 +479,21 @@ async def _commit(
     # or the background run's, flushes this after commit). All three sources
     # (kea / isc / windows) funnel through here, so this covers them all.
     collect_wake(dhcp_group_channel(body.target_group_id))
+
+    async def _writing(cidr: str) -> None:
+        if run is not None:
+            await run.update(current_scope=cidr)
+
+    # #7576 — a Windows DHCP server or a FortiGate serves only what is written.
+    await write_imported_scopes(
+        db.bind,  # type: ignore[arg-type]
+        result,
+        user=current_user,
+        skip_windows=preview.source == "windows_dhcp"
+        and await windows_group_keeps_state(db, body.target_group_id, preview.source_server_id),
+        deadline=None if run is not None and body.background else started + FOREGROUND_SECONDS,
+        on_scope=_writing,
+    )
     logger.info(
         "dhcp_import_commit",
         source=source,

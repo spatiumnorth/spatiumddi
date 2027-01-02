@@ -937,6 +937,28 @@ Import behavior:
 - **What each format holds with "Include IP addresses" ticked (#2420):** JSON and XLSX carry the subnet metadata *and* the address list (XLSX as separate sheets); PDF keeps its subnet table and appends the addresses. **CSV is the address list only** (`subnet,address,status,hostname,fqdn,mac_address,duid,description,icon,tags,last_seen_at` + custom fields), the shape the address importer reads, so it round-trips. For subnet metadata in CSV, download it with the box unticked. The CSV follows the box, not whether the scope happens to hold addresses
 - **The address importer reads `fqdn` (#5671).** On a row the import *creates*, an `fqdn` of `<hostname>.<zone>` puts the address in that zone when it is the subnet's primary or one of its additional zones (the longest-suffix question never arises: the zone is whatever follows the row's own hostname; case and a trailing dot are ignored), so an address exported from an additional zone returns to it. A zone the subnet does not offer is a per-row preview error and a commit refusal. A blank cell, a file without the column, or an `fqdn` that is not `<hostname>.<zone>` leaves the zone to the subnet. A row that already exists keeps its zone, including under the overwrite strategy; use Edit IP to move it. JSON and XLSX read the column the same way as CSV
 
+### Ansible inventory (#67)
+
+`GET /api/v1/ansible/inventory` answers IPAM as an Ansible dynamic inventory:
+the `--list` document with `_meta.hostvars`, and groups by space, block, subnet,
+tag and custom field. It needs read on `ip_address`. `?status=` keeps the
+addresses with one status, and names are given among those. `?host=` answers
+the variables of one host.
+
+- **Hosts only.** The network and broadcast addresses that IPAM adds to a
+  subnet are not listed. Every other address is, whatever its status.
+- **What a host is called (#6680).** Its hostname. When another address has
+  that name already, its IP address. When a host in another IP space is called
+  by that address, the address and the name of its own space:
+  `10.0.0.5_Branch_2`, or `2001-db8--5_Branch_2` for IPv6, as `--limit` would
+  end the name at a colon. If that is taken too, the id of the address follows.
+- **The address that was created first has the first choice.** So a new host
+  takes no name away, and an edit moves none unless it changes the hostname or
+  gives the address up.
+- **An address that is given up has the last choice:** one that is deleted (an
+  orphan, §14.8), deprecated or available. It keeps its hostname in IPAM, so
+  when a host has moved, its new address gets the name.
+
 ### DNS Zone Import / Export
 
 - **Import**: RFC 1035 zone file format → creates zone + all records in IPAM + pushes to DNS server
@@ -1070,7 +1092,8 @@ Reconciliation writes (`services/ipam/discovery.reconcile_subnet`):
 
 Operator-locked rows (`user_modified_at` set) keep their status; a
 sweep only refreshes their `last_seen_at`. Subnets larger than a /20
-(`MAX_SWEEP_HOSTS = 4096`) and IPv6 subnets are skipped.
+(`MAX_SWEEP_HOSTS = 4096`) and IPv6 subnets are skipped: no sweep time
+is recorded for them, and the reconciliation report says they are not swept.
 
 #### Pacing: the neighbour table (#6123)
 
@@ -1204,6 +1227,11 @@ A /24 is one part, and nmap runs as it always did.
   the scan runs ends it within seconds too, and the scan is marked failed with
   the reason.
 - A killed worker's share of the budget is free again within a minute.
+- A scan whose job was lost, because Redis was restarted for instance, does not
+  stay `queued` for good. Every hour the scans that have waited or run for two
+  days without a result are marked failed, with the reason (#7253). Until then
+  a scan that was started for a lease, or from an address in IPAM, takes one of
+  the four places that the automatic profiling of its subnet has.
 
 **Changing the budget.** `IPAM_SWEEP_NEIGHBOUR_BUDGET` on the worker (`.env` for
 Compose, `worker.env` in the Helm chart) replaces the automatic value. Raise it
@@ -1841,7 +1869,8 @@ candidate × enabled list it issues a reversed-octet lookup
 (`4.3.2.1.zen.spamhaus.org`, A + TXT) via dnspython's async resolver,
 jitter-throttled to stay list-friendly, `autoretry_for` transient
 DB/socket errors. NXDOMAIN = not listed; an A answer = listed (TXT
-fetched for the delist reason). A resolver error is recorded as
+fetched for the delist reason), except one in 127.255.255.0/24, which is the
+list refusing the question and counts as an error. A resolver error is recorded as
 `check_error` and never flips a listing off (so a transient failure
 can't spuriously auto-resolve an alert). Per-`(ip, list)` latch state
 persists to `dnsbl_listing` (`listed`, `return_codes`, `txt_reason`,
@@ -2714,6 +2743,11 @@ its records).
   zone that goes to Trash with the subnet ride that zone; records in
   a zone that stays (a /24 reverse zone kept for a sibling /25, the
   forward zone) are what this covers. Hand-made records are untouched.
+- While a subnet is in the Trash, the integrations leave its network
+  alone (#6963), and a new network that would go into a block in the
+  Trash waits too. A sync that made a new subnet or block there would
+  stop the Restore; it says on the integration's page what it waits for
+  (INTEGRATIONS.md, "Shared shape", rule 14).
 - IP addresses are deliberately NOT soft-deletable — they
   cascade-delete with their parent subnet, and the parent subnet
   is the recoverable unit.

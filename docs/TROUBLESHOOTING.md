@@ -737,6 +737,8 @@ a standby that falls further behind than that loses its slot (`wal_status =
 lost`) and can never catch up by streaming. A former primary whose `pg_rewind`
 needs WAL that is gone loops the same way. CNPG retries both for ever, and the
 cluster-health database row reads `degraded` (`readyInstances` below `instances`).
+A rolling upgrade is refused for as long: `database_copies` in its pre-flight list
+names the copy (#7069).
 
 A copy can also be stuck while its slot reads `reserved` and its pod is Ready:
 after all nodes were down, two copies may each have been promoted to the same
@@ -762,12 +764,19 @@ If it has not, or elsewhere, rebuild that one instance from the primary. Only th
 copy that is named, never the primary:
 
 ```bash
-# k3s appliance; <n> is the stuck instance's number, not the primary's.
-kubectl -n spatium cnpg destroy <cluster> <n>
-# or, without the plugin: delete its PVC, then its pod. --wait=false, because
-# the claim is only removed once the pod that uses it is gone.
+# <n> is the stuck instance's number, not the primary's. Delete its PVC, then
+# its pod. --wait=false, because the claim is only removed once the pod that
+# uses it is gone.
 kubectl -n spatium delete pvc <cluster>-<n> --wait=false
 kubectl -n spatium delete pod <cluster>-<n>
+```
+
+Where CNPG's kubectl plugin is installed (it is not on the appliance), this does
+the same. kubectl takes no option before the name of a plugin, so the namespace
+stands at the end:
+
+```bash
+kubectl cnpg destroy <cluster> <n> -n <namespace>
 ```
 
 CNPG joins a fresh copy from the primary. Do one instance at a time and wait for it
@@ -1052,6 +1061,18 @@ The operator copies the database to a new volume. With a small database all thre
 copies were there again a little over two minutes later.
 
 ---
+
+## A restore fails with `out of shared memory`
+
+A full restore takes a lock on every table, index and constraint and keeps them until it is done: about 10,000. PostgreSQL has room for a fixed number, which grows with `max_locks_per_transaction` and `max_connections`. When it runs out, the restore ends with `out of shared memory` and the hint `You might need to increase max_locks_per_transaction`. Nothing was applied then; the data is as before ([#7648](https://github.com/spatiumnorth/spatiumddi/issues/7648)).
+
+The Compose files and the chart's own single PostgreSQL set `max_locks_per_transaction=256`, and the appliance has room through its `max_connections`. On a PostgreSQL you run yourself, set it as a superuser of the server:
+
+```sql
+ALTER SYSTEM SET max_locks_per_transaction = 256;
+```
+
+Then restart PostgreSQL (a reload is not enough) and restore again. On a server with standbys, raise it on the standbys first. A managed database has the setting in its parameter group or server parameters. It costs about 9 MB of memory at 100 connections.
 
 ## `/health/platform` says `celery-beat` is unhealthy
 
@@ -1589,7 +1610,7 @@ curl -sk -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application
   -d '{"confirm":"REGENERATE CA"}' https://<control-plane>/api/v1/appliance/ca/regenerate
 ```
 
-This creates a new CA and re-signs every approved appliance's certificate in one commit (audit action `appliance.ca_regenerated`, with the old and new CA fingerprints and the counts, never key material). Tested on a three-node rig: every supervisor held the new certificate and CA chain within one heartbeat (under 40 s), nodes stayed Ready, and nothing needed re-pairing. Expect a few seconds of refused Kubernetes-proxy-channel calls. The response's `offline` list names the approved appliances that had not heartbeated recently: they get the new certificate only when they next reconnect, and any that cannot must be re-paired (`skipped_hostnames` lists rows with no stored public key, which also need re-pairing).
+This creates a new CA and re-signs every approved appliance's certificate in one commit (audit action `appliance.ca_regenerated`, with the old and new CA fingerprints and the counts, never key material). Tested on a three-node rig: every supervisor held the new certificate and CA chain within one heartbeat (under 40 s), nodes stayed Ready, and nothing needed re-pairing. Expect a few seconds of refused Kubernetes-proxy-channel calls. The response's `offline` list names the approved remote appliances that had not heartbeated recently: they get the new certificate only when they next reconnect, and any that cannot must be re-paired (`skipped_hostnames` lists rows with no stored public key, which also need re-pairing).
 
 The request is refused (409, `appliance_ca_key_readable`) while the current CA key still decrypts, because replacing a working CA gains nothing and risks re-pairing every appliance that misses the swap. Add `"force": true` only if you mean to replace a working CA.
 

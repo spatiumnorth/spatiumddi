@@ -7,7 +7,6 @@ entry to it.
 
 from __future__ import annotations
 
-import sys
 import uuid
 from typing import Any
 
@@ -16,7 +15,6 @@ from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.nmap.schemas import NmapScanRead
 from app.main import _BUILTIN_ROLES
 from app.models.bacnet import BACnetDevice
 from app.models.dicom import DICOMApplicationEntity
@@ -151,10 +149,7 @@ def _no_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _noop(*args: Any, **kwargs: Any) -> None:
         return None
 
-    # ``app.api.v1.nmap.router`` names the APIRouter, not the module.
-    monkeypatch.setattr(
-        sys.modules[NmapScanRead.__module__.replace("schemas", "router")], "dispatch", _noop
-    )
+    monkeypatch.setattr("app.services.nmap.jobs.dispatch", _noop)
 
 
 @pytest.mark.parametrize("path", _SINGLE)

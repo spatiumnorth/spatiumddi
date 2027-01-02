@@ -146,7 +146,7 @@ const cases: Array<
     () => {
       answers.conformityApi = {
         listPolicies: empty,
-        listResults: empty,
+        listResults: () => Promise.resolve({ items: [], total: 0 }),
         listCheckKinds: empty,
       };
     },
@@ -159,7 +159,7 @@ const cases: Array<
     () => {
       answers.conformityApi = {
         listPolicies: empty,
-        listResults: empty,
+        listResults: () => Promise.resolve({ items: [], total: 0 }),
         listCheckKinds: empty,
       };
     },

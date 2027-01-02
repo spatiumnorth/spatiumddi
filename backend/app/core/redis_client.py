@@ -61,6 +61,16 @@ _SENTINEL_SCHEMES = ("sentinel://", "redis+sentinel://")
 # what the health checks already choose, so the codebase has one number.
 DEFAULT_CONNECT_TIMEOUT_SECONDS = 2.0
 
+# The ``socket_timeout`` for a client that only sends commands, and that a
+# request is waiting on: a Redis that accepts the connection and never answers
+# then counts as down (#7547, #7591).
+ANSWER_TIMEOUT_SECONDS = 2.0
+
+# One limit over a whole operation, for callers that must end soon: a
+# ``socket_timeout`` bounds each read, and a Sentinel-bound client retries.
+# Longer than the connect timeout, so that one dead Sentinel can be passed.
+OPERATION_TIMEOUT_SECONDS = 3.0
+
 # The `` - SomeError('...')`` tail of each sentinel's entry in redis-py's
 # ``MasterNotFoundError``.
 _SENTINEL_ERROR_RE = re.compile(r" - (\w+Error\(.*?\))(?=, <|$)")
@@ -208,8 +218,9 @@ def _with_default_timeouts(kwargs: dict[str, Any]) -> dict[str, Any]:
     ``get_message(timeout=…)`` for up to a full wake tick waiting for a
     message that is supposed to be slow in arriving — a default read timeout
     would tear that down mid-wait and turn the wake bus into a reconnect
-    loop. Callers that only ever issue request/response commands can and do
-    pass ``socket_timeout`` themselves.
+    loop. Callers that only ever issue request/response commands pass
+    ``socket_timeout=ANSWER_TIMEOUT_SECONDS`` themselves;
+    ``tests/test_redis_silent_7547.py`` fails one that does not.
     """
     if "socket_connect_timeout" not in kwargs:
         kwargs = {**kwargs, "socket_connect_timeout": DEFAULT_CONNECT_TIMEOUT_SECONDS}

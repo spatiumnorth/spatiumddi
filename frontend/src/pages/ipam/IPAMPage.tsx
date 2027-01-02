@@ -5175,6 +5175,18 @@ function UnfinishedSweepNotice({
   everSwept: boolean;
 }) {
   const at = new Date(sweep.at).toLocaleString();
+  if (sweep.reason === "too_large" || sweep.reason === "ipv6") {
+    return (
+      <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
+        This subnet is not swept:{" "}
+        {sweep.reason === "ipv6"
+          ? "IPv6 subnets cannot be swept"
+          : "it is larger than a /20"}
+        . Allocated but not seen cannot be relied on: it may list addresses that
+        nothing has looked at.
+      </p>
+    );
+  }
   if (sweep.reason === "running") {
     return (
       <p className="rounded-md border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-700 dark:text-sky-300">

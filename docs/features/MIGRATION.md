@@ -577,6 +577,22 @@ scope, and nothing is written for it. A change to a reservation that is being
 replaced waits for the import: it then answers 404, or, if the import takes
 longer than the change may wait, says that an import holds the rows (#6828).
 
+### A Windows DHCP server or a FortiGate in the target group (#7576)
+
+These have no agent, so the commit writes each enabled scope it made or
+overwrote to them, with its pools, exclusions and reservations, after the scope
+is stored. An overwritten scope that is disabled is written too when the server
+already has it, and the reservations the Overwrite removed are removed there.
+A Windows import into the Windows server's own group does not write to Windows:
+the scopes were read there.
+
+A scope that cannot be written is left **switched off** and named in the result,
+with the reason; if the server still serves what it had before, it stays on here
+and the result says so. The writes run one scope at a time. A commit that is
+waited for starts no write after 40 seconds, and after three failures in a row
+the rest are not tried; those scopes are reported the same way. A commit with
+`background: true` has no time limit.
+
 ### Whether imported scopes are enabled (#6197)
 
 A Windows DHCP server is read live and is still serving its scopes, so a
@@ -640,13 +656,26 @@ is `backend/app/services/netbox_import/`; the router lives at
 | `/api/tenancy/tenants/` | `Customer` (ownership FK, **not** the space boundary) |
 | `/api/dcim/sites/` (+ regions) | `Site` (region is the single parent axis; site-groups fold into `tags`) |
 | `/api/ipam/aggregates/` | top-level `IPBlock` |
-| `/api/ipam/prefixes/` | `IPBlock` (container) **or** `Subnet` (leaf), by NetBox `status` |
+| `/api/ipam/prefixes/` | `IPBlock` (status `container`, or a smaller prefix inside it) **or** `Subnet` (every other one) |
 | `/api/ipam/ip-addresses/` | `IPAddress` (mask stripped, `dns_name` → fqdn) |
 | `/api/ipam/vlans/` | `VLAN` under a synthesized router |
 
 DCIM devices / racks / cables / interfaces, circuits, and write-back to
 NetBox are **out of scope** — the `assigned_object` on an IP is read
 for hostname enrichment only, never imported as its own row.
+
+**Addresses without a subnet.** A block holds no addresses. When a prefix
+becomes one because of a smaller prefix inside it, its addresses that are in
+none of the smaller ones have no subnet to go to. An office `/24` with one
+`/32` in it is such a prefix. An address that is in no prefix at all has none
+either. The preview leaves these addresses out of the plan and says how many
+there are, prefix by prefix. To import them too, make a subnet for them in
+that block, or a prefix for them in NetBox, and import again.
+
+The preview does not foresee one more case: a prefix that overlaps another
+subnet that is here already, such as a `/24` over your own `/25`. The commit
+refuses the prefix and names the subnet. It also refuses the addresses of the
+prefix that are not in that subnet, though the preview has counted them.
 
 ### Flow — test → preview → commit
 
@@ -670,6 +699,21 @@ for hostname enrichment only, never imported as its own row.
    `import_source=netbox`. There is **no agent wake** — NetBox seeds
    IPAM rows only and touches no DNS / DHCP config bundle.
 
+**What the filters hold for.** Each of them holds for prefixes and IP
+addresses, and so for the limit of 25,000 of the two together.
+
+- **Within (CIDR)** takes the prefixes and addresses in that network, and
+  the aggregates in it or around it.
+- **Status** is one status as NetBox writes it, such as `active`.
+  `container` is a status of prefixes only, `dhcp` and `slaac` are ones of
+  IP addresses only. The import then has nothing of the other kind, and the
+  preview says so. IP addresses that come without their prefixes need a
+  subnet that is here already.
+- **Tenant** goes by the tenant of each row itself. An address in NetBox
+  often has none, because its prefix has one. Such addresses are left out,
+  and the preview says how many there are in the tenant's prefixes. For a
+  tenant with very many VRFs or prefixes it counts a part, and says "At least".
+
 ### Space strategy — `per_vrf` vs `single`
 
 The crux decision is which IP space each prefix / address lands in:
@@ -681,6 +725,72 @@ The crux decision is which IP space each prefix / address lands in:
   `target_space_id`; no `ImportedSpace` rows are synthesised. The
   preview **warns** and the commit **422s** if `target_space_id` is
   missing under this strategy.
+
+**VRFs of one name.** NetBox asks only the route distinguisher (RD) of a
+VRF to be unique, so every tenant may have its own `MGMT`. SpatiumDDI
+tells VRFs and IP spaces apart by name. The oldest of such VRFs (the
+lowest NetBox id) keeps the name. Each of the others gets its RD behind
+it, `MGMT (65010:2)`, or without an RD its id, `MGMT (NetBox id 9)`, for
+the VRF and for its IP space. The same goes for a VRF whose name another
+VRF has here already, for example from the import of another tenant.
+`Global` is the IP space for what is in no VRF, so a VRF of that name
+gets an IP space such as `Global (65010:9)`. The preview says so in its
+warnings, and lists the IP spaces as they will be called.
+
+A second import finds a VRF by its RD, else by its name, and its IP space
+by the name and the link to that VRF. What it does with something that was
+changed since the last import:
+
+- **A VRF that was renamed here** is found by its RD. Without one it is
+  found by its IP space, as long as that has the old name, and by its id in
+  NetBox. Nothing comes twice.
+- **A VRF that has another RD here than in NetBox** is taken for a new one,
+  and its networks come again under a longer name. That is right for two
+  VRFs, and wrong when the RD was corrected on one side. So the preview
+  lists such VRFs with both RDs. If it is one VRF, give it the right RD on
+  both sides and preview again.
+- **An IP space that was linked to another VRF here** is left alone. The
+  networks go into a new one, and the preview says so. When neither an RD nor
+  an id tells that VRF apart from the one in NetBox, the preview also says
+  what to do if the networks belong in the IP space that is here: take its
+  link off for the import.
+- **An IP space that was renamed here** is made again. Rename one only after
+  the last import.
+
+**Two NetBox installs, or one that was set up anew.** Every NetBox counts its
+ids from 1. Two installs can have a VRF of one name and one id. When one of
+the two has no RD, they are taken for one VRF, and the preview does not warn
+of it. A NetBox that was set up anew has other ids for the same VRFs. Those
+without an RD are taken for new ones then, and their networks come again. So
+give such VRFs an RD, in NetBox and here, before you import from the second
+NetBox or from the new one.
+
+Where neither an RD nor an id can tell, a VRF is taken for the one of its
+name. The preview lists those too, with what to do first when one of them is
+another VRF.
+
+A plan in which a name has gone to another VRF since the preview is refused
+(422): preview again. When that happens during the commit, because two people
+import at the same time, that VRF fails with its IP space and its networks,
+and the next preview gives it a name of its own.
+
+With the tenant filter, a VRF that is not the tenant's comes along when a
+prefix or an address of the tenant is in it.
+
+**After an import with an older release** that joined two VRFs of one name,
+import again: the second one gets its own VRF, IP space, subnets and hosts.
+An import deletes nothing, so look for these and put them right by hand:
+
+- The IP space that the two shared. It still has the subnets, blocks and
+  hosts of both. Delete those of the VRF that has a new one now.
+- The networks of a VRF called `Global`. They stay in the IP space `Global`,
+  and come a second time in that VRF's own. `Global` also stays linked to
+  the VRF: take the link off.
+- After an import with the tenant filter, networks in `Global` that belong
+  to a VRF which is not the tenant's. They come again in that VRF's IP space.
+- phpIPAM: a section that has only the second VRF, and the second of two VRFs
+  that have one RD. The IP space stays linked to the first VRF, so link it to
+  the second.
 
 ### Provenance + idempotent re-run
 
@@ -765,6 +875,12 @@ owner and a MAC that is not a MAC are kept in `custom_fields`
   one VRF (or in a VRF and out of any) is split: the VRF-less subnets
   stay in `<section>`, the others go to `<section> / <vrf>`, which links
   that VRF. Overlapping CIDRs in different VRFs therefore stay apart.
+  Two VRFs of one name are told apart as in the NetBox importer:
+  `<section> / MGMT` and `<section> / MGMT (65010:2)`. At the next import
+  each keeps its IP space, also when the other one was deleted or renamed
+  in phpIPAM. A VRF without an RD that has another id than last time is
+  taken for a new one, and its networks come again. Two VRFs with one RD,
+  which phpIPAM allows, are two VRFs here as well.
   Nested sections are flattened (the preview says how many).
 - **`single`** — everything into one operator-chosen `target_space_id`.
   Preview warns, and commit refuses with 422, when it is missing.
@@ -1114,8 +1230,9 @@ could not tell" must not read as "it is fine".
 The rest, in brief. Blocking: no source server; the source zone /
 scope could not be read (so it is unverified — the message is rewritten
 to name the transport error when that is what happened); no target zone
-/ scope linked; the target group has no servers; parity never verified
-or not trustworthy; and `managed_scope_active`, which refuses a DHCP
+/ scope linked; the target group has no servers; the source DHCP server is
+itself a member of the target group (writing the scope there would switch it
+on again, #7574); parity never verified or not trustworthy; and `managed_scope_active`, which refuses a DHCP
 item whose managed scope is already active while Windows is still
 serving — the parallel run must be structurally unreachable to clients.
 With the Windows scope already inactive it is a warning instead (see
@@ -1235,6 +1352,13 @@ its **own savepoint** together with its IPAM mirror, so one failure
 fails exactly one entry — the same ledger idiom the importers use — and
 the rollup lands on `cutover_item.lease_handover`.
 
+**A Windows DHCP server or a FortiGate in the target group** has no agent, so
+the commit also writes the managed scope to it, with its exclusions and every
+reservation (#7574). The scope stays switched on or off as that server has it,
+and a server that did not have it gets it switched off. A reservation the
+server refuses is reported `failed` and is not stored here; when the server
+cannot be written at all, none is stored.
+
 ### Phase 3c — the switch, and rollback
 
 `POST …/items/{id}/cutover` re-evaluates blockers first and returns
@@ -1247,12 +1371,22 @@ Windows scope is deactivated **first**
 the managed scope activated. Between the two steps the subnet has *no*
 DHCP server, which costs renewing clients nothing — they hold their
 lease until half its lifetime elapses — and lasts about one WinRM
-round-trip. The reverse order would leave **both** servers answering
+round-trip (a Windows or FortiGate target takes one write more). The reverse order would leave **both** servers answering
 the same subnet, which hands two clients the same address within
 seconds. If activating the managed scope then fails, the Windows scope
 is put back (best-effort, logged); if that compensation also fails, the
 log says in so many words that the subnet may currently have no active
 DHCP server.
+
+**A Windows DHCP server or a FortiGate in the target group is written at both
+presses** (#7574). Cut over reads it before Windows is deactivated, and refuses
+with nothing changed when it cannot be read. It then writes the whole scope. If
+that fails, the new server is switched off and read back, and only then is the
+Windows scope activated again; if it cannot be confirmed off, the Windows scope
+stays off and the answer says which server stands how. Roll back switches the
+new server off first and activates the Windows scope only once it reads off.
+While it cannot be read, Roll back is refused: switch the scope off there, or
+take a server that is gone for good out of the group.
 
 The item's stage, its time and the timeline entry are stored with the
 switch. When Windows does not change its scope (access denied, service
@@ -1269,7 +1403,7 @@ was serving, it is activated all the same, and the answer says to make
 sure that the Windows scope is not active too: a change whose answer was
 lost may have applied, and then both are answering. If the SpatiumDDI
 scope was already off (after an interrupted way back) and Windows cannot
-be read, it stays off and the answer says that the subnet may have no
+be read, or the group has a Windows or FortiGate server of its own, it stays off and the answer says that the subnet may have no
 active DHCP server.
 
 SpatiumDDI 1.1.0 and 1.1.1 switched a DHCP scope without storing the

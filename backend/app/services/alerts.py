@@ -3310,6 +3310,8 @@ async def _matching_server_subjects(
         res = await db.execute(
             select(DNSServer).where(
                 or_(DNSServer.status == "unreachable", DNSServer.status == "error"),
+                # A paused server keeps the status it had (#7350).
+                DNSServer.maintenance_mode.is_(False),
                 # A server that is being removed (#4173) has its agent refused.
                 or_(
                     DNSServer.removing_at.is_(None),
@@ -3328,6 +3330,8 @@ async def _matching_server_subjects(
                 or_(
                     and_(
                         DHCPServer.removing_at.is_(None),
+                        # A paused server keeps the status it had (#7350).
+                        DHCPServer.maintenance_mode.is_(False),
                         or_(DHCPServer.status == "unreachable", DHCPServer.status == "error"),
                     ),
                     # Nothing checks a server that is being removed (#6977). One
@@ -5515,10 +5519,15 @@ async def _held_for_dhcp_pair_grace(holding: dict[str, bool], now: datetime) -> 
     from redis.exceptions import RedisError  # noqa: PLC0415
 
     from app.config import settings  # noqa: PLC0415
-    from app.core.redis_client import make_async_redis  # noqa: PLC0415
+    from app.core.redis_client import (  # noqa: PLC0415
+        ANSWER_TIMEOUT_SECONDS,
+        make_async_redis,
+    )
 
     held: set[str] = set()
-    client = make_async_redis(settings.redis_url, decode_responses=True)
+    client = make_async_redis(
+        settings.redis_url, decode_responses=True, socket_timeout=ANSWER_TIMEOUT_SECONDS
+    )
     try:
         for subject, holds in holding.items():
             key = f"spatium:alerts:dhcp-pair:{subject}"

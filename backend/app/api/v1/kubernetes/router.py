@@ -48,6 +48,7 @@ from app.models.kubernetes import KubernetesCluster
 from app.services.dns.bundle_dirty import mark_integration_dns_released
 from app.services.dns.mirror_record_ops import queue_target_record_deletes
 from app.services.integration_ownership import release_integration_rows
+from app.services.kubernetes.reconcile import remove_names_left_in_group
 
 router = APIRouter(
     tags=["kubernetes"],
@@ -653,6 +654,14 @@ async def update_cluster(
     if "ipam_space_id" in changes or "dns_group_id" in changes:
         await _validate_bindings(db, new_ipam, new_dns)
 
+    # #7611 — leaving a DNS group takes the cluster's names out of it. Before the
+    # row changes: zone rows are locked first, then the cluster row, as a sync does.
+    records_removed = 0
+    if c.dns_group_id is not None and new_dns != c.dns_group_id:
+        records_removed = await remove_names_left_in_group(
+            db, c, old_group_id=c.dns_group_id, new_group_id=new_dns
+        )
+
     for k, v in changes.items():
         if k == "token":
             if v:
@@ -669,7 +678,10 @@ async def update_cluster(
         changed_fields=list(changes.keys()),
         # Strip secrets from the audit row — ``token`` value never
         # leaves the commit boundary.
-        new_value={k: v for k, v in changes.items() if k != "token"},
+        new_value={
+            **{k: v for k, v in changes.items() if k != "token"},
+            **({"records_removed": records_removed} if records_removed else {}),
+        },
     )
     await db.commit()
     await db.refresh(c)
