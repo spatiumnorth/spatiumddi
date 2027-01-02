@@ -60,7 +60,7 @@ Per-cluster config (`KubernetesCluster` rows):
 | `token` | Bearer token, Fernet-encrypted at rest |
 | `pod_cidr` + `service_cidr` | Auto-detected from cluster state if omitted; operator-entered otherwise |
 | `ipam_space_id` | Required |
-| `dns_group_id` | Optional — zone matching for Ingress → DNS is disabled when null |
+| `dns_group_id` | Optional — zone matching for Ingress → DNS is disabled when null. Setting it to none, or to another group, takes the cluster's records out of the old group's zones at once, except those the new group has a zone for, which the next sync moves there. A zone taken to another group with Move zone keeps the cluster's records (#7611) |
 | `mirror_pods` | Default off — pod IPs churn, CIDR-as-IPBlock is the value |
 
 ### Mirror semantics

@@ -55,8 +55,10 @@ async def _run_sweep() -> dict[str, Any]:
             errors: list[str] = []
 
             for org_id in org_ids:
-                org = await db.get(MerakiOrg, org_id)
-                if org is None:
+                # Read again (#7610): the ones before it may have taken a while,
+                # and it may be switched off or point somewhere else by now.
+                org = await db.get(MerakiOrg, org_id, populate_existing=True)
+                if org is None or not org.enabled:
                     continue
                 if org.last_synced_at is not None:
                     elapsed = now - org.last_synced_at

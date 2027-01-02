@@ -59,8 +59,10 @@ async def _run_sweep() -> dict[str, Any]:
             errors: list[str] = []
 
             for firewall_id in firewall_ids:
-                fw = await db.get(FortinetFirewall, firewall_id)
-                if fw is None:
+                # Read again (#7610): the ones before it may have taken a while,
+                # and it may be switched off or point somewhere else by now.
+                fw = await db.get(FortinetFirewall, firewall_id, populate_existing=True)
+                if fw is None or not fw.enabled:
                     continue
                 if fw.last_synced_at is not None:
                     elapsed = now - fw.last_synced_at

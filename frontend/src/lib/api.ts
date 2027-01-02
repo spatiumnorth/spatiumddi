@@ -6094,6 +6094,12 @@ export interface DNSServerSyncResult {
   notes?: string[];
   notes_total?: number;
   items: DNSZoneSyncItem[];
+  /** From a sync job, which lists at most 100 zones of each kind: how many
+   *  failed zones, zones with push errors, and zones with repaired records it
+   *  only counted (#7614). */
+  failed_items_more?: number;
+  push_error_items_more?: number;
+  repaired_items_more?: number;
 }
 
 export interface DNSPerServerSyncItem {
@@ -6128,6 +6134,8 @@ export interface DNSSyncJobServerSummary extends Omit<
   zones_on_server_count: number;
   failed_items: DNSZoneSyncItem[];
   failed_items_total: number;
+  /** Of `failed_items_total`, those with an `error`; the rest had push errors. */
+  error_items_total?: number;
   repaired_items?: DNSZoneSyncItem[];
   repaired_items_total?: number;
 }
@@ -6186,6 +6194,13 @@ export function isSyncJobFinished(job: DNSSyncJob): boolean {
   );
 }
 
+function unlistedFailures(r: DNSSyncJobServerSummary) {
+  const listed = r.failed_items.filter((it) => it.error).length;
+  const failed = (r.error_items_total ?? listed) - listed;
+  const all = (r.failed_items_total ?? 0) - r.failed_items.length;
+  return { failed_items_more: failed, push_error_items_more: all - failed };
+}
+
 /** A finished job as the result dialog draws it. Zone rows are the failed
  *  zones only: a 20,000-zone walk does not keep 20,000 rows. */
 export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
@@ -6215,6 +6230,10 @@ export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
         ? {
             ...s.result,
             zones_on_server: [],
+            ...unlistedFailures(s.result),
+            repaired_items_more:
+              (s.result.repaired_items_total ?? 0) -
+              (s.result.repaired_items?.length ?? 0),
             items: [
               ...s.result.failed_items,
               ...(s.result.repaired_items ?? []),
@@ -7467,6 +7486,7 @@ export interface ZoneDnssecInfo {
   dnssec_synced_at: string | null;
   /** #7391 — an unsigned zone's DS set from when it was last unsigned. */
   unsigned_ds_records?: string[];
+  earlier_ds_records?: string[];
   // #4566 — when the DS set replaced an earlier one (keys regenerated or
   // rolled on the server); null for the first DS after signing.
   dnssec_ds_changed_at?: string | null;
@@ -7949,6 +7969,17 @@ export const dnsApi = {
     api
       .post<ZoneDnssecInfo>(
         `/dns/groups/${groupId}/zones/${zoneId}/dnssec/ack-ds-change`,
+      )
+      .then((r) => r.data),
+  ackZoneDnssecDsRemoved: (
+    groupId: string,
+    zoneId: string,
+    dsRecords: string[],
+  ) =>
+    api
+      .post<ZoneDnssecInfo>(
+        `/dns/groups/${groupId}/zones/${zoneId}/dnssec/ds-removed`,
+        { ds_records: dsRecords },
       )
       .then((r) => r.data),
   rolloverZoneDnssecKey: (groupId: string, zoneId: string, keyTag: number) =>

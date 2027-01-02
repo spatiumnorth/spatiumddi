@@ -92,6 +92,9 @@ export function NetbirdPage() {
     mutationFn: (id: string) => netbirdApi.deleteInstance(id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["netbird-instances"] });
+      // Its zone and records go with it (#7613).
+      qc.invalidateQueries({ queryKey: ["dns-zones"] });
+      qc.invalidateQueries({ queryKey: ["dns-records"] });
       setDel(null);
     },
   });
@@ -474,6 +477,9 @@ function InstanceModal({
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["netbird-instances"] });
+      // Another DNS group, or none, gives the mesh's zone back (#7613).
+      qc.invalidateQueries({ queryKey: ["dns-zones"] });
+      qc.invalidateQueries({ queryKey: ["dns-records"] });
       onClose();
     },
     onError: (e) => setError(errMsg(e, "Failed to save instance")),

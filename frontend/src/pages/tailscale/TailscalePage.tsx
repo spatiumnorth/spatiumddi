@@ -95,6 +95,9 @@ export function TailscalePage() {
     mutationFn: (id: string) => tailscaleApi.deleteTenant(id),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["tailscale-tenants"] });
+      // Its zone and records go with it (#7613).
+      qc.invalidateQueries({ queryKey: ["dns-zones"] });
+      qc.invalidateQueries({ queryKey: ["dns-records"] });
       setDel(null);
     },
   });
@@ -504,6 +507,9 @@ function TenantModal({
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["tailscale-tenants"] });
+      // Another DNS group, or none, gives the mesh's zone back (#7613).
+      qc.invalidateQueries({ queryKey: ["dns-zones"] });
+      qc.invalidateQueries({ queryKey: ["dns-records"] });
       onClose();
     },
     onError: (e) => setError(errMsg(e, "Failed to save tenant")),

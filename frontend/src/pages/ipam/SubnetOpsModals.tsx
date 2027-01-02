@@ -417,17 +417,18 @@ export function SplitSubnetModal({
     () => Number(subnet.network.split("/")[1] ?? 32),
     [subnet.network],
   );
+  // As the server's ``longest_split_prefix``: a split makes no /31, /32,
+  // /127 or /128 (#7613).
+  const familyLongest = subnet.network.includes(":") ? 126 : 30;
   // Kept as typed, so the field can be emptied and typed anew.
   const [prefixText, setPrefixText] = useState(
-    String(
-      Math.min(currentPrefix + 1, subnet.network.includes(":") ? 126 : 30),
-    ),
+    String(Math.min(currentPrefix + 1, familyLongest)),
   );
   const newPrefix = Number(prefixText);
   const isLength =
     Number.isInteger(newPrefix) &&
     newPrefix > currentPrefix &&
-    newPrefix <= (subnet.network.includes(":") ? 128 : 32);
+    newPrefix <= familyLongest;
   const [confirmText, setConfirmText] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -435,7 +436,7 @@ export function SplitSubnetModal({
   // so before Preview can be pressed. Counted as a BigInt: 2^62 is past what
   // a number holds exactly.
   const longestPrefix = Math.min(
-    subnet.network.includes(":") ? 126 : 30,
+    familyLongest,
     currentPrefix + Math.log2(MAX_SPLIT_CHILDREN),
   );
   // Only for a length the family has: a mistyped one would be a number too
