@@ -556,7 +556,7 @@ async def list_dhcp_client_classes(
 
 
 class CountDHCPClientClassesArgs(BaseModel):
-    group_id: str | None = Field(default=None, description="Filter by DHCP server group UUID.")
+    group_id: OptionalUuidArg = Field(default=None, description="Filter by DHCP server group UUID.")
     option82_only: bool = Field(
         default=False,
         description="Count only classes built from the structured option 82 match (match_spec).",
