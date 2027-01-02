@@ -3541,22 +3541,36 @@ again if the NS record is removed instead, and once it has failed for good the
 zone page does not list it: the server answers the old address until its next
 full render. Only BIND9 groups: other engines accept the zone.
 
-**A mirror the third party deleted stays deleted.** The reverse also happens
-inside that window: a third party deletes a record the ingest has already
-mirrored, and the mirror row stays in the bundle until the next sweep reports
-the zone without it. Rendered over named's copy at a start, the record was
-served again, the next sweep read it back off named, and the row was never
-swept. So the bundle marks each mirror row `learned`, and for a learned RRset
-named's copy wins: one named no longer holds, and is known to have held, is
+**A value the third party changed or deleted stays that way (BIND9).** The
+bundle marks each mirror row `learned`: the client owns that name and type and
+the control plane only lists it. The list is what a sweep last read, so named's
+copy can be newer. Before every render, at a start too, the agent compares
+three things per learned RRset: what named holds, what the bundle lists, and
+what its own sweeps read. They are kept in `ingest-seen/` under the agent's
+state directory: `<zone>.keys` (names and types), and `<zone>.values`, with the
+values and TTLs of the last sweep and up to seven earlier distinct sets
+(`views/<view>/<zone>.values` for each view that is read on its own). Where
+named and the bundle agree there is nothing to decide. Otherwise:
+
+| named's copy | The render takes |
+|---|---|
+| Differs from what the last sweep read (a value changed, added or one of several deleted) | named's, the whole RRset with its TTL (`bind9_learned_values_kept_from_named`) |
+| Is what the last sweep read, and the bundle lists a set named served earlier (the bundle lags the sweep), or only the TTL differs (a mirror's TTL is never updated) | named's |
+| Is what the last sweep read, and the bundle lists something named never served (another server of the group learned it, or an operator changed it) | the bundle's (`bind9_learned_values_replaced`) |
+| Cannot be compared: no values file (the first start after an upgrade, or a view without a transfer key), one that cannot be read, or one older than `<zone>.keys` (an older agent ran since) | named's |
+
+Taking named's copy when nothing can be told loses no operator change: an edit
+or delete also reaches named as a record op, applied after the render. A peer's
+newer value that arrives in the same state is corrected by the control plane at
+the next report (above). A record the control plane manages is not `learned`
+and keeps "the render wins".
+
+A learned RRset named no longer holds at all, and is known to have held, is
 left out of the staged file (`bind9_deleted_mirrors_withdrawn`) and dropped
 from the `.owned` sidecar, and the next sweep then removes the row. "Known to
-have held" is this agent's last ingest sweep having read it (kept in
-`ingest-seen/<zone>.keys` under the agent's state directory; not consulted for
-a zone in views, since a sweep reads one view) or the agent having shipped it
-here (`.owned`). A learned record named never held is one a peer server
-learned, on its way here, and is rendered as before; a managed record is
-never withdrawn, and keeps "the render wins". Same unit as above: a value
-deleted from an RRset that keeps others comes back from the mirror.
+have held" is a sweep of that view having read it, or the agent having shipped
+it here (`.owned`). A learned record named never held is one a peer server
+learned, on its way here, and is rendered as before.
 
 Two costs of failing closed. A zone whose read-back times out is held, and on
 every later apply it spends up to the 300 s checker timeout reading the zone
