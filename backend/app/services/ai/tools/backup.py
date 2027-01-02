@@ -221,6 +221,7 @@ class ListBackupArchivesArgs(BaseModel):
     ),
     args_model=ListBackupArchivesArgs,
     category="admin",
+    tells_when_cut=True,  # ``count`` is of all
 )
 async def list_backup_archives_at_target(
     db: AsyncSession, user: User, args: ListBackupArchivesArgs

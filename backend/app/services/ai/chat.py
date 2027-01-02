@@ -30,7 +30,7 @@ from __future__ import annotations
 import json
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -64,6 +64,7 @@ from app.services.ai.tools import (
     ToolPermissionDenied,
     effective_tool_names,
     is_rate_limit_refusal,
+    with_limit_note,
 )
 
 logger = structlog.get_logger(__name__)
@@ -73,8 +74,9 @@ logger = structlog.get_logger(__name__)
 MAX_TOOL_ROUNDS: int = 5
 
 # Hard cap on total chat history length sent to the model. Beyond
-# this we drop oldest messages (preserving the system message). Stops
-# token cost from running away on long sessions.
+# this we drop the oldest questions, each with all that belongs to it
+# (preserving the system message). Stops token cost from running away
+# on long sessions.
 MAX_HISTORY_MESSAGES: int = 40
 
 
@@ -651,6 +653,85 @@ async def build_system_prompt(
     return _resolve_static_prompt(provider) + dynamic
 
 
+# ── History ───────────────────────────────────────────────────────────
+
+
+# What the model is told of a call that has no stored result.
+_NO_RESULT = json.dumps(
+    {
+        "error": "no result: the chat went on before this call was finished",
+        "hint": "Call the tool again if its result is still needed.",
+    }
+)
+# And of a question that got no answer, or an empty one.
+_NO_ANSWER = "(no answer)"
+
+
+def _yes_no_question(msgs: list[ChatMessage]) -> str:
+    """What the Copilot asked with ``ask_yes_no`` when that ended the turn
+    (#120), or nothing. The operator's next message is the answer to it."""
+    for m in reversed(msgs):
+        if m.role != "tool":
+            break
+        if m.name == "ask_yes_no":
+            try:
+                asked = json.loads(m.content)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(asked, dict) and asked.get("kind") == "yes_no_question":
+                return str(asked.get("question") or "").strip()
+    return ""
+
+
+def _in_order(msgs: list[ChatMessage]) -> list[ChatMessage]:
+    """The stored messages as every vendor takes them (#7004): behind a
+    message with tool calls comes one result for each call, before anything
+    else, and between two questions one answer that says something. When the
+    turn ended with a yes or no question, that is the question.
+
+    What is stored can differ. Stop, a lost connection or an error leaves
+    calls without a result and questions without an answer. A model can answer
+    nothing. Two tabs in one chat put the messages of one turn between those
+    of the other. A single such place gets every later question refused, by
+    one vendor or another, so it is mended here, for the chats that have one
+    already too.
+    """
+    out: list[ChatMessage] = []
+    # For each message with calls, the places in ``out`` that still wait.
+    waiting: list[list[int]] = []
+    for m in msgs:
+        if m.role == "tool":
+            # The latest message that waits for this id: a server that gives
+            # its calls no id gets the name of the tool, again and again. A
+            # result that nothing waits for is left out.
+            for places in reversed(waiting):
+                place = next((p for p in places if out[p].tool_call_id == m.tool_call_id), None)
+                if place is not None:
+                    out[place] = m
+                    places.remove(place)
+                    break
+            continue
+        # A message with calls has their results behind it, so what comes last
+        # here is a question, a result or an answer.
+        last = out[-1].role if out else None
+        if m.role == "user" and last in ("user", "tool"):
+            out.append(ChatMessage(role="assistant", content=_yes_no_question(out) or _NO_ANSWER))
+        elif m.role == "assistant":
+            if last == "assistant":  # the other tab's, which came in between
+                said = [t for t in (out.pop().content, m.content) if t.strip() and t != _NO_ANSWER]
+                m = replace(m, content="\n\n".join(said))
+            if not m.content.strip():  # Anthropic takes no blanks, nor beside a call
+                m = replace(m, content="" if m.tool_calls else _NO_ANSWER)
+        out.append(m)
+        if m.tool_calls:
+            waiting.append(list(range(len(out), len(out) + len(m.tool_calls))))
+            out += [
+                ChatMessage(role="tool", content=_NO_RESULT, name=tc.name, tool_call_id=tc.id)
+                for tc in m.tool_calls
+            ]
+    return out
+
+
 # ── Orchestrator ──────────────────────────────────────────────────────
 
 
@@ -757,11 +838,21 @@ class ChatOrchestrator:
                     tool_calls=tool_calls,
                 )
             )
-        # Hard cap — drop oldest non-system rows if too long.
+        msgs = _in_order(msgs)
+        # Hard cap — drop the oldest questions if too long. The vendors
+        # refuse the result of a tool without the call that asked for it,
+        # so go back from the cut to the question it falls into (#7003).
+        # On to the next one would leave nothing of a question that fills
+        # the cap by itself. A "Yes" says nothing without what it answers,
+        # so that one goes along, but not a whole chain of them.
         if len(msgs) > MAX_HISTORY_MESSAGES:
             head = [m for m in msgs if m.role == "system"][:1]
-            tail = msgs[-(MAX_HISTORY_MESSAGES - len(head)) :]
-            msgs = head + [m for m in tail if m.role != "system"]
+            cut = len(msgs) - (MAX_HISTORY_MESSAGES - len(head))
+            questions = [n for n, m in enumerate(msgs[: cut + 1]) if m.role == "user"]
+            start = questions.pop() if questions else 0
+            if questions and _yes_no_question(msgs[: start - 1]):
+                start = questions.pop()
+            msgs = head + [m for m in msgs[start:] if m.role != "system"]
         return msgs
 
     async def _enabled_tool_names(self, provider: AIProvider | None = None) -> set[str]:
@@ -1122,8 +1213,11 @@ class ChatOrchestrator:
                         user=self.user,
                         effective=enabled_tools,
                     )
-                    result_text = json.dumps(result, default=str)
                     is_error = is_rate_limit_refusal(result)
+                    note = REGISTRY.limit_note(tc.name, raw_args, result)
+                    if note is not None:
+                        result = with_limit_note(result, note)
+                    result_text = json.dumps(result, default=str)
                 except ToolNotFound:
                     # Smaller open-weight models (gemma, llama-3-8b, etc.)
                     # sometimes hallucinate a generic-sounding name like
@@ -1194,6 +1288,9 @@ class ChatOrchestrator:
                         name=tc.name,
                     )
                 )
+                # Kept before it is shown: Stop between two calls would
+                # throw it away with the request (#7004).
+                await self.db.commit()
                 yield StreamEvent(
                     "tool_result",
                     {

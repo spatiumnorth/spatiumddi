@@ -339,18 +339,17 @@ async def _dispatch_one(raw: Any, db: Any, user: Any, *, token_scopes: list[str]
             )
             # MCP wraps tool results in a ``content`` array of typed
             # blocks. JSON results go in a single text block — most
-            # clients then re-parse the JSON before showing it.
+            # clients then re-parse the JSON before showing it. So the word
+            # that a list stops at its limit is a block of its own (#7046).
             import json
 
+            content = [{"type": "text", "text": json.dumps(result, default=str)}]
+            if (note := REGISTRY.limit_note(name, arguments, result)) is not None:
+                content.append({"type": "text", "text": note})
             return _ok(
                 req.id,
                 {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": json.dumps(result, default=str),
-                        }
-                    ],
+                    "content": content,
                     # A network tool past the caller's per-user budget did
                     # not run; report it in-band as a failed call.
                     "isError": is_rate_limit_refusal(result),

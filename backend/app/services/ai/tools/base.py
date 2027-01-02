@@ -74,6 +74,11 @@ _NAMED_PERMISSIONS = frozenset({SUPERADMIN, AUTHENTICATED, SELF})
 
 ToolPermission = str | tuple[str, str | tuple[str, ...]]
 
+# The names of the argument that says how many rows a tool gives at most.
+# ``tests/test_ai_tool_limit_note_7046.py`` fails a tool that takes a limit
+# under another one.
+LIMIT_FIELDS = ("limit", "limit_per_kind", "item_limit", "max_items", "top_n")
+
 
 def validate_tool_permission(name: str, permission: object) -> None:
     """Raise ``ValueError`` unless ``permission`` is a well-formed
@@ -284,6 +289,14 @@ class Tool:
     # REST route no write scope covers — means only an unrestricted token or
     # a session may run it over MCP.
     outbound_scope: str | None = None
+    # For a tool with a limit (:data:`LIMIT_FIELDS`) whose answer is an object
+    # with more than one list in it: the key of the rows. The registry counts
+    # them to tell an answer that stops at its limit (#7046).
+    rows_key: str | None = None
+    # True for a tool with a limit whose answer needs no word from the
+    # registry: it says itself how much there is (a total, ``truncated``), or
+    # it is a ranking, "the top 10", by its name.
+    tells_when_cut: bool = False
 
     def parameters_schema(self) -> dict[str, Any]:
         """JSON Schema for the args. Both OpenAI and MCP consume this
@@ -407,6 +420,65 @@ class ToolRegistry:
             set_session_scope(db, scope)
         return await tool.executor(db, user, args)
 
+    def limit_note(self, name: str, raw_args: dict[str, Any], result: Any) -> str | None:
+        """What to add to ``result``, the answer of :meth:`call`, when it has
+        as many rows as the tool's limit allows; None when it has fewer.
+
+        100 of 128 subnets look like all of them, to the model and to whoever
+        reads what it makes of them (#7046). Whether there are more is not
+        known here, only that the list was not at its end before its limit.
+        """
+        tool = self.get(name)
+        field = limit_field(tool) if tool is not None else None
+        if tool is None or field is None or tool.tells_when_cut:
+            return None
+        limit = getattr(tool.args_model.model_validate(raw_args or {}), field)
+        if (count_rows(tool, result) or 0) < limit:
+            return None
+        most = tool.parameters_schema()["properties"][field].get("maximum")
+        higher = f"a higher {field} (at most {most}) or " if most and limit < most else ""
+        return (
+            f"This answer stops at its limit ({field} = {limit}), and there may be more. "
+            "Do not count it or call it complete. Ask again with "
+            f"{higher}a narrower filter to see the rest."
+        )
+
+
+def limit_field(tool: Tool) -> str | None:
+    """The name of the tool's limit, None when it takes none."""
+    return next((f for f in LIMIT_FIELDS if f in tool.args_model.model_fields), None)
+
+
+def count_rows(tool: Tool, result: Any) -> int | None:
+    """How many rows an answer of ``tool`` has: it is a list, or it holds one.
+    None when it holds none, or several and no ``rows_key`` tells which one.
+    """
+    if isinstance(result, dict):
+        if tool.rows_key is not None:
+            result = result.get(tool.rows_key)
+        else:
+            lists = [v for v in result.values() if isinstance(v, list)]
+            if len(lists) != 1:
+                return None
+            result = lists[0]
+    # A list for each kind has the limit to itself (``find_by_tag``).
+    groups = result.values() if isinstance(result, dict) else [result]
+    return max((sum(map(_is_row, g)) for g in groups if isinstance(g, list)), default=None)
+
+
+def _is_row(entry: Any) -> bool:
+    """False for "nothing found" and the like, which these tools say in a row."""
+    return not (isinstance(entry, dict) and entry.keys() <= _MESSAGE_KEYS)
+
+
+_MESSAGE_KEYS = frozenset({"error", "hint", "note", "result", "scored_until", "up_to_date"})
+
+
+def with_limit_note(result: Any, note: str) -> dict[str, Any]:
+    """An answer and its :meth:`ToolRegistry.limit_note` as one object, for
+    the in-app chat, whose page reads a tool's answer as JSON."""
+    return {"limit_note": note, **(result if isinstance(result, dict) else {"rows": result})}
+
 
 def rate_limit_refusal(name: str, bucket: str) -> dict[str, Any]:
     """The result a rate-limited tool call returns instead of running."""
@@ -478,6 +550,8 @@ def register_tool(
     tenant_aware: bool = False,
     outbound: bool = False,
     outbound_scope: str | None = None,
+    rows_key: str | None = None,
+    tells_when_cut: bool = False,
 ) -> Callable[[ToolExecutor], ToolExecutor]:
     """Decorator. Use on each tool's executor function.
 
@@ -485,7 +559,8 @@ def register_tool(
     names the network-tool budget bucket for a tool that sends traffic off
     the host (see ``Tool.rate_limit``). ``honours_token_binding`` — see
     :func:`tool_callable_by`. ``outbound`` / ``outbound_scope`` — see
-    ``Tool.outbound``.
+    ``Tool.outbound``. ``rows_key`` / ``tells_when_cut`` — see
+    ``Tool.rows_key``, for a tool that takes a limit.
 
     Example::
 
@@ -528,6 +603,8 @@ def register_tool(
                 tenant_aware=tenant_aware,
                 outbound=outbound,
                 outbound_scope=outbound_scope,
+                rows_key=rows_key,
+                tells_when_cut=tells_when_cut,
             )
         )
         return fn

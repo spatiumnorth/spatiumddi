@@ -45,6 +45,7 @@ class FindIconsArgs(BaseModel):
     ),
     args_model=FindIconsArgs,
     category="ipam",
+    tells_when_cut=True,  # ``total``
 )
 async def find_icons(db: AsyncSession, user: User, args: FindIconsArgs) -> dict[str, Any]:
     hits = icon_svc.search_catalog(args.q)

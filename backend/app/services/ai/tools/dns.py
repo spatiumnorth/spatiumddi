@@ -1001,6 +1001,7 @@ class ExportDNSZoneRecordsArgs(BaseModel):
     args_model=ExportDNSZoneRecordsArgs,
     category="dns",
     module="core.dns",
+    tells_when_cut=True,  # ``truncated``
 )
 async def export_dns_zone_records(
     db: AsyncSession, user: User, args: ExportDNSZoneRecordsArgs

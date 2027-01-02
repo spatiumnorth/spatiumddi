@@ -698,6 +698,7 @@ class FindStaleIPsArgs(BaseModel):
     ),
     args_model=FindStaleIPsArgs,
     category="ipam",
+    tells_when_cut=True,  # ``total``
 )
 async def find_stale_ips(db: AsyncSession, user: User, args: FindStaleIPsArgs) -> dict[str, Any]:
     from app.services.ipam.stale_ips import build_stale_ip_report
@@ -869,6 +870,7 @@ class FindIPAddressesArgs(BaseModel):
     ),
     args_model=FindIPAddressesArgs,
     category="ipam",
+    tells_when_cut=True,  # ``capped``
 )
 async def find_ip_addresses(
     db: AsyncSession, user: User, args: FindIPAddressesArgs
@@ -1182,6 +1184,7 @@ class FindByTagArgs(BaseModel):
     ),
     args_model=FindByTagArgs,
     category="ipam",
+    rows_key="results",
 )
 async def find_by_tag(db: AsyncSession, user: User, args: FindByTagArgs) -> dict[str, Any]:
     # Collapse (key, value) → the wire-level ``key:value`` form so the
@@ -1511,6 +1514,7 @@ class FindIPHygieneFindingsArgs(BaseModel):
     ),
     args_model=FindIPHygieneFindingsArgs,
     category="ipam",
+    tells_when_cut=True,  # ``truncated``
 )
 async def find_ip_hygiene_findings(
     db: AsyncSession, user: User, args: FindIPHygieneFindingsArgs

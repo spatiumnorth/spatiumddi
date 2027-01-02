@@ -69,6 +69,7 @@ class CurrentStateArgs(BaseModel):
     ),
     args_model=CurrentStateArgs,
     category="ops",
+    tells_when_cut=True,  # the top of each kind
 )
 async def current_state(
     db: AsyncSession,
