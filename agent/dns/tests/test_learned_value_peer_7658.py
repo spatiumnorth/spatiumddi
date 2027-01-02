@@ -6,7 +6,6 @@ driver with named and the sweeps faked.
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import pytest
@@ -148,7 +147,46 @@ def test_a_record_op_is_noted_as_listed(
         record = {"name": "dc01", "type": "A", "value": value, "ttl": 900}
         record["rrset_action"] = action
         driver.note_record_op_applied({"op": op, "zone_name": ZONE + ".", "record": record})
-    listed = server.zone_file.with_name(f"{ZONE}.db.listed").read_text()
-    assert json.loads(listed)["listed"][f"dc01.{ZONE}. A"] == [["900", V2]]
+    assert bind9._read_listed(server.zone_file).rrsets == {f"dc01.{ZONE}. A": [("900", V2)]}
     # The client deleted what the peer added, before any sweep read it.
     assert _step(server, monkeypatch, ((V2, 900),), ()) == set()
+
+
+def test_noting_an_op_does_not_read_the_whole_file_again(
+    driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    server = Server(driver, monkeypatch, None)
+    server.start((V1,), upgraded=False)
+    reads: list[Any] = []
+    real = bind9._read_listed
+    monkeypatch.setattr(bind9, "_read_listed", lambda p: reads.append(p) or real(p))
+
+    def add(value: str) -> None:
+        record = {"name": "dc01", "type": "A", "value": value, "ttl": 300}
+        record["rrset_action"] = "add"
+        driver.note_record_op_applied(
+            {"op": "create", "zone_name": ZONE + ".", "record": record}
+        )
+
+    for n in range(20):
+        add(f"10.9.8.{n}")
+    assert len(reads) == 1
+    key = f"dc01.{ZONE}. A"
+    assert len(real(server.zone_file).rrsets[key]) == 21
+    # A render that replaces the file is noticed.
+    bind9._write_new_inode(
+        bind9._listed_sidecar(server.zone_file),
+        bind9._listed_bytes(bind9._Listed({key: [("300", V1)]}, set(), set(), {})),
+    )
+    add(V2)
+    assert [v for _t, v in real(server.zone_file).rrsets[key]] == [V1, V2]
+
+
+def test_a_torn_listed_file_counts_as_unknown(
+    driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    server = Server(driver, monkeypatch, None)
+    server.start((V1,), upgraded=False)
+    with bind9._listed_sidecar(server.zone_file).open("ab") as fh:
+        fh.write(b'{"dc01')
+    assert bind9._read_listed(server.zone_file).rrsets == {}

@@ -3637,7 +3637,7 @@ def _listed_bytes(listed: _Listed) -> bytes:
             "unlisted": sorted(listed.unlisted),
             "served": listed.served,
         }
-    ).encode()
+    ).encode() + b"\n"
 
 
 def _keep_unlisted(new_root: Path, old_root: Path) -> None:
@@ -3660,17 +3660,35 @@ def _keep_unlisted(new_root: Path, old_root: Path) -> None:
 
 
 def _read_listed(zone_file: Path) -> _Listed:
-    """What the render of ``zone_file`` listed, empty when nothing is known."""
+    """What the render of ``zone_file`` listed, empty when nothing is known.
+
+    The first line is the render's; each further one is an RRset a record op
+    has set since (``Bind9Driver._note_listed``)."""
     try:
-        data = json.loads(_listed_sidecar(zone_file).read_text())
-        return _Listed(
+        head, *ops = _listed_sidecar(zone_file).read_text().splitlines()
+        data = json.loads(head)
+        listed = _Listed(
             _rrsets_from(data["listed"]),
             {str(k) for k in data["withdrawn"]},
             {str(k) for k in data["unlisted"]},
             _rrsets_from(data["served"]),
         )
+        for line in ops:
+            for key, rrs in _rrsets_from(json.loads(line)).items():
+                listed.rrsets[key] = rrs
+                listed.served.pop(key, None)
+        return listed
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return _Listed({}, set(), set(), {})
+
+
+def _file_mark(path: Path) -> tuple[int, int, int] | None:
+    """What tells a file from the one it replaced, None when there is none."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_ino, st.st_size, st.st_mtime_ns
 
 
 def _rrsets_from(data: dict[str, Any]) -> dict[str, list[tuple[str, str]]]:
@@ -4067,6 +4085,11 @@ def _canon_rdata(rtype: str, rdata: str, origin: str) -> bytes:
 def _rdata_value(rtype: str, rdata: str, origin: str) -> bytes:
     """One value as the ingest stores it: TXT whitespace collapsed."""
     return _canon_rdata(rtype, " ".join(rdata.split()), origin)
+
+
+def _rdata_target(rdata: str) -> str:
+    """What a mirror row of an SRV or MX is keyed by: its target."""
+    return rdata.split()[-1].lower()
 
 
 def _exact(key: str, rrs: list[tuple[str, str]], origin: str) -> set[tuple[str, bytes]]:
@@ -4550,6 +4573,9 @@ class Bind9Driver(DriverBase):
     #: ingest mirrors (``learned`` in the bundle, #2850): for these named's
     #: copy wins at the carry (``_carry_zone``).
     _learned_rrsets: dict[str, set[str]] | None = None
+    # ``.listed`` files as ``_note_listed`` left them, by path: what tells the
+    # file from a replaced one, and its content.
+    _noted_listed: dict[Path, tuple[tuple[int, int, int] | None, _Listed]] | None = None
     #: Rendered paths (``zones/<view>/<zone>.db``) of the zones the last verify
     #: found named had not loaded (#4080). Kept across applies: the retry after
     #: a failed verify has to check them again though their bytes did not
@@ -7336,6 +7362,7 @@ class Bind9Driver(DriverBase):
                 held_before=bool(mine) or key in evidence,
                 in_view=in_view,
                 value=functools.partial(_rdata_value, rtype, origin=origin),
+                row=_rdata_target if rtype in ("SRV", "MX") else None,
             )
             if _exact(key, out, origin) != _exact(key, theirs, origin):
                 served[key] = out
@@ -7573,7 +7600,15 @@ class Bind9Driver(DriverBase):
         if sidecar is None:
             return
         zone_file = sidecar.with_name(sidecar.name.removesuffix(".owned"))
-        listed = _read_listed(zone_file)
+        path = _listed_sidecar(zone_file)
+        # Parsed once, then kept in step: a page of ops to a large zone must
+        # not read the whole file per op.
+        if self._noted_listed is None or len(self._noted_listed) > 8:
+            self._noted_listed = {}
+        mark = _file_mark(path)
+        noted = self._noted_listed.get(path)
+        listed = noted[1] if noted and noted[0] == mark else _read_listed(zone_file)
+        self._noted_listed[path] = (mark, listed)
         origin = zname.lower() + "."
         rtype = str(rec.get("type") or "").upper()
         key = f"{_canon_owner(str(rec.get('name') or '@'), origin)} {rtype}"
@@ -7603,11 +7638,11 @@ class Bind9Driver(DriverBase):
                 after.append((str(3600 if ttl is None else ttl), own))
             elif rec.get("rrset_action") != "delete_value":
                 return
-        served = {k: v for k, v in listed.served.items() if k != key}
+        with path.open("ab") as fh:
+            fh.write(json.dumps({key: after}).encode() + b"\n")
         listed.rrsets[key] = after  # kept when empty: a peer may add again
-        _write_new_inode(
-            _listed_sidecar(zone_file), _listed_bytes(listed._replace(served=served))
-        )
+        listed.served.pop(key, None)
+        self._noted_listed[path] = (_file_mark(path), listed)
 
     def _live_owned_sidecar(self, zname: str) -> Path | None:
         """The live ``.owned`` of zone ``zname`` (no views), matched without

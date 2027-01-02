@@ -129,11 +129,18 @@ def test_a_client_change_since_the_last_render_wins(
     if swept:
         _swept(driver, V1)
     _rendered(driver, [(V1, 300)])
-    # The client changed it; the operator's later edit meets a newer value.
-    listed = [(V1, 300)] if not swept else [(V3, 300)]
-    assert _apply(driver, monkeypatch, _state(V2), listed) == {("300", V2)}
-    # And it stays at the next render of the same list.
-    assert _apply(driver, monkeypatch, _state(V2), listed) == {("300", V2)}
+    # The client changed it, and the control plane has not: no news.
+    assert _apply(driver, monkeypatch, _state(V2), [(V1, 300)]) == {("300", V2)}
+
+
+def test_an_edit_of_what_the_client_just_changed_stands(
+    driver: Bind9Driver, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    """On every server of the group alike: an edit renders at once under
+    views, so it is the later of the two."""
+    _swept(driver, V1)
+    _rendered(driver, [(V1, 300)])
+    assert _apply(driver, monkeypatch, _state(V2), [(V3, 300)]) == {("300", V3)}
 
 
 def test_a_bundle_that_lags_the_client_keeps_named(

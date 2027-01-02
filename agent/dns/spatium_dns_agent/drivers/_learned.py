@@ -31,6 +31,7 @@ def serve_learned(
     held_before: bool,
     in_view: bool,
     value: Callable[[str], Hashable],
+    row: Callable[[str], Hashable] | None = None,
 ) -> RRs:
     """The records to serve: a three-way merge of values, and of the TTL.
 
@@ -38,7 +39,10 @@ def serve_learned(
     has, ``previous`` what the previous render listed and served (None: none
     known), ``history`` what this agent's sweeps read, newest first (None:
     nothing can be told), ``held_before`` whether named is known to have held
-    the name, and ``value`` the comparable form of an rdata.
+    the name, ``value`` the comparable form of an rdata, and ``row`` the part of
+    it the control plane tells records apart by (default: all of it). The rest,
+    a port or a preference, it never updates from a report, so a list where
+    only that changed is an operator's edit.
 
     The base of the merge is the previous list, not what a sweep read: a
     report can be refused. What the list removed since is removed from named's
@@ -78,7 +82,7 @@ def serve_learned(
             return listed  # a peer server's record, on its way here
         return [(t, r) for t, r in listed if read and value(r) not in read]
 
-    p, served = values(previous.listed), values(previous.served)
+    p = values(previous.listed)
     gone, added = p - ls, ls - p
     if not in_view and ls in sets:
         # Without views the rows follow reports between renders, and an
@@ -93,11 +97,20 @@ def serve_learned(
         # and then all of what it adds counts.
         added -= read
     kept = h - gone
-    result = kept | added
     if (h - p) and (added - h) and (p - h) & gone:
-        # Both replaced the same value. The client's stands if it made its
-        # change since the previous render, else the edit is the later one.
-        result = h if h != served else (kept & p) | added
+        # Both replaced the same value. The list's stands on every server of
+        # the group alike, and an edit renders at once, so it is the later one.
+        kept &= p
+    result = kept | added
+    if row is not None:
+        texts_of = {value(t): row(t) for rrs in (previous.listed, held, listed) for _, t in rrs}
+        edited_rows = {texts_of[v] for v in p - ls} & {texts_of[v] for v in ls - p}
+        for v in ls - p:
+            if texts_of[v] in edited_rows and (in_view or ls not in sets):
+                if not any(texts_of[g] == texts_of[v] for g in gone & h):
+                    # The client had changed the same record's number.
+                    result -= {o for o in h - p - ls if texts_of[o] == texts_of[v]}
+                result |= {v}
     if not result and ls and h:
         result = ls
 

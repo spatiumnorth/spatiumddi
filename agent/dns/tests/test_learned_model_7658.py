@@ -299,11 +299,11 @@ def render_keeps(before: State, after: State, i: int) -> str | None:
 
 
 def edit_served(before: State, edit: State, after: State) -> str | None:
-    """(a) The operator's edit is served unless the client changed it since
-    the previous render."""
+    """(a) The operator's edit is served, also where the client changed the
+    name since the previous render."""
     old, new = dict(before.rows), dict(edit.rows)
     for x, y in zip(before.servers, after.servers, strict=True):
-        if x.side is None or x.named != {v for _t, v in x.side[1]}:
+        if x.side is None:
             continue
         for v in old.keys() - new.keys():
             if v in y.named:
@@ -360,3 +360,50 @@ def test_every_short_sequence_keeps_the_invariants(view: bool, count: int) -> No
     print(f"{checked} events checked")
     assert checked > 1000
     assert found == {}
+
+
+def _serve(held, listed, previous, in_view=True, history=None):
+    def rrs(*rdatas):
+        return [("300", r) for r in rdatas]
+
+    out = serve_learned(
+        rrs(*held),
+        rrs(*listed),
+        Rendered(rrs(*previous), rrs(*previous)),
+        [rrs(*h) for h in (history or [held, previous])],
+        held_before=True,
+        in_view=in_view,
+        value=lambda r: r,
+        row=lambda r: r.split()[-1],
+    )
+    return {r for _t, r in out}
+
+
+OLD, CLIENT, EDIT, OTHER = ("0 5 5060 pbx", "0 5 5061 pbx", "0 5 5070 pbx", "0 5 636 pbx")
+
+
+@pytest.mark.parametrize(
+    "held, listed, previous, served",
+    [
+        # The client changed only the port; the row never follows it.
+        ((CLIENT,), (OLD,), (OLD,), {CLIENT}),
+        ((CLIENT,), (EDIT,), (OLD,), {EDIT}),
+        # Back to a number a sweep read earlier.
+        ((CLIENT,), (OLD,), (EDIT,), {OLD}),
+        # Two services on one host; the row knows the first.
+        ((OLD, OTHER), (OLD,), (OLD,), {OLD, OTHER}),
+        ((OLD, OTHER), (EDIT,), (OLD,), {EDIT, OTHER}),
+        # Another target is another record.
+        ((CLIENT, "0 5 1 b"), (EDIT, "0 5 1 b"), (OLD, "0 5 1 b"), {EDIT, "0 5 1 b"}),
+    ],
+)
+def test_a_number_the_control_plane_does_not_read_back(held, listed, previous, served) -> None:
+    assert _serve(held, listed, previous, history=[held, (OLD,)]) == served
+
+
+def test_both_replaced_one_value_the_edit_stands() -> None:
+    """Else the client's server keeps its value, its peers take the edit, and
+    the report then adds the client's to them: they never agree again."""
+    assert _serve(("b",), ("c",), ("a",), history=[("a",)]) == {"c"}
+    # A value the client added beside it is not part of that.
+    assert _serve(("a", "b"), ("c",), ("a",), history=[("a",)]) == {"b", "c"}

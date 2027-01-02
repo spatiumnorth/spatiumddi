@@ -3563,8 +3563,12 @@ Values and TTL are decided apart.
 - Where the change removes nothing named holds, it can be a report arriving
   late, so a value a sweep read is not added again. A change that also removes
   a value named holds is somebody's edit, and all it adds counts.
-- Where the client and the bundle replaced the same value, the client's stands
-  if it was made since the previous render, else the bundle's is the later one.
+- Where the client and the bundle replaced the same value, the bundle's stands:
+  an edit renders at once under views, so it is the later one, and every server
+  of the group then serves the same.
+- The port, weight and priority of an SRV and the preference of an MX are never
+  updated from a report, so a bundle that changes only those is an edit: it
+  stands, also over a number the client changed.
 - A merge never leaves a name without a value while the list has one and named
   had one.
 - Without views, a list that is exactly what a sweep read is a late report, and
