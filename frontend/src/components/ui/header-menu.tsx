@@ -162,6 +162,15 @@ export function HeaderMenu({
     }
   };
 
+  // With everything in it off the menu cannot be opened, so the trigger says
+  // why, in the items' own words (#6806).
+  const allOffReasons =
+    enabled.length === 0
+      ? [...new Set(items.map((it) => it.title ?? it.description))]
+          .filter(Boolean)
+          .join("\n")
+      : "";
+
   // A menu with nothing in it is not a disabled menu, it is not a menu —
   // a forward zone has no Import / Export / Sync at all, and rendering a
   // trigger that opens an empty panel is worse than the row it replaced.
@@ -172,7 +181,7 @@ export function HeaderMenu({
       <HeaderButton
         ref={triggerRef}
         icon={Icon}
-        title={title}
+        title={allOffReasons || title}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}

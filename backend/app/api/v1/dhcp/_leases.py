@@ -21,8 +21,9 @@ from sqlalchemy import String, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Select
 
-from app.models.dhcp import DHCPLease
+from app.models.dhcp import DHCPLease, DHCPServer
 from app.models.dhcp_fingerprint import DHCPFingerprint
+from app.services.ipam.renewal_blind import lease_unknown_reason
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
 
 
@@ -41,6 +42,9 @@ class LeaseResponse(BaseModel):
     ends_at: datetime | None
     expires_at: datetime | None
     last_seen_at: datetime
+    # #6155 — set when this lease's renewals cannot be seen, so
+    # ``last_seen_at`` says nothing about whether the client is still there.
+    seen_unknown_reason: str | None = None
     # IEEE OUI vendor for this MAC, when the feature is enabled.
     vendor: str | None = None
     # ``True`` when the vendor matches the curated VoIP-phone list
@@ -98,7 +102,8 @@ def apply_lease_filters(
 
 
 async def enrich_leases(db: AsyncSession, rows: list[DHCPLease]) -> None:
-    """Attach OUI vendor + fingerbank device fields to each lease, in place.
+    """Attach OUI vendor, fingerbank device fields and ``seen_unknown_reason``
+    to each lease, in place.
 
     Two batched queries for the whole page (one OUI bulk lookup, one
     fingerprint ``IN``) rather than per-row lookups — the same shape the IPAM
@@ -115,7 +120,23 @@ async def enrich_leases(db: AsyncSession, rows: list[DHCPLease]) -> None:
         ).scalars()
         for fp in fp_rows:
             fps[normalize_mac_key(str(fp.mac_address))] = fp
+    drivers = dict(
+        (
+            await db.execute(
+                select(DHCPServer.id, DHCPServer.driver).where(
+                    DHCPServer.id.in_({lease.server_id for lease in rows})
+                )
+            )
+        )
+        .tuples()
+        .all()
+    )
     for lease in rows:
+        lease.seen_unknown_reason = (  # type: ignore[attr-defined]
+            lease_unknown_reason(drivers[lease.server_id], lease.expires_at)
+            if lease.state == "active"
+            else None
+        )
         key = normalize_mac_key(str(lease.mac_address)) if lease.mac_address else None
         vendor = vendors.get(key) if key else None
         lease.vendor = vendor  # type: ignore[attr-defined]

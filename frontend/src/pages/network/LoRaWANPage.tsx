@@ -241,6 +241,7 @@ export function LoRaWANPage() {
               <Pager
                 page={page}
                 total={total}
+                answered={gatewaysQ.data !== undefined && !gatewaysQ.isFetching}
                 pageSize={PAGE_SIZE}
                 onChange={setPage}
               />

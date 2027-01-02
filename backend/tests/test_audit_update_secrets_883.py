@@ -129,7 +129,6 @@ async def test_dns_server_credential_and_api_key_edit_audits_no_secret(
         headers=h,
         json={
             "notes": "renamed",
-            "api_key": "api-key-123",
             "windows_credentials": {"password": "new-pw", "transport": "ntlm"},
         },
     )
@@ -138,10 +137,23 @@ async def test_dns_server_credential_and_api_key_edit_audits_no_secret(
     _no_credentials_leak(row)
     assert "windows_credentials_updated" in row.changed_fields
     assert row.new_value["notes"] == "renamed"
-    assert row.new_value["api_key_encrypted_set"] is True
     assert row.new_value["winrm_settings_changed"] == {
         "transport": {"old": "credssp", "new": "ntlm"}
     }
+
+    # A Windows server refuses an API key (#6157), so it is edited on another.
+    p = DNSServer(group_id=s.group_id, name="pdns1", driver="powerdns", host="pdns.example")
+    db_session.add(p)
+    await db_session.commit()
+    r = await client.put(
+        f"/api/v1/dns/groups/{p.group_id}/servers/{p.id}",
+        headers=h,
+        json={"api_key": "api-key-123"},
+    )
+    assert r.status_code == 200, r.text
+    (row,) = await _server_rows(db_session, "dns_server", str(p.id))
+    _no_credentials_leak(row)
+    assert row.new_value["api_key_encrypted_set"] is True
 
 
 @pytest.mark.asyncio

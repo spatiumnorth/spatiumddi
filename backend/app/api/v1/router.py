@@ -31,6 +31,7 @@ from app.api.v1.change_requests import router as change_requests_router
 from app.api.v1.circuits import router as circuits_router
 from app.api.v1.cloud import router as cloud_router
 from app.api.v1.conformity import router as conformity_router
+from app.api.v1.ct_watch import router as ct_watch_router
 from app.api.v1.custom_fields.router import router as custom_fields_router
 from app.api.v1.cutover import router as cutover_router
 from app.api.v1.dashboards import router as dashboards_router
@@ -59,6 +60,7 @@ from app.api.v1.firewall_feeds.router import router as firewall_feeds_router
 from app.api.v1.fortinet.router import router as fortinet_router
 from app.api.v1.groups.router import router as groups_router
 from app.api.v1.groups.time_bound_grants import router as time_bound_grants_router
+from app.api.v1.handbook import router as handbook_router
 from app.api.v1.icons.deps import fresh_icon_overrides
 from app.api.v1.icons.router import router as icons_router
 from app.api.v1.ipam.integration_space_audit import router as integration_space_audit_router
@@ -612,6 +614,12 @@ api_v1_router.include_router(
     tags=["reports"],
     dependencies=[Depends(require_module("reports.top_n"))],
 )
+api_v1_router.include_router(
+    handbook_router,
+    prefix="/handbook",
+    tags=["handbook"],
+    dependencies=[Depends(require_module("reports.handbook"))],
+)
 api_v1_router.include_router(icons_router, prefix="/icons", tags=["icons"])
 api_v1_router.include_router(roles_router, prefix="/roles", tags=["roles"])
 api_v1_router.include_router(
@@ -648,6 +656,12 @@ api_v1_router.include_router(
     prefix="/tls-certs",
     tags=["tls-certs"],
     dependencies=[Depends(require_module("security.tls_certs"))],
+)
+api_v1_router.include_router(
+    ct_watch_router,
+    prefix="/ct-watch",
+    tags=["ct-watch"],
+    dependencies=[Depends(require_module("security.ct_watch"))],
 )
 api_v1_router.include_router(
     tools_router,

@@ -20,7 +20,7 @@ import { isRefused } from "@/lib/refusal";
 export function DatabaseReplicationCard() {
   const qc = useQueryClient();
   const { isSuperadmin, isLoading: permsLoading } = usePermissions();
-  const { data, error } = useQuery({
+  const { data, error, refetch } = useQuery({
     queryKey: ["appliance", "postgres-synchronous"],
     queryFn: applianceApprovalApi.getPostgresSynchronous,
     enabled: isSuperadmin,
@@ -72,6 +72,30 @@ export function DatabaseReplicationCard() {
             <ListReadError error={error} what="the replication settings" />
           ) : (
             "Viewing or changing database replication is restricted to superadmins."
+          )}
+        </p>
+      </section>
+    );
+  }
+
+  // #6433 — with no answer there is no setting and no member count to draw:
+  // the form's starting values would read as "off, on a cluster of one".
+  if (!data) {
+    return (
+      <section className="rounded-lg border bg-card p-4 shadow-sm">
+        <h3 className="text-sm font-semibold">Database replication</h3>
+        <p
+          role={error ? "alert" : undefined}
+          className="mt-2 text-xs text-muted-foreground"
+        >
+          {error ? (
+            <ListReadError
+              error={error}
+              what="the replication settings"
+              onRetry={() => void refetch()}
+            />
+          ) : (
+            "Loading…"
           )}
         </p>
       </section>
@@ -154,8 +178,9 @@ export function DatabaseReplicationCard() {
             </select>
           </label>
           <p className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs">
-            <strong>Required</strong> never loses a committed write, but the
-            database stops accepting writes while fewer than {number} replica
+            <strong>Required</strong> starts once the replicas are ready. From
+            then on it never loses a committed write, but the database stops
+            accepting writes while fewer than {number} replica
             {number === 1 ? " is" : "s are"} available, so a node loss in a
             small cluster can halt writes until it is back.{" "}
             <strong>Preferred</strong> keeps writing and degrades to

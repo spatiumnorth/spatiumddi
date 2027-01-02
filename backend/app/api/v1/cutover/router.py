@@ -42,6 +42,7 @@ from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, SuperAdmin
 from app.core.dns_names import sanitize_hostname
+from app.drivers._winrm import ps_error_text
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.cutover import (
@@ -207,7 +208,10 @@ class LeaseHandoverCommitIn(BaseModel):
     # an unbounded body would hold that transaction open against every other
     # writer. 8192 is far above any real scope (a /19 of live leases) and far
     # below a body that could wedge the database.
-    entries: list[dict[str, Any]] = Field(default_factory=list, max_length=8192)
+    # Required, and may be empty: a scope with no live lease previews no entry,
+    # and committing that is how its handover gets recorded (#6193). A body
+    # without the key is still refused.
+    entries: list[dict[str, Any]] = Field(max_length=8192)
 
 
 class CutoverIn(BaseModel):
@@ -323,8 +327,8 @@ async def _require_zone(db: DB, item: CutoverItem) -> DNSZone:
         raise HTTPException(
             status_code=422,
             detail=(
-                f"Item {item.source_ref!r} is not linked to a SpatiumDDI zone. Run Discover "
-                "and re-add it, or set zone_id."
+                f"Item {item.source_ref!r} is not linked to a SpatiumDDI zone. Import or "
+                "create it in the plan's target group, then run Discover to link it."
             ),
         )
     zone = await db.get(DNSZone, item.zone_id)
@@ -341,8 +345,8 @@ async def _require_scope(db: DB, item: CutoverItem) -> DHCPScope:
         raise HTTPException(
             status_code=422,
             detail=(
-                f"Item {item.source_ref!r} is not linked to a SpatiumDDI scope. Run Discover "
-                "and re-add it, or set scope_id."
+                f"Item {item.source_ref!r} is not linked to a SpatiumDDI scope. Import or "
+                "create it in the plan's target group, then run Discover to link it."
             ),
         )
     scope = await db.get(DHCPScope, item.scope_id)
@@ -383,6 +387,7 @@ def _audit(
     action: str,
     plan: CutoverPlan,
     detail: dict[str, Any] | None = None,
+    result: str = "success",
 ) -> None:
     """One ``audit_log`` row per mutation, keyed to the plan (non-negotiable #4)."""
     db.add(
@@ -394,7 +399,7 @@ def _audit(
             resource_type=_RESOURCE_TYPE,
             resource_id=str(plan.id),
             resource_display=plan.name,
-            result="success",
+            result=result,
             new_value=detail or {},
         )
     )
@@ -415,7 +420,7 @@ def _event(
             plan_id=plan.id,
             item_id=item.id if item is not None else None,
             kind=kind,
-            summary=summary[:512],
+            summary=ps_error_text(summary, 512),
             detail=detail,
             user_id=user.id,
             user_display_name=user.display_name,
@@ -586,21 +591,43 @@ async def delete_plan(plan_id: uuid.UUID, db: DB, user: SuperAdmin) -> None:
 
 
 @router.post("/plans/{plan_id}/discover")
-async def discover(plan_id: uuid.UUID, db: DB, _user: SuperAdmin) -> dict[str, Any]:
+async def discover(plan_id: uuid.UUID, db: DB, user: SuperAdmin) -> dict[str, Any]:
     """Live-pull the Windows source estate and return addable candidates.
 
-    Read-only, so no audit row: it writes nothing and reads the same data the
-    parity check does. The DNS and DHCP halves are independent — a WinRM failure
-    on one comes back as an ``error`` string on that side only.
+    The one write: an item already on the plan without a zone / scope is linked
+    to the one that now matches it (``linked`` in the answer, #7401), with an
+    audit row. Nothing is added and neither server is changed. The DNS and DHCP
+    halves are independent — a WinRM failure on one comes back as an ``error``
+    string on that side only.
     """
     plan = await _require_plan(db, plan_id)
-    return await plans_svc.discover_candidates(db, plan=plan)
+    result = await plans_svc.discover_candidates(db, plan=plan)
+    linked = await plans_svc.link_discovered_items(db, plan=plan, discovered=result)
+    if linked:
+        _record_links(db, user, plan=plan, items=linked)
+        await db.commit()
+    return {**result, "linked": [item.source_ref for item in linked]}
+
+
+def _record_links(db: DB, user: User, *, plan: CutoverPlan, items: list[CutoverItem]) -> None:
+    refs = [item.source_ref for item in items]
+    _audit(db, user, action="link_cutover_items", plan=plan, detail={"source_refs": refs})
+    _event(
+        db,
+        user,
+        plan=plan,
+        item=None,
+        kind="plan",
+        summary=f"Linked {len(refs)} item(s) to their SpatiumDDI zone / scope",
+        detail={"source_refs": refs},
+    )
 
 
 @router.post("/plans/{plan_id}/items", response_model=list[ItemOut], status_code=201)
 async def add_items(plan_id: uuid.UUID, body: ItemsIn, db: DB, user: SuperAdmin) -> list[ItemOut]:
     plan = await _require_plan(db, plan_id)
-    existing = {(i.kind, i.source_ref) for i in plan.items}
+    existing = {(i.kind, i.source_ref): i for i in plan.items}
+    linked: list[CutoverItem] = []
 
     created: list[CutoverItem] = []
     # ``ItemIn.kind`` is a Literal, so pydantic has already rejected anything
@@ -610,7 +637,18 @@ async def add_items(plan_id: uuid.UUID, body: ItemsIn, db: DB, user: SuperAdmin)
         if (spec.kind, ref) in existing:
             # Idempotent add: re-selecting a candidate that is already on the
             # plan is a no-op rather than a 409, because the discover UI
-            # legitimately re-offers rows the operator already picked.
+            # legitimately re-offers rows the operator already picked. One that
+            # has no zone / scope yet takes the one named here (#7401).
+            old = existing[(spec.kind, ref)]
+            target = spec.zone_id if spec.kind == "dns_zone" else spec.scope_id
+            model = DNSZone if spec.kind == "dns_zone" else DHCPScope
+            if (
+                target is not None
+                and not await plans_svc.has_live_link(db, old)
+                and await db.scalar(select(model.id).where(model.id == target))
+            ):
+                plans_svc.link_item(old, target)
+                linked.append(old)
             continue
         item = CutoverItem(
             plan_id=plan.id,
@@ -624,10 +662,18 @@ async def add_items(plan_id: uuid.UUID, body: ItemsIn, db: DB, user: SuperAdmin)
         )
         db.add(item)
         created.append(item)
-        existing.add((spec.kind, ref))
+        existing[(spec.kind, ref)] = item
 
-    if not created:
+    if not created and not linked:
         return []
+
+    if linked:
+        _record_links(db, user, plan=plan, items=linked)
+    if not created:
+        await db.commit()
+        for item in linked:
+            await db.refresh(item)
+        return [_item_out(i) for i in linked]
 
     await db.flush()
     _audit(
@@ -647,9 +693,9 @@ async def add_items(plan_id: uuid.UUID, body: ItemsIn, db: DB, user: SuperAdmin)
         detail={"source_refs": [i.source_ref for i in created]},
     )
     await db.commit()
-    for item in created:
+    for item in created + linked:
         await db.refresh(item)
-    return [_item_out(i) for i in created]
+    return [_item_out(i) for i in created + linked]
 
 
 @router.delete("/plans/{plan_id}/items/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -983,7 +1029,7 @@ async def commit_leases(
                 reason=str(raw.get("reason") or ""),
             )
         )
-    if not entries:
+    if body.entries and not entries:
         raise HTTPException(
             status_code=422,
             detail="No usable lease entries in the request body. Re-run the preview.",
@@ -1041,7 +1087,8 @@ async def cut_item_over(
 
     409 rather than 422 because the request is well-formed — the *state* is what
     refuses it, and the UI renders ``detail.blockers`` verbatim so the operator
-    reads the fix rather than a status code.
+    reads the fix rather than a status code. 502 with what Windows said when it
+    does not deactivate its scope.
     """
     plan = await _require_plan(db, plan_id)
     item = await _require_item(db, plan, item_id)
@@ -1063,10 +1110,30 @@ async def cut_item_over(
         )
         await db.commit()
 
+    async def _failed(summary: str, detail: dict[str, Any]) -> None:
+        _event(db, user, plan=plan, item=item, kind="cutover", summary=summary, detail=detail)
+        _audit(
+            db,
+            user,
+            action="cutover_item_failed",
+            plan=plan,
+            detail={"source_ref": item.source_ref, "kind": item.kind, **detail},
+            result="error",
+        )
+        await db.commit()
+
     try:
         result = await switch_svc.execute_cutover(
-            db, plan=plan, item=item, current_user=user, force=body.force, finalize=_finalize
+            db,
+            plan=plan,
+            item=item,
+            current_user=user,
+            force=body.force,
+            finalize=_finalize,
+            on_failure=_failed,
         )
+    except switch_svc.CutoverBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except switch_svc.CutoverBlocked as exc:
         # Persist the refusal rather than rolling it away. ``execute_cutover``
         # re-derives the blockers against live Windows state and writes them onto
@@ -1121,10 +1188,29 @@ async def roll_item_back(
         )
         await db.commit()
 
+    async def _failed(summary: str, detail: dict[str, Any]) -> None:
+        _event(db, user, plan=plan, item=item, kind="rollback", summary=summary, detail=detail)
+        _audit(
+            db,
+            user,
+            action="rollback_cutover_item_failed",
+            plan=plan,
+            detail={"source_ref": item.source_ref, "kind": item.kind, **detail},
+            result="error",
+        )
+        await db.commit()
+
     try:
         result = await switch_svc.execute_rollback(
-            db, plan=plan, item=item, current_user=user, finalize=_finalize
+            db,
+            plan=plan,
+            item=item,
+            current_user=user,
+            finalize=_finalize,
+            on_failure=_failed,
         )
+    except switch_svc.CutoverBusy as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         await db.rollback()
         raise HTTPException(status_code=422, detail=str(exc)) from exc

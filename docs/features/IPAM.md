@@ -49,6 +49,11 @@ zone or DHCP scope.
   reach a hold (their CIDRs are inside or exactly the union of existing
   subnets, which a hold cannot overlap); the check covers a hold that predates
   the guard.
+- **Block moves.** Moving a block to another space moves the active holds inside
+  its CIDR with it, and the move preview counts them. The move is refused if a
+  moved subnet or hold would overlap an active hold, or a moved hold a subnet,
+  in the target space. A hold wider than the moved block stays behind, with a
+  warning in the preview.
 - **Expiry.** An expired hold keeps holding and is flagged `expired`. Nothing
   frees it automatically: release it, convert it, or extend `expires_at`.
 - **Convert.** `POST /api/v1/ipam/holds/{id}/convert` ends the hold and runs
@@ -66,9 +71,8 @@ zone or DHCP scope.
   window, escalating as it nears; a hold already past its expiry is critical.
   It resolves when the hold is released, converted or extended.
 
-Not yet: self-service requests for a hold through the request portal, an
-option to free expired holds automatically, and showing held CIDRs in the
-free-space band and treemap.
+Not yet: self-service requests for a hold through the request portal and an
+option to free expired holds automatically.
 
 ---
 
@@ -108,7 +112,7 @@ Subnet
   -- DNS Integration
   forward_zone_id (FK → DNSZone, nullable)    -- primary A records zone
   reverse_zone_id (FK → DNSZone, nullable)    -- PTR records zone
-  dns_servers: inet[] (nullable)              -- override IPs to push to DHCP clients
+  dns_servers: inet[] (nullable)              -- for the IPv6 router advertisement only (RDNSS, the IPv6 addresses); no DHCP client is sent these, set DNS Servers on the scope
   domain_name: str (nullable)                 -- primary domain suffix: DHCPv4 option 15 and DHCPv6 domain-search, for a scope that sets none itself; also the RA DNSSL
   -- Multiple domains: see SubnetDomain junction table (section 11)
   
@@ -172,7 +176,7 @@ IPAddress
     dhcp,           -- currently active DHCP lease
     static_dhcp,    -- has a static DHCP assignment (requires mac_address, or duid on IPv6)
     discovered,     -- seen on network but not in IPAM
-    orphan,         -- was assigned, device no longer seen
+    orphan,         -- deleted with Mark as Orphan (or set by import / API); row kept, see 14.8
     deprecated      -- was assigned, now decommissioned
   )
   hostname: str (nullable)
@@ -202,6 +206,10 @@ IPAddress
   tags: JSONB
   created_at, modified_at, created_by_user_id
 ```
+
+### DNS Zone "None"
+
+Allocate IP and Edit address offer a DNS Zone of "None": the address keeps its host name and gets no forward zone, no A and no PTR. It stays out of DNS through later edits that keep the name, also for an address with a DHCP reservation: editing the reservation from either side, moving it, restoring its scope from the Trash and an overwriting address import publish nothing (#2466, #6421). Picking a zone publishes it, a new host name publishes it in the subnet's zone, and so does a new reservation (made on the DHCP page, by a DHCP import or read from a Windows server). The choice itself is not stored: an address that never had a zone to publish into (its subnet had none yet, or the zone was in the Trash) reads the same, so use **Check DNS Sync** to publish it. For the same reason Check DNS Sync lists a "None" address as missing its records, and **DNS auto-sync**, when it is on, publishes them.
 
 ### Hostname case (#5335)
 
@@ -247,7 +255,8 @@ bmc, lb, ...). An ordinary host with an unknown class gets no icon rather than a
   entry you changed, so a later change to a shipped mapping still reaches entries you never
   touched. Changing a mapping needs the `icon` permission (superadmin by default).
 * The explicit icon is in the IPAM CSV / JSON / XLSX export and import (`icon` column); an
-  unknown name skips that row with the reason. A column toggle hides the icon column per user.
+  unknown name skips that row with the reason. A column toggle hides the icon column; the choice is kept
+  in the browser, not with the user account, and the DNS record list shares it.
 * Copilot: `find_icons` searches the catalog, `propose_set_icon` stages a change (you click
   Apply), and `find_ip` / `find_ip_addresses` return `effective_icon`.
 
@@ -347,7 +356,24 @@ every run, so newly-tagged hosts are picked up automatically). Four modes:
 
 Resolution is **permission-scoped to the schedule's creator** (non-negotiable
 #3): a schedule can only wake hosts in subnets its owner may `read`, so a
-tag-match can't be used to reach across a tenancy boundary. Multicast subnets
+tag-match can't be used to reach across a tenancy boundary.
+
+Waking a host also takes **`write` on `subnet`** (type-wide, not a grant scoped
+to one subnet), on top of the right to use the scheduler: it is what the Wake
+button on an address asks. A scheduled run checks the **owner's** rights at
+that time; **Run now** checks the rights of **whoever presses it**. Without the
+grant nothing is sent, and each host that would have been woken is recorded as
+a `no_permission` skip (only hosts that principal may `read`), with the run
+ending `skipped` / `no_permission`. A schedule can still be saved and enabled
+without it, since the grant may be given before the first run; the dialog, the
+list and History say what is missing, and **Run now** is switched off for a
+user who lacks it. Such a run sends no packet, so the failed-wake alert does
+not fire for it. A right held through a live
+[time-bound grant](../PERMISSIONS.md) counts like one held through a role.
+A schedule whose owner is disabled or deleted wakes nothing on its timer,
+whatever rights the account held.
+
+Multicast subnets
 and soft-deleted subnets are excluded (they hold no host MACs); addresses with
 no resolvable MAC are recorded as a per-host `no_mac` skip rather than
 silently dropped. Use **Preview targets** on the schedule modal to see the
@@ -900,21 +926,58 @@ Import behavior:
 - **Dry run first**: always show a preview table of what will be created/updated before committing
 - **Conflict handling**: `skip` / `overwrite` / `fail` on existing networks (selectable per import)
 - **Parent detection**: automatically places imported subnets under the correct block in the hierarchy
+- **While a subnet import runs** ([#6312](https://github.com/spatiumnorth/spatiumddi/issues/6312)): a write that adds or widens a range in the same IP space waits its turn (423 after 20 s, retry). Other writes and logins go on until the import's final write, when it takes the audit log's lock; with `overwrite` that write includes the changes to existing subnets, which is long when the file moves many gateways. A block or subnet the import writes into that is deleted or moved to another space meanwhile makes the import answer 409 and change nothing, as does a change to the same blocks or subnets that collides with the final write. A delete of a block or space, soft or permanent, waits for the import like any write that adds a range
 - **Custom fields**: mapped by column name / JSON key
 
 ### IP Range Export
 
 - Export a block, subnet, or entire space
 - Formats: CSV, JSON, Excel (`.xlsx`)
-- Includes: all subnet metadata + utilization + tags + custom fields + IP address list (optional). Tags are JSON objects in JSON, and a compact JSON text cell in a `tags` column in CSV and XLSX; the import decodes it, so a round trip keeps them (#5381). A file without a `tags` column still imports. A custom field whose name is also a built-in column (`tags`, `status`, …) is written as `cf:<name>` in CSV and XLSX so both survive, and the import reads `cf:` columns as custom fields; a header that names a column twice is shown as an error in the preview and refused at commit (#5617). A subnets file whose tags cell is not a JSON object is reported in the preview (#5616). Block tags are exported (JSON, XLSX `blocks` sheet) but the import creates blocks implicitly, so it does not read them
+- Includes: all subnet metadata + utilization + tags + custom fields + IP address list (optional). The subnet's `domain_name` and `dns_servers` are columns of their own (`dns_servers` comma-separated in CSV and XLSX, a list in JSON), and the import reads both; a blank cell keeps what is stored (#7218). Tags are JSON objects in JSON, and a compact JSON text cell in a `tags` column in CSV and XLSX; the import decodes it, so a round trip keeps them (#5381). A file without a `tags` column still imports. A custom field whose name is also a built-in column (`tags`, `status`, …) is written as `cf:<name>` in CSV and XLSX so both survive, and the import reads `cf:` columns as custom fields; a header that names a column twice is shown as an error in the preview and refused at commit (#5617). A subnets file whose tags cell is not a JSON object is reported in the preview (#5616). Block tags are exported (JSON, XLSX `blocks` sheet) but the import creates blocks implicitly, so it does not read them
 - **What each format holds with "Include IP addresses" ticked (#2420):** JSON and XLSX carry the subnet metadata *and* the address list (XLSX as separate sheets); PDF keeps its subnet table and appends the addresses. **CSV is the address list only** (`subnet,address,status,hostname,fqdn,mac_address,duid,description,icon,tags,last_seen_at` + custom fields), the shape the address importer reads, so it round-trips. For subnet metadata in CSV, download it with the box unticked. The CSV follows the box, not whether the scope happens to hold addresses
 - **The address importer reads `fqdn` (#5671).** On a row the import *creates*, an `fqdn` of `<hostname>.<zone>` puts the address in that zone when it is the subnet's primary or one of its additional zones (the longest-suffix question never arises: the zone is whatever follows the row's own hostname; case and a trailing dot are ignored), so an address exported from an additional zone returns to it. A zone the subnet does not offer is a per-row preview error and a commit refusal. A blank cell, a file without the column, or an `fqdn` that is not `<hostname>.<zone>` leaves the zone to the subnet. A row that already exists keeps its zone, including under the overwrite strategy; use Edit IP to move it. JSON and XLSX read the column the same way as CSV
+
+### Ansible inventory (#67)
+
+`GET /api/v1/ansible/inventory` answers IPAM as an Ansible dynamic inventory:
+the `--list` document with `_meta.hostvars`, and groups by space, block, subnet,
+tag and custom field. It needs read on `ip_address`. `?status=` keeps the
+addresses with one status, and names are given among those. `?host=` answers
+the variables of one host.
+
+- **Hosts only.** The network and broadcast addresses that IPAM adds to a
+  subnet are not listed. Every other address is, whatever its status.
+- **What a host is called (#6680).** Its hostname. When another address has
+  that name already, its IP address. When a host in another IP space is called
+  by that address, the address and the name of its own space:
+  `10.0.0.5_Branch_2`, or `2001-db8--5_Branch_2` for IPv6, as `--limit` would
+  end the name at a colon. If that is taken too, the id of the address follows.
+- **The address that was created first has the first choice.** So a new host
+  takes no name away, and an edit moves none unless it changes the hostname or
+  gives the address up.
+- **An address that is given up has the last choice:** one that is deleted (an
+  orphan, §14.8), deprecated or available. It keeps its hostname in IPAM, so
+  when a host has moved, its new address gets the name.
 
 ### DNS Zone Import / Export
 
 - **Import**: RFC 1035 zone file format → creates zone + all records in IPAM + pushes to DNS server
 - **Export**: Export zone as RFC 1035 zone file or JSON
 - Bulk import of multiple zones via ZIP of zone files
+
+### Decommission host (#4493)
+
+Deleting an address already removes its own DNS records and DHCP reservation, but a host usually has more: a second or IPv6 address, CNAME / SRV / MX records that point at its name, a reservation or MAC block keyed on its MAC. **Decommission host…** (the address row's context menu) lists all of it and removes what stays ticked.
+
+- **Preview** — `GET /api/v1/ipam/host-footprint?address_id=` (or `ip=`, `mac=`, `hostname=`). Read-only. The anchor's addresses are expanded one hop to every other live address sharing a MAC or FQDN; the footprint is those addresses, the DNS records they own, A / AAAA / PTR / CNAME / SRV / MX records that name them, DHCP reservations linked to them or keyed on their MAC / IP, and MAC blocks on the MAC. Only rows the caller can read are shown. Only the selected host's own rows start ticked: an address found through a shared MAC or name, the records and reservations that belong to it, and CNAME / SRV / MX records pointing at the host start unticked with a warning (they may belong to another host or another service). Placeholder and virtual MACs (all-zero, broadcast, VRRP, HSRP, GLBP) never expand the footprint and cannot be an anchor. The Copilot proposal carries only the ticked-by-default rows. Like `DELETE /addresses/{id}`, the commit route is gated on a type-level `delete` grant on subnets, so a grant scoped to one subnet or address set does not reach it. Rows removed together with an address (its own records and reservation) are shown under it and are not separate actions. Rows owned by an integration, a DNS pool or ACME, and dynamic-lease mirrors, are listed but locked.
+- **Commit** — `POST /api/v1/ipam/host-footprint/decommission` with the anchor and the rows to remove, each with the `version` the preview returned. Every row goes through its existing delete route handler (address delete, DNS record delete, reservation delete, MAC block delete), so DDNS / agent ops, the reservation push on every DHCP driver, `collect_wake`, and per-route audit rows all behave as for a single delete.
+- **What comes back.** An address becomes an orphan. Its own A / AAAA and PTR records are deleted, not trashed, and **Restore** on the address re-creates them; its aliases wait in the Trash and come back with that Restore. A DNS record removed on its own (a CNAME pointing at the host, a hand-made record) goes to the Trash. Reservations and MAC blocks are removed outright, as their own delete routes do; an address Restore does not bring them back.
+- **A changed footprint.** The dialog reads the preview again when the browser tab regains focus or the network reconnects. Ticks are never changed by that: rows that are new, changed or gone are named, new rows are not ticked, and **Decommission** stays disabled until the operator confirms they have checked the list.
+- **Refuse first, then per row.** Before anything runs, the request is refused whole if a ticked row changed or left the footprint since the preview (409), if the caller lacks delete on any ticked row (403), or if a ticked row is locked (422). After that each row is applied on its own: the existing handlers commit individually, so there is no single transaction. A row that fails is rolled back alone and reported; the response lists every row's outcome.
+- **Audit.** Every audit row of the request carries the request's `request_id`, returned as `correlation_id`; a `decommission_host` summary row lists the outcomes.
+- **Approvals.** The single-row delete routes used here are not approval-gated (#62). Deleting several addresses at once is (`bulk_delete:ip_address`, #717): a decommission naming two or more addresses that such a policy covers is refused whole (409) for a caller the policy binds. It files no change request itself; delete those addresses with bulk delete, then decommission the rest of the host. It never deletes a subnet.
+- **Not in the first version.** It does not run unattended on a `decom_date`, and network device rows are not part of the footprint.
+- **Copilot** — `find_host_footprint` (read, default-on) and `propose_decommission_host` (write, default-**disabled**: broad blast radius). The proposal pins each row's version; Apply refuses if any moved meanwhile.
 
 ### Populate IPAM from existing DNS records (#2251)
 
@@ -979,7 +1042,9 @@ range import above. See `docs/features/MIGRATION.md` § "NetBox → IPAM importe
 > un-set it — deliberately unlike the DDNS fields it otherwise mirrors,
 > because a safety constraint must not be overridable from below. A
 > superadmin can proceed per-request with `override_do_not_probe`,
-> which is audited. Passive collection (PCAP, DHCP fingerprinting, ARP
+> which is audited. An nmap scan looks again when it starts and while it runs,
+> so a mark set after it was asked for, also while it waited its turn, fails it
+> with the reason (#6363). Passive collection (PCAP, DHCP fingerprinting, ARP
 > reads) is unaffected. Resolve the effective verdict with
 > `GET /api/v1/ipam/subnets/{id}/probe-policy`; the full design is in
 > `docs/features/VERTICALS.md` § "Fragile-device probe suppression".
@@ -1001,7 +1066,16 @@ Methods (run together per pass):
   worker's uid is outside `net.ipv4.ping_group_range`), it falls back
   to a TCP-connect probe across a small set of common ports — a
   connect success **or** a connection-refused (RST) both prove the host
-  is up. No raw sockets / CAP_NET_RAW required.
+  is up. No raw sockets / CAP_NET_RAW required. When the worker sits on the
+  swept network, a ping to an address nobody holds waits for ARP and keeps its
+  share of the socket's send buffer. The sweep waits for room and sends to the
+  same host again (for each step at most 30 s plus 50 ms per host).
+  A host that could not be pinged, for that or for any other send error, is
+  logged (`ipam.discovery.hosts_not_pinged`), listed on the sweep's audit row
+  as `not_probed`, and not reported as `in_ipam_not_seen` while that sweep is
+  the latest one. The report gives their number as `not_probed`, and the
+  Reconciliation panel says it. The TCP fallback does the same for a connect
+  that never left the host (no route, for example).
 - **ARP scan** — reads the worker's own ARP cache (`/proc/net/arp`).
   Only useful for subnets the worker is L2-adjacent to, but it catches
   hosts that drop ICMP and enriches `mac_address`.
@@ -1013,11 +1087,167 @@ Reconciliation writes (`services/ipam/discovery.reconcile_subnet`):
   filled only when NULL — operator data is never overwritten);
 - live IPs with no row → inserted `status='discovered'`, **unless** the
   IP is in a dynamic DHCP pool (owned by the DHCP server) or is the
-  network / broadcast address.
+  network / broadcast address. A DHCP lease later takes over a `discovered`
+  row nobody has edited ([DHCP.md](DHCP.md), #6392).
 
 Operator-locked rows (`user_modified_at` set) keep their status; a
 sweep only refreshes their `last_seen_at`. Subnets larger than a /20
-(`MAX_SWEEP_HOSTS = 4096`) and IPv6 subnets are skipped.
+(`MAX_SWEEP_HOSTS = 4096`) and IPv6 subnets are skipped: no sweep time
+is recorded for them, and the reconciliation report says they are not swept.
+
+#### Pacing: the neighbour table (#6123)
+
+To ping an address on its own network, a host asks ARP for it and holds a
+neighbour table entry. Where the worker reaches the LAN through its node
+(appliance, Kubernetes, Compose) that is the node's table: 1024 entries by
+default (`gc_thresh3`), shared by the node and all its containers. A full table
+drops further pings **without telling the sender**, so nothing could be listed
+as `not_probed`. The sweep therefore never asks faster than the table can take:
+
+- All sweeps share one budget of addresses, kept in Redis: **512**, or **4096**
+  on the appliance, which raises its nodes' limits. A sweep books up to 256 at a
+  time. With Redis unreachable each worker process keeps a quarter of it.
+- A silent address is charged for 3.5 s, one that answered for 50 s, which is
+  as long as Linux keeps its entry. An nmap scan charges 55 s, because it frees
+  a whole part at once and some entries are not reclaimable at 50 s.
+
+Time for one sweep with no other running, at a budget of 512:
+
+| Subnet | Few addresses answer | Every address answers |
+|---|---|---|
+| /24 | 2 s | 2 s |
+| /23 | 2 s | 2 s |
+| /22 | 6.5 s | about 55 s |
+| /20 | 30 s | about 6 minutes |
+
+A larger subnet (/16 included) is not swept. On the appliance's budget a fully
+answering /20 takes under half a minute.
+
+**Many subnets.** The dispatcher keeps at most two scheduled sweeps queued or
+running, longest-unswept first, so a backlog never fills the queue or the
+worker. When there are more subnets than can be covered in the interval, each is
+simply swept less often; every one still gets its turn. A killed worker's places
+are free again within about two minutes, and one held for a lost queue message
+within five. **Discover now** is not counted and gets the next free part of the
+budget, so it does not wait behind the schedule.
+
+**Small workers (#6268).** Scheduled sweeps and nmap scans of a subnet in several
+parts together leave one worker process free, so that **Discover now** starts at
+once:
+
+| Worker processes (`--concurrency`) | Scheduled sweeps at a time | A subnet scan in parts beside them |
+|---|---|---|
+| 1 | 1 | no |
+| 2 (appliance nodes up to 12 GB RAM) | 1 | no |
+| 3 | 2 | only beside one sweep |
+| 4 (default) or more | 2 | yes |
+
+- On a worker of two processes a subnet scan waits, `queued`, for the running
+  sweep to end, and no scheduled sweep starts while it waits or runs (at most 30
+  minutes).
+- The number is the pool size of the worker that dispatches. It is not
+  multiplied by the number of workers: three api/worker replicas of two
+  processes each still run one scheduled sweep at a time between them.
+- With **one** process there is none to leave free: **Discover now** waits for
+  whatever sweep or scan is running (with a full /20 at a budget of 512, about 6
+  minutes). Run at least two.
+
+The budget cannot tell a subnet behind a router (which takes no entries) from
+one on the node's own network, so it limits both. As a guide, with 40 % of each
+/24 answering:
+
+| Routed or flat /24s | Every one swept once, budget 512 | Budget 4096 |
+|---|---|---|
+| 300 | about 1 hour | about 7 minutes |
+| 1000 | about 3 hours | about 25 minutes |
+
+A sweep stops before its next step when the subnet is marked do-not-probe,
+deleted or resized, or, for a scheduled one, when its discovery is switched off.
+
+**A sweep that does not finish (#6268)** records nothing it saw. The
+reconciliation report gives it as `unfinished_sweep` (`at`, `reason`), and the
+panel says it; `last_discovery_at` stays the time of the last sweep that did
+finish.
+
+| `reason` | Meaning |
+|---|---|
+| `running` | A sweep is under way |
+| `interrupted` | The worker stopped, or the sweep failed, before the end |
+| `do_not_probe` | The subnet is marked do-not-probe: stopped, or not started |
+| `discovery_disabled` | Discovery was turned off under a scheduled sweep |
+| `subnet_missing` | The subnet was deleted (shown once it is restored) |
+| `subnet_resized` | The subnet was resized under the sweep |
+
+While it is set to anything but `running`, **Allocated but not seen** cannot be
+relied on: it may list addresses that nothing has looked at since the last
+complete sweep. The next sweep that finishes clears it.
+
+**Nmap subnet scans** (#6130) draw on the same budget, whatever the preset. A
+CIDR target is handed to nmap in parts of up to 256 addresses (a quarter of the
+budget where that is larger, so 1024 on the appliance), one part after another,
+and the results are merged into one scan. The live output says which addresses
+each part covers, and says when it is waiting for room. A scan of one address is
+not booked.
+
+Time for one scan with the `subnet_sweep` preset and nothing else running, at a
+budget of 512 (measured on Linux 6.12, the subnet on the node's own network):
+
+| Subnet | Nothing answers | Few answer | Every address answers |
+|---|---|---|---|
+| /24 | up to 100 s | 4 s | 1 s |
+| /22 | about 45 s | about 40 s | about 55 s |
+| /20 | about 3 minutes | about 3 minutes | about 6.5 minutes |
+
+A /24 is one part, and nmap runs as it always did.
+
+- A scan an operator started goes ahead of the scheduled sweeps, as **Discover
+  now** does.
+- A scan in several parts adds `--min-rate 100` unless the extra arguments set a
+  pace (`--min-rate`, `--max-rate`, `--scan-delay`, `--max-scan-delay`,
+  `--max-parallelism`, or `-T0` to `-T2`). A part in which nothing answers gives
+  nmap no round-trip time to go by, and it can take 100 s for each empty /24.
+  Nothing was lost to the floor on links down to 64 kbit/s; on a slower one,
+  add `--max-rate`.
+- One subnet scan that needs several parts runs at a time. It holds a worker
+  slot while it waits for room, so the others stay queued, and take their turn
+  in no fixed order. Single addresses, and subnets that fit one part, do not
+  queue.
+- nmap may run for 8 minutes in all; waiting for room is not counted, and the
+  whole scan ends after 30 minutes. A scan that runs out of time is marked
+  failed, lists the hosts from the parts it finished and names the addresses it
+  did not cover.
+- A /16 rarely fits: at 5 to 20 s for an empty /24 it needs 20 minutes of nmap
+  or more. Scan a subnet of more than about 8,000 addresses in smaller blocks;
+  the live output says so when such a scan starts.
+- A subnet behind a router takes no entry per address, but the worker cannot
+  tell, so it is paced the same way: a /20 where every address answers takes
+  minutes rather than seconds. Raise the budget (below) if every subnet you scan
+  is routed.
+- Cancelling a scan stops it within seconds. A subnet marked do-not-probe while
+  the scan runs ends it within seconds too, and the scan is marked failed with
+  the reason.
+- A killed worker's share of the budget is free again within a minute.
+- A scan whose job was lost, because Redis was restarted for instance, does not
+  stay `queued` for good. Every hour the scans that have waited or run for two
+  days without a result are marked failed, with the reason (#7253). Until then
+  a scan that was started for a lease, or from an address in IPAM, takes one of
+  the four places that the automatic profiling of its subnet has.
+
+**Changing the budget.** `IPAM_SWEEP_NEIGHBOUR_BUDGET` on the worker (`.env` for
+Compose, `worker.env` in the Helm chart) replaces the automatic value. Raise it
+when every swept subnet is behind a router, or when every node that runs a
+worker has `gc_thresh3` at least twice the value:
+
+```
+net.ipv4.neigh.default.gc_thresh1 = 1024
+net.ipv4.neigh.default.gc_thresh2 = 4096
+net.ipv4.neigh.default.gc_thresh3 = 8192
+```
+
+A value larger than the nodes can hold brings the silent misses back. The budget
+is one for the whole installation, and it cannot see what else fills the table:
+a host with much else to talk to on a flat network wants the higher limits above
+whatever the budget.
 
 ### Reconciliation Report
 
@@ -1031,7 +1261,9 @@ sweep only refreshes their `last_seen_at`. Subnets larger than a /20
 | `status_mismatch` | Marked `available` but a host is answering right now |
 
 `stale_minutes` (default 24 h) is the window after which a row's
-`last_seen_at` counts as stale.
+`last_seen_at` counts as stale. A row whose presence is
+[unknown](DHCP.md#unknown-reservations-and-unlimited-leases) is in neither the
+unseen nor the answering bucket.
 
 ### New-device detection — arpwatch-style (issue #459)
 
@@ -1049,7 +1281,7 @@ classification layer:
 | Column | Meaning |
 |---|---|
 | `classification` | `new` (never seen — raises the alert) · `acknowledged` (operator dismissed this `(ip, mac)`) · `known` (allowlisted, or on an allocated/reserved/static IP) |
-| `source` | which path first/last saw it — `sweep` · `snmp` · `dhcp_lease` · `l2_sniff` |
+| `source` | which path last saw it, or wrote it if none has. Seen on the network: `sweep` · `snmp` · `dhcp_lease` (lease events and the lease pull) · `l2_sniff`. Written to the address: `ipam` (create or edit) · `dhcp_static` (reservation) · `unifi` · `proxmox`. A write never replaces a sighting, nor moves its `last_seen`, and a typed write (`ipam`, `dhcp_static`) never replaces `unifi` or `proxmox` either. A MAC only typed (`ipam`, `dhcp_static`) is not in the `new` queue, its counts or the alert; when it is first seen its `first_seen` restarts |
 | `is_randomized` | the MAC's locally-administered (privacy-randomised) bit is set — flagged, and skipped by the default alert so reconnecting phones don't storm |
 
 **Detection sources** (all route through
@@ -1085,7 +1317,9 @@ target DHCP group, and is refused whole (403, audited `denied`) otherwise
 — with `group_id` omitted that means every group). The
 **Tools → New Devices** review queue lists sightings with one-click
 **Acknowledge / Add to allowlist / Block** (block creates a
-`DHCPMACBlock` — arpwatch with teeth). Run a **baseline import** when
+`DHCPMACBlock` — arpwatch with teeth; where a group already has one for the
+device that is switched off or has ended, block switches it on again with no
+end and the new reason, and audits it as an update). Run a **baseline import** when
 arming the feature to mark the existing fleet as `known` so day-one isn't
 a wall of alerts. Operator-Copilot tools: `find_new_devices` /
 `count_new_devices` / `find_mac_allowlist` (read) +
@@ -1149,11 +1383,14 @@ A subnet's reverse zone is made where its PTRs are written:
 
 A scheduled, platform-opt-in sweep that names IP rows from reverse DNS.
 The reverse-DNS beat task (every 60 s, gated on `reverse_dns_enabled` +
-`reverse_dns_interval_minutes`) finds rows where `hostname IS NULL`,
+`reverse_dns_interval_minutes`) finds rows without a name (`hostname`
+NULL or empty, as a DHCP reservation made without one has it),
 issues a PTR lookup against the configured resolvers, and fills:
 
 - `hostname` ← the **short, leftmost label** of the PTR FQDN
-  (`server01` from `server01.corp.example.com`);
+  (`server01` from `server01.corp.example.com`). A label that is not a
+  legal host name is folded into one (`web_01` is stored as `web-01`),
+  and a row whose label has nothing usable stays without a name;
 - `description` ← the **full PTR FQDN**, but **only when the description
   is currently empty** so an operator's note is never clobbered. (The
   dedicated `fqdn` column is intentionally left to the forward-DNS sync,
@@ -1165,7 +1402,7 @@ integration are skipped — anything carrying an integration provenance FK
 (Docker / Kubernetes / Proxmox / Tailscale / UniFi) or `auto_from_lease`
 (a DHCP lease mirror). `discovered` rows *are* included because
 ping/ARP/nmap discovery (#23) never provides a hostname. The sweep only
-ever touches `hostname IS NULL` rows, so it never overwrites a name.
+ever touches rows without a name, so it never overwrites one.
 
 Configured under **Settings → IPAM → Reverse DNS (PTR)**: enable toggle,
 sweep interval, and a comma-separated resolver list (blank = the
@@ -1177,6 +1414,7 @@ enabled-gate + interval. Each sweep writes one summary audit row.
 
 ## 9. Utilization Tracking
 
+- Next available never offers `subnet.gateway`, whatever the row at that address says (#6489).
 - `Subnet.utilization_percent` is computed and stored (updated on every IP change + on schedule). It is `allocated_ips / total_ips` over the subnet's **usable** addresses: an IPv4 subnet shorter than /31 leaves its network and broadcast addresses out of both figures, so a full /29 reads 6 / 6, 100% (#2411). A host is refused (409) on those two addresses even when the subnet was made with skip auto addresses and holds no rows for them (#3321); the Copilot / request-portal create and the address import refuse it too. Rows recorded from the wire (DHCP lease mirrors, discovery, integrations) are not refused, and a host stored there before #3321 stays, so such a subnet can still read over its total. Bulk allocate takes over an `available` row in its range as Next available does, and refuses (422) a range covering such an edge address (#3319). An IPv6 subnet keeps its whole range, so its `network` placeholder row counts.
 - `IPBlock.utilization_percent` is the share of the block's **whole CIDR** in use (#2982). `total_ips` is the CIDR size (clamped to 2^63 - 1 for huge IPv6 blocks). `allocated_ips` rolls up every descendant subnet's `allocated_ips` **plus that subnet's non-usable addresses** — network and broadcast for IPv4 below /31, the network address for IPv6 below /127, nothing for /31, /32, /127 and /128 — each counted once even when a row already sits on it. So a /30 block holding one full /30 subnet reads 4 / 4, 100%, while the subnet itself reads 2 / 2. A block is clamped to its CIDR size and never reads over 100%. Both counters are rewritten on every write under the block and by the hourly `recount_ipam_utilization` sweep.
 - Alerts are configured in the notification system when utilization exceeds thresholds (default: warn at 80%, critical at 95%)
@@ -1230,6 +1468,13 @@ request rather than rejected, so a stale scope chip returns nothing for
 that scope instead of failing the whole search. `user` is superadmin-only,
 matching `/api/v1/users`.
 
+A grant scoped to one subnet, block, space or site, and a resource-scoped API
+token's binding, are part of each type's query, ahead of its cap of 100 rows:
+such a caller finds its row however many others match, and `total` and
+`total_capped` count only rows it may read. The palette says when a search
+failed, says that a role which may search no type searches pages only, and
+under "No results" says that only what the role may read was searched.
+
 **Indexing.** `pg_trgm` GIN indexes back the leading-wildcard `ILIKE`
 matches on the tables that grow large — `ip_address`, `dns_record`,
 `dns_zone`, `subnet`, `dhcp_static_assignment` (migration
@@ -1260,11 +1505,19 @@ lists and detail, address search, free space, the planner, import and export, ut
 history, the stale-IP and hygiene reports and global search. Another tenant's rows are not
 hidden but absent, so counts and totals cover the tenant alone and an id outside it reads
 `404`. Two tenants may use the same CIDRs and the same space name.
+Where an import made by a user who is not a tenant user finds a space by name (the CSV /
+JSON / XLSX import and the NetBox and phpIPAM imports), only an install-wide space
+matches; a tenant's space is picked by id, and the NetBox and phpIPAM previews name its
+tenant. With one space per VRF / section, those previews also warn when a tenant has a space
+of one of the names: the import does not write into it and does not match the rows in it.
 
 What a tenant user cannot do in phase 1: assign DNS or DHCP server groups to IPAM rows,
-use the NAT and IPAM template catalogues, the DNS-sync and reverse-zone routes, the
+use the NAT and IPAM template catalogues, DNS aliases (through the alias routes or the
+`aliases` field of an address create and Next available), the DNS-sync and reverse-zone routes, the
 effective DNS / DHCP views, discovery and WoL, or the vendor rollups (they join install-wide
-leases). Those routes answer `403`. Spaces and tenants are managed under Administration →
+leases). Those routes answer `403`. A subnet a tenant user creates or resizes makes no new
+reverse zones either; an operator creates them, for example with the reverse-zone backfill
+(see [DNS.md](DNS.md)). Spaces and tenants are managed under Administration →
 Tenants (superadmin); the tenant is shown as a badge beside the space in the tree. See
 [AUTH.md](AUTH.md#tenants-and-tenant-users-4263) and
 [PERMISSIONS.md](../PERMISSIONS.md#tenant-users-4263).
@@ -1281,6 +1534,28 @@ The left-side IPAM menu expands into a unified tree view. There are no separate 
 
 Clicking a subnet opens its IP address list panel on the right. Unallocated ranges inside the subnet appear there as gap rows; for large subnets (larger than a /16) free ranges are hidden by default behind a "Hide free ranges" toggle.
 
+### Keyboard shortcuts
+
+`?` opens a help overlay listing every binding. It is rendered from one
+shared map (`frontend/src/lib/shortcuts.ts`) rather than a hand-written
+copy that goes stale: the global-search handler and its trigger keycap both
+read the same definition, so retuning a combo moves the handler, the keycap
+and the help together. Shortcuts stand down inside text inputs and do not
+stack over an open dialog.
+
+### Saved views
+
+A saved view is a per-user, named filter / sort / column preset: "every
+circuit with this provider whose term expires inside 90 days" becomes one
+click.
+
+- Set a **default** view per page, applied when the page opens.
+- Views are **personal only** and never shared across users.
+- Wired into the Services, Circuits, Sites and Certificates list pages
+  today; other pages opt in with two props.
+- REST: `/api/v1/saved-views` (module `ui.saved_views`, see
+  [API.md](../API.md#5-feature-module-gating)).
+
 ### Subnet Column Customization
 
 The subnet list table supports:
@@ -1294,7 +1569,7 @@ The same column customization applies to IP address lists, DHCP scope lists, and
 ### Gateway Auto-Assignment
 
 When creating a subnet, the **first usable IP** (network address + 1) is automatically designated as the gateway (`status = reserved`, `description = "Gateway"`). This can be:
-- Changed to any other IP in the subnet. Editing the gateway (Edit Subnet, or the subnet import's `overwrite`) follows New Subnet's rules: the network and broadcast address are refused (a 422 on Edit Subnet; the import refuses that row, lists it in its result and goes on with the others, and only `strategy="fail"` stops the batch), the new address gets its own reserved `Gateway` row (so Next available never offers it) and its PTR, and the old default `Gateway` row is retired with its PTR — a renamed or otherwise operator-owned row is kept. An address that already holds a `reserved` row (the router recorded as a reservation) keeps that row; any other row there (a host, a DHCP lease, a discovered address) refuses the move with a 409 naming it, as Resize does. A subnet made without placeholder rows (`skip_auto_addresses`, /31, multicast) gets no gateway row, as on New Subnet (#3317, #3318)
+- Changed to any other IP in the subnet. Editing the gateway (Edit Subnet, or the subnet import's `overwrite`) follows New Subnet's rules: the network and broadcast address are refused (a 422 on Edit Subnet; the import refuses that row, lists it in its result and goes on with the others, and only `strategy="fail"` stops the batch), the new address gets its own reserved `Gateway` row (so Next available never offers it) and its PTR, and the old default `Gateway` row is retired with its PTR — a renamed or otherwise operator-owned row is kept. An address that already holds a `reserved` row (the router recorded as a reservation) keeps that row; any other row there (a host, a DHCP lease, a discovered address) refuses the move with a 409 naming it, as Resize does. A subnet made without placeholder rows (`skip_auto_addresses`, /31, multicast) gets no gateway row, as on New Subnet (#3317, #3318); Next available passes over its stored gateway all the same (#6663)
 - Deleted if no gateway is needed (e.g., transit link)
 - Overridden during import
 
@@ -1369,11 +1644,17 @@ signals:
   squatting; both matter before the address is handed out again.
 * **`stale_reservations`** — `reserved` / `static_dhcp` rows nothing has seen
   in `stale_reservation_days`. Requires at least one prior sighting, so a
-  subnet where discovery was never enabled does not read as dead.
+  subnet where discovery was never enabled does not read as dead. A row whose
+  polled lease shows no renewals is
+  [unknown](DHCP.md#unknown-reservations-and-unlimited-leases) and left out.
 * **`unknown_mac_in_static_range`** — a reservation whose recently observed
   MAC differs from the recorded one. Operator-set `mac_address` is never
   overwritten by discovery, so a differing recent observation is a genuine
   "someone else is answering on this IP".
+  Only MACs seen on the network count (`sweep`, `snmp`, `dhcp_lease`,
+  `l2_sniff`): correcting a mistyped MAC on a reservation does not report the
+  old one. History rows written before the source was recorded all say `sweep`,
+  so an old correction can still show until it falls out of the rule's window.
 
 These have existed as **alert rules** since #369, which answers "tell me when
 this becomes true". The report answers "is it true right now", without
@@ -1427,20 +1708,36 @@ POST /api/v1/presence
 hex); duplicates collapse. A malformed entry is a `422` naming every bad entry,
 and more than 500 is a `422`. `window_seconds` defaults to 600 (30 to 86400).
 The response has one row per distinct MAC, in the order first given:
-`mac` (canonical), `present`, `randomized`, `ip`, `hostname`, `last_seen_at`,
+`mac` (canonical), `present`, `unknown_reason`, `randomized`, `ip`, `hostname`, `last_seen_at`,
 `source`, `lease_expires_at`, `leases[]` (every active lease with its scope and
 subnet) and `freshness_s`.
 
 - **A lease alone is not presence.** `present` needs an active, unexpired lease
   **and** the freshest activity signal within `window_seconds`. Signals, freshest
-  wins: the lease's own last report (`dhcp`), an address's discovery stamp
+  wins: the lease's last grant or renewal (`dhcp`), an address's discovery stamp
   (`arp` / `ping` / `snmp`) and `ip_mac_history` sightings. A MAC with no lease is
   not present, whatever else saw it.
+- **A sighting belongs to the MAC that was there.** An address's discovery stamp
+  stays when its MAC changes. It counts for the current MAC only if it is not
+  older than the first time that MAC was recorded on the address, and no other
+  MAC has been recorded there since. Saving an address does not move the time of
+  a sighting.
 - **Randomized MACs** (locally-administered bit set) carry `randomized: true`:
   the identity may rotate per network.
 - **Polled DHCP.** Leases from a Windows DHCP server arrive by polling, so their
   state can lag; `freshness_s` is then the lease-pull interval, and null for
-  agent-reported leases.
+  agent-reported leases. It says nothing about `last_seen_at`, which is the last
+  renewal a poll saw, not the last poll (#6155). See
+  [DHCP: polled leases](DHCP.md#what-last_seen_at-means-for-a-polled-lease).
+- **Unknown.** A polled lease that is a reservation or unlimited shows no
+  renewals. When nothing else saw its MAC within the window, `present` is
+  **`null`** (not `false`) and `unknown_reason` says why. Treat `null` as "no
+  information": do not mark the device away on it. See
+  [DHCP: unknown](DHCP.md#unknown-reservations-and-unlimited-leases).
+- **Grant or renewal (Kea).** A DHCP agent re-sends every lease after a
+  restart or a control-plane outage; an unchanged lease is not a new sighting.
+  A device that renews less often than the window needs another signal (ARP,
+  ping, L2 sniffing) to read present in between.
 - **Permissions.** Needs `read` on `subnet`; a caller whose grant is scoped to
   particular subnets is admitted and only ever sees leases and activity in
   subnets they may read. A MAC seen only elsewhere reads exactly like an
@@ -1483,13 +1780,19 @@ NetworkDevice
   poll_fdb: bool (default true)
   poll_interfaces: bool (default true)
   last_poll_at: timestamp
-  last_poll_status: enum(success, failed, timeout)
+  last_poll_status: enum(pending, success, partial, failed, timeout)
   -- VRF
   vrf_aware: bool (default false)
   vrfs: [str] (nullable)   -- if vrf_aware=true, poll only these VRF names; empty = poll all VRFs
 ```
 
+A poll stores each table (interfaces, ARP, FDB, LLDP neighbours) on its own. When one cannot be read or stored, the others are still saved, the status is `partial`, and the device page names the table and the error.
+
 ### VRF-Aware ARP Polling
+
+Built today: one SNMPv3 **Context name** per device, sent with Test Connection
+and every poll (#7580); over SNMPv2c the community is sent as typed. The loop
+over VRFs described below is not built.
 
 When a router has multiple VRFs, the standard ARP table (`ipNetToMediaTable`, OID `1.3.6.1.2.1.4.22`) only returns the global routing table. To get ARP entries from named VRFs, the poller must query per-VRF using SNMP **community string indexing** (SNMPv2c) or **context names** (SNMPv3):
 
@@ -1558,14 +1861,16 @@ pinned > nat_egress > internet_facing > ipam):
 - NAT / hide-NAT / PAT external (egress) addresses (`nat_mapping.external_ip`);
 - operator-pinned IPs (`dnsbl_pinned_ip`).
 
-**Sweep** (`app.tasks.dnsbl_sweep.sweep_dnsbl`, beat daily at 04:30).
-Gated inside the task on the `security.dnsbl` module + the
+**Sweep** (`app.tasks.dnsbl_sweep.sweep_dnsbl`, beat hourly). It runs when
+the **Sweep interval** (6–168 hours, default 24) has passed since the last
+sweep began; a run that was missed is made up at the next hour. Gated inside the task on the `security.dnsbl` module + the
 `PlatformSettings.dnsbl_monitoring_enabled` master switch. For each
 candidate × enabled list it issues a reversed-octet lookup
 (`4.3.2.1.zen.spamhaus.org`, A + TXT) via dnspython's async resolver,
 jitter-throttled to stay list-friendly, `autoretry_for` transient
 DB/socket errors. NXDOMAIN = not listed; an A answer = listed (TXT
-fetched for the delist reason). A resolver error is recorded as
+fetched for the delist reason), except one in 127.255.255.0/24, which is the
+list refusing the question and counts as an error. A resolver error is recorded as
 `check_error` and never flips a listing off (so a transient failure
 can't spuriously auto-resolve an alert). Per-`(ip, list)` latch state
 persists to `dnsbl_listing` (`listed`, `return_codes`, `txt_reason`,
@@ -1645,7 +1950,9 @@ This maps to the `PlatformSettings` singleton model defined in `SYSTEM_ADMIN.md 
 - Show a **Purge** (Trash) button that permanently deletes after a confirmation modal
 - `DELETE /ipam/addresses/{id}?permanent=true` hard-deletes immediately
 
-The address's host record and PTR are deleted when it becomes an orphan, and re-created on Restore. Its DNS aliases are **withdrawn, not deleted** (#2604): they leave the served zone, sit in Trash under one deletion batch per address, and come back on Restore, a CNAME re-pointed at the address's current name. A record that took an alias's name while the address was an orphan makes the Restore a 409 naming it. The trash retention purge leaves these aliases alone while the address is still an orphan; purging or permanently deleting the address deletes them for good. An address restored with no hostname leaves its aliases withdrawn.
+On an address an integration mirrors, Mark as Orphan counts as an operator edit (#6870): a sync leaves the row an orphan, and keeps it when its source goes. Restore is an edit too, so a restored row keeps what you see (status `allocated`) and no longer follows the source's name and status. To hand it back to the integration, delete it permanently; the next sync mirrors the address afresh.
+
+The address's host record and PTR are deleted when it becomes an orphan, and re-created on Restore. This holds whether it becomes one by Delete, by an edit of its status over the API, or by an address import (§15.13). Its DNS aliases are **withdrawn, not deleted** (#2604): they leave the served zone, sit in Trash under one deletion batch per address, and come back on Restore, a CNAME re-pointed at the address's current name. A record that took an alias's name while the address was an orphan makes the Restore a 409 naming it. The trash retention purge leaves these aliases alone while the address is still an orphan; purging or permanently deleting the address deletes them for good. An address restored with no hostname leaves its aliases withdrawn. Clearing an address's hostname withdraws its aliases the same way (see "CNAME aliases follow the address's name").
 
 Note: the current implementation uses `status = "orphan"` instead of a `deleted_at` column. The spec's "Show deleted toggle" and "recycle bin" concept can be revisited in a future density pass.
 
@@ -1738,6 +2045,17 @@ addresses. You can set them in:
   template is picked);
 - **import** (CSV / JSON / XLSX) and the REST API / MCP.
 
+**Platform-wide.** The same `tags JSONB` column exists across IPAM (spaces,
+blocks, subnets, addresses), network modeling (ASNs, VRFs, circuits,
+services, overlays, customers, sites, providers), DNS (zones, records) and
+DHCP (scopes, static assignments; pools carry no tags). Every list view shows tag chips,
+and the pills on the IP detail modal navigate to a filtered IPAM view. Most
+REST list endpoints accept a `?tag=` filter (see
+[API.md](../API.md#63-filtering-by-tag)); the customers, sites and providers
+lists do not, and ignore it. `GET /api/v1/tags/keys` and
+`/tags/values` feed the tag-picker typeahead from the tables the filter covers,
+so they never offer a customer's, site's or provider's tags.
+
 The update endpoints replace the whole `tags` object, so a dialog sends `tags`
 only when you changed it; an edit that leaves the field alone keeps the stored
 tags. Removing a row removes the key.
@@ -1798,6 +2116,116 @@ Storage, allocation, and the UI paths support IPv6 today. Specifically:
   coverage lives in `backend/tests/test_ipv6_allocation.py`, pinning the
   RFC 4291 Appendix A worked example.
 
+### CNAME aliases follow the address's name (#6028)
+
+A CNAME alias names its address, so it is rewritten when that name changes: on
+a rename (Edit IP, a DHCP reservation's hostname, an import) and on a move to
+another DNS zone. The alias stays in its own zone and points at the address's
+name there, or in the address's primary zone when it has none there. The
+record update is queued with the host record's. An A / AAAA alias holds the
+address itself and is not touched.
+
+**An alias you pointed somewhere else stays there.** Once its value has been
+edited through the DNS record API, IPAM no longer rewrites it, unless it still
+names the host the address is being renamed from.
+
+**Clearing the hostname** leaves a CNAME nothing to name, and the old name is
+free for another machine to take. The aliases go to the Trash, audited, and
+naming the address again in Edit IP publishes them under the new name. Where
+the name is cleared by something else (a reservation, an import), the CNAME
+aliases go to the Trash and the A / AAAA aliases stay. While the address has no
+name, the Trash refuses to restore a CNAME alias by hand (409): it would carry
+the name given up. Naming the address in Edit IP is the way back, and answers
+409 itself when another record has taken an alias's name meanwhile.
+
+### DNS Zone "None" (#6880, #6528, #6879)
+
+Choosing **None** as an address's DNS zone, in Edit IP or Bulk edit, takes its
+A / AAAA and PTR out of DNS, and the address keeps no DNS name: the list, search,
+exports and the Ansible inventory show the bare hostname, as for an address
+allocated with None. Its aliases are **withdrawn, as Mark as Orphan withdraws
+them**: audited, held under a batch of their own, not listed in Trash, and left
+alone by the retention purge. They are published again by themselves when the
+address is published again (a zone chosen in Edit IP or Bulk edit, or a sync
+that publishes its name, such as Sync DNS or auto-sync in a subnet that has a
+zone). Purging or permanently deleting the address deletes them for good, and
+deleting its DHCP reservation sends them to Trash as it does its other aliases.
+Restoring an orphan that stood at None leaves them waiting.
+
+An alias added while the address is out of DNS waits with them: the API answers
+201 with `waiting: true`, and it is not served until then. Edit IP lists the
+waiting aliases, marked as such, and can delete them; the API lists them with
+`GET /ipam/addresses/{id}/aliases?include_waiting=true` (without it, the list is
+what is served).
+
+If another record has taken an alias's name meanwhile, choosing the zone in Edit
+IP is a 409 naming it. A bulk edit or a sync publishes the address and the other
+aliases and leaves that one waiting; it then shows in Trash, where it can be
+deleted, or restored once the name is free. An alias whose zone is neither one
+the address is published to nor one of the subnet's comes back only if whoever
+publishes the address may write that zone.
+
+`dns_zone_id: ""` on an address create or Next available cannot be combined with
+`extra_zone_ids` or `aliases` (422), and an update cannot add an extra zone
+beside it.
+
+**An address cannot be named after a CNAME** (#1441, #6090), its own alias or
+anyone else's: a name that holds a CNAME holds nothing else. Creating an
+address, Next available, Edit IP, and creating, renaming or moving a DHCP
+reservation (REST and the Copilot) answer 409 before anything is written,
+naming the record that holds the name (only the rule, to a user who cannot read
+the zone). Bulk allocate counts such a name as a name collision.
+
+What cannot be asked (a bulk zone change, an import, a DHCP pull or cutover, a
+lease, a restore from Trash) keeps the address's records, PTR and aliases on
+the **old name** until the new one can be published, and reports it where it
+has a result to report it in. Delete the CNAME and the next Sync DNS or
+auto-sync, or a save that changes the hostname, the zone or the additional
+zones, publishes the new name and removes the old records; a save of another
+field does not. An address with nothing published yet publishes nothing,
+neither A / AAAA nor PTR.
+A lease whose client asks for a CNAME's name keeps the name the address is
+already published under.
+
+An additional zone that has no record of the address has nothing to keep, so it
+takes the **new** name at once, and Sync DNS offers it when it is missing, unless
+a CNAME holds the name in that zone too
+([#6230](https://github.com/spatiumnorth/spatiumddi/issues/6230)).
+
+The old name stays taken while DNS still has it: creating, Next available,
+renaming or bulk allocating another address at it answers the same name
+collision as before (`force` still goes past it).
+
+The address's own CNAME alias is treated the same way. Delete the alias and the
+next sync publishes the new name. A CNAME alias you pointed somewhere else is
+treated like anyone else's CNAME.
+
+A CNAME in an **additional zone** holds that zone only: the record there stays
+on the old name, with the aliases that follow it, while the other zones move.
+While an address is held, an alias added to it points at the name still
+published, and removing an additional zone from it still removes the record
+there. A bulk edit that leaves addresses held stays open until you close it.
+
+**Deleting a DHCP reservation** sends all of the address's aliases, A / AAAA
+ones too, to the Trash, and frees the address without its name. They do not come
+back by themselves; see [DHCP.md](DHCP.md) for when the Trash restores them
+(#6135). An `available` address that still carries a client's MAC or DUID is not
+published by Sync DNS or auto-sync, however it got that way (a released
+reservation, an expired `reserved` hold, a MAC that discovery filled in on a free
+address you had named). Sync DNS lists it under **Free addresses not published**
+instead of **Missing** (#6134). No Sync DNS commit creates a record for it,
+whatever the request names: an API client that lists it in `create_for_ip_ids`
+gets the reason in `errors`, and the rest of the request is applied (#6306).
+
+**Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
+covers aliases left behind before this behaviour. Ticking it (or auto-sync)
+points it at the current name. It lists an address whose name a CNAME holds
+under **Name held by a CNAME**, with the reason, and offers nothing to create,
+change or remove for it at that name. The address list reads it as out of sync,
+with the reason on hover, and the subnet's out-of-sync line and **Sync All**
+count it. `GET /ipam/subnets/{id}/dns-sync/summary` reports these in `blocked`,
+and includes them in `total` and `has_drift`.
+
 ### ✅ 15.7 IP Alias Refresh + Delete Confirmation
 
 Two smaller UX fixes on the subnet **Aliases** tab:
@@ -1835,8 +2263,8 @@ Resize is a **restricted, validated, audited** operation with two
 explicit guarantees:
 
 1. The new CIDR is strictly **larger** than the old (smaller prefix
-   length). Shrinking is rejected with a 422 that explains the workflow
-   (delete + recreate is the safer path).
+   length). Shrinking is rejected with a 422 that names the way to a smaller
+   size (see "A smaller subnet or block" below).
 2. The old CIDR is a **sub-network** of the new CIDR (``old.subnet_of(new)``
    in Python ``ipaddress`` semantics). A "resize" that would move the
    network address to an entirely different range is really a recreate
@@ -1852,6 +2280,18 @@ POST requires ``write`` on subnet / ip_block):
 | POST | `/api/v1/ipam/blocks/{id}/resize/preview` | Same for blocks |
 | POST | `/api/v1/ipam/blocks/{id}/resize` | Same for blocks |
 
+**A smaller subnet or block.** A subnet becomes smaller through **Split**
+(Tools → Split…, §15.15): split it into parts of the size you want and delete
+the parts you do not need. What is in the parts you keep stays, with its DNS
+records and DHCP reservations; Split's preview names what is in the way (a host
+on a part's network or broadcast address, a DHCP pool or reservations that cross
+two parts). Split makes nothing smaller than a /30 (IPv6: /126) and only divides
+the subnet's own range. Deleting the subnet and creating it again is not the same:
+its addresses, their DNS records and its DHCP reservations go with it, and it
+cannot be restored while the new subnet holds the range. A block has no Split,
+and deleting it takes every child block and subnet in it, with their addresses,
+DNS records and DHCP reservations.
+
 **Validation rules** (every rule re-run at commit time — TOCTOU guard):
 
 - Grow-only, same address family (v4 ↔ v6 is a recreate, not a resize).
@@ -1862,6 +2302,12 @@ POST requires ``write`` on subnet / ip_block):
   parent. A silent recursive resize is how a network tree gets a hole
   punched through it.
 - No overlap with siblings or cousins anywhere in the same ``IPSpace``.
+  A block that already stands around the block being resized, or around
+  the block the subnet is in, is not in the way, whether it is its parent
+  or not (#7324).
+- Subnet resize and merge: the new range may not overlap another active DHCP
+  scope in a server group the subnet's active scope is in, in any IP space
+  (see DHCP.md section 16). Deactivate or delete one of the two scopes first.
 - Block resize: every descendant block + subnet must still fit inside
   the new CIDR. Mathematically redundant given rule 2 but re-checked.
 - ``space_id`` is invariant — resize never moves a resource across spaces.
@@ -1892,6 +2338,13 @@ POST requires ``write`` on subnet / ip_block):
   netmask change, and for any network-address shift a dedicated "update
   your ACLs / router docs" reminder).
 
+**DHCP leases.** A subnet's DHCP scopes keep their Kea subnet id when its
+CIDR changes, so Kea keeps the leases it gave out: clients keep their address
+and take the new netmask at their next renewal. This needs DHCP agents on the
+same release as the control plane (see "Subnet ids and leases" in
+``docs/drivers/DHCP_DRIVERS.md``). The same holds for merge (the surviving
+scope) and split (the child that takes the scope).
+
 **Commit request** (``SubnetResizeCommitRequest``):
 
 | Field | Default | Effect |
@@ -1917,7 +2370,7 @@ and ``resource_display`` ``"{old_cidr} → {new_cidr}"``.
 - For every agent-based DHCP server with a scope on the resized subnet,
   the control plane rebuilds the ``ConfigBundle``, bumps
   ``config_etag``, and enqueues a pending ``apply_config`` op (mirroring
-  the subnet-delete path). Agentless drivers (Windows DHCP read-only)
+  the subnet-delete path). Agentless drivers (Windows DHCP)
   are skipped — they have no write surface.
 - ``ensure_reverse_zones_for_subnet`` runs after the CIDR mutation so the
   reverse zones for the new range are created. Idempotent for the zones
@@ -1940,7 +2393,7 @@ preview → confirm flow with:
 
 **Out of scope** (deliberate non-goals):
 
-- Shrinking — explicit 422 rejection with guidance.
+- Shrinking — explicit 422 rejection with guidance (below).
 - Cross-space moves — rejected; space is invariant.
 - Chain-resizing parent blocks — rejected; the operator must resize the
   parent first.
@@ -1959,7 +2412,7 @@ hard rejections. The user's options either way are "fix the input" or
 
 | Collision | Trigger |
 |---|---|
-| **FQDN** | Same ``(lower(hostname), forward_zone_id)`` on another IP anywhere in SpatiumDDI. Common accident: two people naming a host ``web``. Occasionally deliberate: round-robin A records. |
+| **FQDN** | Same ``(lower(hostname), forward_zone_id)`` on another IP anywhere in SpatiumDDI, or a record IPAM still has published for one under that name. Common accident: two people naming a host ``web``. Occasionally deliberate: round-robin A records. |
 | **MAC** | Same normalised MAC anywhere in IPAM. Usually means the MAC was cloned / moved and the old row should be decommissioned before re-use. |
 
 **Server side.** ``_normalize_mac`` canonicalises colons / dashes /
@@ -1988,6 +2441,27 @@ existing IP + subnet, or MAC + existing IP + hostname + subnet), and
 flip the submit button to "Allocate anyway" / "Save anyway". Editing
 any collision-relevant field clears the pending warning so the next
 submit re-checks fresh.
+
+**The other paths that name an address** ([#6229](https://github.com/spatiumnorth/spatiumddi/issues/6229)).
+A second address under one name is allowed on every one of them; what differs
+is whether the path can ask first.
+
+| Path | What happens with a taken name |
+|---|---|
+| Address create / edit, Next available | 409, `force` (above) |
+| DHCP reservation create, and an edit that changes its name or address | 409 with the same body, `force` to reserve it anyway. An edit that leaves both alone is not asked |
+| Copilot `propose_create_dhcp_static` | refused unless `force: true` |
+| Request portal (a DHCP reservation) | refused at submit; `force` is not available on a request |
+| IPAM address import | `name_warnings` in the preview and in the result; the import writes |
+| Bulk edit, DNS zone | `POST /ipam/addresses/bulk-edit/preview` lists them and writes nothing; the edit returns `name_warnings` |
+| Sync DNS | the preview marks a missing A / AAAA record `name_taken` |
+| Restore a subnet or DHCP scope from Trash | listed in the restore's `warnings` |
+
+The paths in the table other than the address form compare within one address
+family: a dual-stack host's IPv4 and IPv6 address share a name on purpose.
+A reservation for an address that already has the name is not a collision. On
+those paths, a user who may not read the other address, or whose API token is
+bound to other subnets, is told the name is taken, not where or by how many.
 
 **What's intentionally not a collision.**
 
@@ -2097,7 +2571,13 @@ by ``(subnet_id, address)``:
 **DNS sync.** Rows with a ``hostname`` route through
 ``_sync_dns_record(..., action="create")`` so A + PTR records publish
 through the same RFC 2136 / WinRM path the UI uses. Reverse zones
-are backfilled on commit.
+are backfilled on commit. A row whose status is `orphan` (a deleted
+address, §14.8), `network` or `broadcast` is written without records,
+and the result says how many. A row the file changes to `orphan` loses
+its records as Delete does, and one it changes back from `orphan` is
+published again with its aliases, as Restore does. While an
+address stays an orphan, renaming it publishes nothing, in a file or
+over the API.
 
 **Audit.** One ``AuditLog(action="import")`` row per commit with
 counts of created / updated / skipped / failed.
@@ -2127,13 +2607,44 @@ Three IP enrichment columns landed in `2026.04.26-1` via migration
   2 days") on the row + a datetime picker in the edit modal.
 
 - **`ip_mac_history`** table — append-only record of every distinct
-  MAC ever observed against an IP, keyed
+  MAC seen on or written to an IP (`source` says which), keyed
   `(ip_address_id, mac_address)` with `first_seen` + `last_seen`
   timestamps. Written on every IP create/update where a MAC is
   present; surfaced via `GET /ipam/addresses/{id}/mac-history`
   (newest-first, OUI vendor lookup attached). The IP detail toolbar
   gains a "MAC History" button that opens a modal listing the
   rows.
+
+- **Address timeline (#4733)** — `GET /ipam/addresses/{id}/timeline`
+  merges, newest first, the address's own audit rows (`ipam`), the
+  audit rows of the DNS records published for it, including trashed
+  ones (`dns`), its DHCP leases active and historic (`dhcp`), and its
+  discovery sightings: `ip_mac_history` first / last seen plus the
+  address's `last_seen_at` (`discovery`). It reads existing tables and
+  stores nothing. Each source is returned only to a caller who may read
+  it elsewhere (`dhcp` needs `read:dhcp_server`, `dns` needs
+  `read:dns_record` or a read on the record's zone, the before / after
+  values of an `ipam` change need `read:audit_log`); the response's
+  `sources_available` says which. Filters: `source` (repeatable),
+  `since`, `until`; paged with the keyset `cursor` / `next_cursor`
+  (`limit` 1-200). `/timeline/export?format=csv|json` downloads up to
+  1000 events. The Edit IP Address dialog has a "Timeline" button, and
+  the Copilot tool `find_ip_timeline` is the same read. Not included:
+  audit rows of other resources that merely mention the address.
+  - **Derived DNS events.** Publishing from IPAM writes no `dns_record`
+    audit row (the audit row is the address's), so for each linked record
+    the timeline adds, from the record itself, `record_published` at its
+    creation and, where no audit row reports it, `record_changed` at its
+    last write or `record_trashed`. A record keeps only its current name
+    and value: a publication changed since reads "published (now ...)",
+    earlier changes are not listed, and a record that was purged, or
+    removed and published again as a new one, is gone with its events.
+  - **Lease ends.** A lease reported released, expired or declined shows
+    a `lease_ended` event at the earlier of its end time and the last
+    report, until lease history holds it. A new grant to the same client
+    on the same server reuses the row, so that earlier end is not kept.
+    An expiry the agent reports leaves no history, and both its events go
+    when the expiry sweep removes the row.
 
 ### ✅ 15.15 Subnet operations — find-free / split / merge
 
@@ -2154,7 +2665,9 @@ advisory locks held through commit:
   Service layer in `app.services.ipam.free_space`.
 
 - `POST /ipam/subnets/{id}/split/preview` + `/commit` — break a
-  subnet into 2^k aligned children at a longer prefix. Preview
+  subnet into 2^k aligned children at a longer prefix, at most 1,024
+  of them in one split (a /16 into /26, an IPv6 /48 into /58); more is
+  refused, in the preview and the commit, before any is made. Preview
   reports the prospective children + any IP-address conflicts
   (rows that wouldn't fit cleanly into one child or the other);
   commit refuses if the typed CIDR doesn't match. A host sitting on
@@ -2172,14 +2685,32 @@ advisory locks held through commit:
   contiguous siblings back into one supernet via
   `ipaddress.collapse_addresses`. Preview reports the prospective
   merged CIDR + any conflicts. Single-source gateways are
-  preserved; differing source gateways are nulled (operator must
-  re-set). PCI scope, HIPAA scope, internet-facing and do-not-probe
+  preserved; for differing source gateways the merged subnet takes
+  the one a new subnet of that size gets, or is left without one (the
+  preview says which). PCI scope, HIPAA scope, internet-facing and do-not-probe
   are the safe union (true when any source has it, and the preview
   says so); sources that disagree on kind, customer or site are a
   conflict; any other disagreeing setting (role, discovery, tags, custom
   fields, VXLAN ID, domain, DNS servers, ...) is a
   preview warning naming each value and the target's value is kept. Service in
   `app.services.ipam.subnet_merge`.
+
+  Merge takes **at most one DHCP scope** across the source subnets, in one
+  server group or in several, and a scope cannot be moved or combined. So two
+  subnets that both have DHCP cannot be merged without losing something: the
+  extra scope's pools and settings. To keep its reserved addresses, with their
+  host names and DNS names: (1) write down the scope's pools, settings and
+  reservations, then in that subnet set the `static_dhcp` addresses
+  to `allocated` with Bulk edit; (2) delete the scope, then delete it
+  permanently in Administration → Trash; (3) merge; (4) set the addresses to
+  `static_dhcp` again with Bulk edit, and add the pools again. A reservation's
+  own description, options, client ID and tags are lost, and the devices have
+  no reservation between steps 1 and 4. A scope deleted with its reservations
+  still in it takes their addresses and DNS names with it. With a Windows DHCP
+  server in the group, that server keeps the remaining scope's old range: after
+  step 3, make the scope anew on the server at the merged size, as step 4 is
+  refused until it is there. Windows takes one dynamic range per scope, so a
+  second dynamic pool cannot be added again.
 
 UI surfaces all three on the subnet-detail header, *and* via the
 bulk-action toolbar on the block- and space-level subnet tables:
@@ -2212,6 +2743,11 @@ its records).
   zone that goes to Trash with the subnet ride that zone; records in
   a zone that stays (a /24 reverse zone kept for a sibling /25, the
   forward zone) are what this covers. Hand-made records are untouched.
+- While a subnet is in the Trash, the integrations leave its network
+  alone (#6963), and a new network that would go into a block in the
+  Trash waits too. A sync that made a new subnet or block there would
+  stop the Restore; it says on the integration's page what it waits for
+  (INTEGRATIONS.md, "Shared shape", rule 14).
 - IP addresses are deliberately NOT soft-deletable — they
   cascade-delete with their parent subnet, and the parent subnet
   is the recoverable unit.
@@ -2313,9 +2849,20 @@ rerun reaches the rest and ``instances_remaining`` says how many,
 ``SubnetCreate.template_id`` add optional pre-fill on the create
 paths; carrier rows now carry an ``applied_template_id`` SET-NULL
 FK so a "reapply across instances" sweep can find every row touched.
+A carrier gets that link only when the caller could make the forced
+stamp themselves (and, for a block layout, the carve); otherwise the
+apply or create still writes what it was allowed to and the apply
+response says ``instance_recorded: false``.
+Saving a template checks the editor's rights on what it names, changes
+or removes: zones, server groups, DDNS settings and child layout (see
+``docs/PERMISSIONS.md``).
 Block templates with ``child_layout`` carve sub-subnets sequentially
-on apply (and on create); idempotent — sub-subnets already at a
-target CIDR are skipped. Admin → Platform → IPAM Templates page
+on apply (and on create); idempotent — a child is skipped when the
+block already holds a subnet at its CIDR, or the same template carved
+one there that another block holds now. A child that overlaps any other
+live subnet of the IP space, under whichever block, is refused (`422`)
+as New Subnet would refuse it (#6623): nothing is created, and
+Reapply to all skips that block with the reason. Admin → Platform → IPAM Templates page
 with list + tabbed editor (General / Tags + CFs + DNS-DHCP / DDNS /
 Child layout). New `manage_ipam_templates` permission seeded into
 the IPAM Editor builtin role.
@@ -2341,15 +2888,14 @@ Compliance card on Platform Insights shows rolled-up counts.
 
 ### ✅ 15.23 Split-horizon DNS publishing at the IPAM layer (issue #25)
 
-`IPBlock.dns_split_horizon` boolean + the existing
-`dns_inherit_settings` walk. When set, descendant subnets publish
-records to `dns_zone_id` (internal) AND every entry in
-`dns_additional_zone_ids` (DMZ / external). Per-record routing is
-decided by the new `IPAddress.dns_zone_overrides` JSONB list
-(`[{zone_id, record_type}]`) so an operator can pin one address to
-publish only into the internal zone. Auto-sync task respects the
-split. Closes the IPAM-layer half of the split-horizon roadmap;
-DNS Views (#24) covers the recursive-resolver-side split.
+An address is published in its forward zone and in each zone listed in
+its `extra_zone_ids`. `Subnet.dns_split_horizon` (Edit Subnet; the
+subnet's own value, a block's is not read) makes Allocate IP offer the
+picker for them, with nothing ticked. `dns_additional_zone_ids` only
+says which zones are offered: nothing is published to them on its own,
+and there is no per-record override. A DHCP lease and a request from the
+portal are published in the one forward zone. See `docs/features/DNS.md`
+§16; DNS Views (#24) covers the recursive-resolver-side split.
 
 ## 16. Rules & constraints
 
@@ -2365,9 +2911,21 @@ already wires this up for every delete / allocate / create flow.
   block holds. Only the permanent delete (`?permanent=true`, super-admin
   only) answers `409` while blocks or subnets remain, rows in the Trash
   included (*"Block 10.0.0.0/8 still contains 3 child block(s) and 5
-  subnet(s)"*). `backend/app/api/v1/ipam/router.py`;
+  subnet(s)"*). Both kinds wait for a create or an import running in the same
+  space, whose rows they cannot see yet (`423` after 20 s, retry).
+  `backend/app/api/v1/ipam/router.py`;
   `backend/app/services/ai/operations_risky.py` (`delete_space`,
   `delete_block`).
+- **A DHCP import keeps its subnets as they are.** While a DHCP import writes
+  a scope, a delete, split, merge, resize or block move in that IP space waits
+  for it, then checks again and does what it would do after the import (`423`
+  after 20 s, retry). A merge of a subnet that now has a scope in a server
+  group the other source does not share is refused, as at any other time.
+- **Address writes and restructures take turns.** A delete, split, merge,
+  resize or move of blocks and subnets waits for the address creates, edits and
+  deletes running in the same IP space, a long bulk one included, and new ones
+  wait behind it; "Next available" likewise waits for the writes in its subnet.
+  Whoever waits more than 20 s gets `423` and can retry.
 - **Re-provision a lease-mirror row to static (#1287).** A
   `auto_from_lease` row's context menu offers **Re-provision to static…**
   (superadmin): the same preview-then-commit move to a reserved-range
@@ -2505,10 +3063,19 @@ spaces, blocks, subnets, addresses in a visual tree.
 - **Bulk allocate** a contiguous range with a name template
   (`dhcp-{n}` / `host-{oct3}-{oct4}` / `web-{n:03d}`) — preview
   → commit, capped at 1024 IPs, skips dynamic DHCP pools, detects
-  FQDN collisions, optionally creates A + PTR records
+  FQDN collisions, optionally creates A + PTR records. The commit is all
+  or nothing, one audit entry per address, written at the end so other
+  writes and sign-ins do not wait for it (#6334); the bulk delete and the
+  orphan purge work the same way. A second bulk allocate in the same
+  subnet waits for the first, and so do a create, edit or delete of an address
+  in it (Next available included) and an edit, delete, resize, split or merge of
+  that subnet, a move of its block and a delete of its block or space. If the web server answers 504 before a bulk
+  write finishes, the work goes on: the dialog says so and reads the list
+  again
 - **IP table polish** — sticky column headers, shift-click range
   select, "Seen" recency dot per row (alive / stale / cold /
-  never), subtle gap markers between non-contiguous IPs so a
+  never, or a hollow
+  [unknown](DHCP.md#unknown-reservations-and-unlimited-leases)), subtle gap markers between non-contiguous IPs so a
   deleted hole doesn't go unnoticed
 
 ### Subnet planner + planning tools
@@ -2582,10 +3149,59 @@ distinct from DNSZone (records SpatiumDDI serves vs. registry-side metadata).
 
 - Data model: `domain` table tracking registrar / registrant / expiry / DNSSEC status / nameservers
 - **RDAP refresh** — TLD → RDAP-base lookup driven by the IANA bootstrap registry (`data.iana.org/rdap/dns.json`), cached 6 h; routes `.com` → `rdap.verisign.com/com/v1/`, etc.
+- **Registries IANA lists no RDAP server for** (#6190) — the registry's own RDAP server (`.io`, `.de`) or port-43 WHOIS: see below
+- **Never looked up** — until a registry has answered, the list and the domain's page say *Not checked* rather than "Unsigned" (the Domains dashboard card counts such rows apart from the healthy ones). The API's `dnssec_status` is `signed`, `unsigned` or `unknown`; `dnssec_signed` stays a boolean and is `false` both for unsigned and for unknown, so read `dnssec_status`. A lookup that fails later keeps the earlier answer
 - **Nameserver drift** — operator-pinned expected list vs. registry-advertised list, with a side-by-side diff panel
 - **Alert rules** — `domain_expiring` (severity escalation around `threshold_days`), `domain_nameserver_drift`, `domain_registrar_changed`, `domain_dnssec_status_changed`
 - Per-row expiry countdown badges (green > 90 d / amber 30–90 d / red < 30 d / dark-red expired)
 - **Explicit `dns_zone.domain_id` linkage** with sub-zone suffix-match fallback — `test.example.com` shows up under `example.com`'s linked-zones tab; `example.com.au` correctly does NOT
+
+#### Registries IANA lists no RDAP server for (#6190)
+
+IANA's bootstrap lists no RDAP server for about 230 delegated TLDs. Two of those registries run one anyway, and SpatiumDDI asks it over HTTPS:
+
+| TLD | Server |
+|---|---|
+| `.io` | `rdap.identitydigital.services` |
+| `.de` | `rdap.denic.de` |
+
+If IANA lists either TLD later, IANA's server is used instead. When the registry's server cannot be reached, is too slow, refuses the query or sends an answer that is not a whole record, the same refresh asks over WHOIS. A definite "no such domain" from it is final. `HTTP_PROXY` is not used for these two servers, and redirects are not followed. `.us` also has an RDAP server, but its terms forbid copying or otherwise using the answers, so `.us` is asked over WHOIS only.
+
+For every other such TLD the refresh asks `whois.iana.org` (about the TLD alone) for the registry's WHOIS server, and then that server, over TCP 43. WHOIS, including the `.io` / `.de` fallback, needs outbound TCP 43 from the api and worker containers. All of it follows the `network.domains` switch, like the RDAP refresh.
+
+WHOIS answers are free text, so SpatiumDDI reads them per registry. What is read, over either protocol:
+
+| TLD | Registrar | Registrant org | Registered | Expires | DNSSEC |
+|---|---|---|---|---|---|
+| `.edu` | not published | yes | yes | yes | not published |
+| `.io`, `.me` | yes | yes, unless redacted | yes | yes | yes |
+| `.us` | yes | yes | yes | yes | yes |
+| `.de` | not published | not published | not published | not published | yes |
+
+Name servers and the last change date are read for all of them.
+
+`.co` is not read: its registry does not allow storing WHOIS data. A `.co` domain reads `n/a` (`whois_na_reason` = `whois_terms_forbid`) and nothing is sent.
+
+##### `.edu`: only when you ask
+
+The `.edu` registry does not allow automated lookups, so a `.edu` domain is looked up only when a person presses *Refresh WHOIS* on it (or calls `POST /api/v1/domains/{id}/refresh-whois`). The hourly sweep, adding the domain and the Copilot's `lookup_whois_domain` tool (also over MCP) send nothing. *Bulk refresh WHOIS* skips `.edu` domains and says how many (`refresh-whois?bulk=true` does the same for a script): a batch is not a question about one name.
+
+Such a row has `manual_refresh_only` true and no `next_check_at`. The page shows when the data was last read and how long ago. Nothing reports the missing daily check as a fault; the state still moves to `expiring` or `expired` as the stored date draws near, and a `domain_expiring` or drift alert says on which day the facts were read. After a renewal, press *Refresh WHOIS* to clear the alert. Renaming a domain to a `.edu` name drops what was recorded for the old name, since no sweep would replace it. A field a registry never publishes shows *Not published by the registry*; no expiry alert can be expected for `.de`. `.edu` publishes days without a time, and the page shows the day as the registry prints it, in any browser time zone. Any other TLD without RDAP reads `n/a` ("answers WHOIS in a format SpatiumDDI does not read"), and its domain names are not sent.
+
+The page and the API say where the facts came from (`data_source`: `rdap` or `whois`, with `lookup_server` naming the server for the registries in this section) and when (`data_fetched_at`). A lookup that fails sets `whois_state` to `unreachable` with a `lookup_error`, and keeps the previous registrar, expiry and name servers:
+
+| `lookup_error` | Meaning |
+|---|---|
+| `connect_timeout`, `connect_refused`, `connect_failed` | TCP 43 could not be opened, usually an outbound firewall |
+| `timeout`, `empty`, `too_large` | the server was too slow (10 s), closed without answering, or sent more than 64 KiB |
+| `unreadable` | the answer was not a whole record in the expected layout |
+| `not_found` | the registry has no registration for the name (over WHOIS, or a "no such domain" from its own RDAP server) |
+| `rate_limited` | refused for rate reasons; that server is left alone for 1 h, doubling up to 24 h |
+| `blocked_address` | the server name did not resolve to a public address |
+| `invalid_name` | the stored name is not a valid domain name and was not sent |
+| `deferred` | other lookups were waiting for that server; the next sweep runs it |
+
+Registries forbid bulk querying. A row of a TLD in this section is asked at most daily by the sweep (`.edu` never, see above) whatever the refresh interval, a *Refresh WHOIS* within a minute of the last query for that name sends nothing and leaves the row as it is, queries to one server are 3 s apart, and one hourly sweep asks at most 20 names per TLD, so a large estate is spread over the day. Contact names, phone numbers and addresses are never stored, and neither is the answer text.
 
 ### Customer / Site / Provider
 
@@ -2644,11 +3260,26 @@ on-demand scans from the browser.
   in the IPAM Tools dropdown (pre-fills CIDR target +
   `subnet_sweep` preset) · standalone `/tools/nmap` page for
   ad-hoc targets
+- A subnet is scanned in parts, within the neighbour-table budget discovery
+  uses (see *Pacing: the neighbour table* above)
 - Presets: quick, service+version, **service+OS**, OS,
   default-scripts, **subnet_sweep** (-sn ping sweep capped at
-  /16 worth of hosts), UDP top-100, aggressive, custom
+  /16 worth of hosts), UDP top-1000, aggressive, custom
 - Live SSE output streams while the scan runs; results render
   single-host or multi-host (CIDR) summaries
+- An IPv6 address or range gets `-6` by itself (a name that resolves
+  to IPv6 too). A scan in which nmap scanned no address is marked
+  failed (#6371): an IPv6 target on a worker with no IPv6 route, as on
+  the default Compose network, or `-6` against an IPv4 target
+- A single address that does not answer reads host state **down** (under
+  `-Pn`, which probes nothing first, it can read **unknown**). Stamp alive
+  hosts skips an address a `-Pn` scan listed as up that never answered
+- An IPv4-mapped target (`::ffff:a.b.c.d`) is refused; scan the IPv4 address
+- A multi-host summary shows nmap's own count of addresses probed,
+  up and down. Only the hosts that answered are listed. A scan that
+  did not complete says what its counts cover, or that they are not
+  known, and a scan stored before the counts were kept shows only how
+  many answered
 - **Stamp alive hosts → IPAM** action on a CIDR scan claims
   responding IPs as `discovered` rows with `last_seen_at` set;
   `Copy alive IPs` for clipboard handoff

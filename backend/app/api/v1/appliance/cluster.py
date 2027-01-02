@@ -310,9 +310,12 @@ class PostgresInstanceFinding(BaseModel):
 
     instance: str
     node: str | None = None
-    #: ``not_ready`` | ``not_streaming`` | ``supervisor_reported``.
+    #: ``not_ready`` | ``not_streaming`` | ``supervisor_reported`` | ``no_node`` |
+    #: ``second_copy``.
     kind: str
     detail: str
+    #: What to do about it, for the last two (#6609).
+    advice: str | None = None
     since: str | None = None
 
 

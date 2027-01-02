@@ -85,8 +85,12 @@ RATE_REFRESH_INTERVAL = 30.0
 # control plane would discard them, but only after they crossed the wire and
 # the outage spool, so they are dropped here, before the buffer. BIND has no
 # narrower category for a refused transfer; what it logs under ``security``
-# that is not about a transfer is never wanted.
-_SECURITY_NOISE_RE = re.compile(r"'[^']*' denied\b|request has invalid signature|\bsecurity:")
+# that is not about a transfer is never wanted. The category word is looked for
+# only where named writes it, after the date and the time: named prints a ``:``
+# in a query name as it is, so further on it can be part of the name asked for.
+_SECURITY_NOISE_RE = re.compile(
+    r"'[^']*' denied\b|request has invalid signature|^(?:\S+ ){0,2}security:"
+)
 
 
 def is_security_noise(line: str) -> bool:

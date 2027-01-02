@@ -36,9 +36,18 @@ from app.models.domain import Domain
 from app.models.settings import PlatformSettings
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.tld_registry import effective_registry
-from app.services.domain_refresh import build_refresh_audit_payload, refresh_one_domain
+from app.services.domain_refresh import (
+    DnssecStatus,
+    build_refresh_audit_payload,
+    dnssec_status,
+    manual_refresh_only,
+    refresh_one_domain,
+    unpublished_fields,
+    whois_na_reason,
+)
 from app.services.rdap import compute_nameserver_drift, derive_whois_state
 from app.services.tags import apply_tag_filter
+from app.services.whois import is_manual_only
 
 logger = structlog.get_logger(__name__)
 
@@ -56,12 +65,16 @@ router = APIRouter(
 # (nmap scans, etc).
 _BULK_DELETE_CAP = 500
 
-# "n/a" (#986) — the name is not under a delegated TLD, so there is no
-# registry to query and refresh_one_domain skips it. Mirrors the ASN side,
+# "n/a" (#986, #6189) — there is no server to query (no registry behind the
+# name, or its registry runs no RDAP service) and refresh_one_domain skips it;
+# ``whois_na_reason`` says which. Mirrors the ASN side,
 # where a private AS number sits at "n/a" and the RIR is never queried.
 _VALID_WHOIS_STATES = frozenset(
     {"ok", "drift", "expiring", "expired", "unreachable", "unknown", "n/a"}
 )
+
+# The states a successful lookup derives.
+_DATA_STATES = frozenset({"ok", "drift", "expiring", "expired"})
 
 
 # ── Schemas ─────────────────────────────────────────────────────────
@@ -157,8 +170,22 @@ class DomainRead(BaseModel):
     last_renewed_at: datetime | None
     expected_nameservers: list[str]
     actual_nameservers: list[str]
+    # Both false until a registry has answered, which is not an answer:
+    # ``dnssec_status`` tells "unsigned" from "never looked up" (#6255).
     nameserver_drift: bool
-    dnssec_signed: bool
+    dnssec_signed: bool = Field(
+        description=(
+            "True when the registry answered that the delegation is signed. False also "
+            "covers a domain no registry has answered for: read dnssec_status."
+        )
+    )
+    dnssec_status: DnssecStatus = Field(
+        description=(
+            "signed, unsigned, or unknown. unknown means no registry has answered for "
+            "this domain yet (never looked up, the lookup has only failed, or there is "
+            "no registry to ask); do not report it as unsigned."
+        )
+    )
     whois_last_checked_at: datetime | None
     whois_state: str
     whois_data: dict[str, Any] | None
@@ -172,6 +199,20 @@ class DomainRead(BaseModel):
     # "n/a" rather than cycling through "unreachable" forever. None rather
     # than "public" for the same reason as ZoneResponse.name_scope.
     name_scope: str | None = None
+    # Why ``whois_state`` is "n/a": reserved | reverse | undelegated |
+    # no_rdap_service | whois_unsupported_format | whois_terms_forbid (#6190).
+    whois_na_reason: str | None = None
+    # #6190 — "rdap" | "whois", and when that answer was fetched.
+    data_source: str | None = None
+    data_fetched_at: datetime | None = None
+    # Why the last WHOIS attempt produced nothing, and the server concerned.
+    lookup_error: str | None = None
+    lookup_server: str | None = None
+    # Fields this registry's answers never carry, e.g. "expires_at" for .de.
+    unpublished_fields: list[str] = Field(default_factory=list)
+    # The registry forbids automated lookups (.edu): only refresh-whois updates
+    # the row, ``next_check_at`` is null, and ``data_fetched_at`` is its age.
+    manual_refresh_only: bool = False
     created_at: datetime
     modified_at: datetime
 
@@ -221,9 +262,29 @@ def _audit(
     )
 
 
+def _forget_registration(d: Domain) -> None:
+    """Drop everything a registry said about the row's previous name."""
+    d.registrar = d.registrant_org = None
+    d.registered_at = d.expires_at = d.last_renewed_at = None
+    d.actual_nameservers = []
+    d.nameserver_drift = d.dnssec_signed = False
+    d.whois_data = d.data_source = d.data_fetched_at = None
+    d.whois_last_checked_at = None
+    d.whois_state = "unknown"
+
+
 def _to_read(d: Domain, tlds: frozenset[str] | None = None) -> DomainRead:
+    scope = classify_zone_name(d.name, tlds=tlds).scope
+    manual = scope == "public" and manual_refresh_only(d.name, d.data_source)
     return DomainRead(
-        name_scope=classify_zone_name(d.name, tlds=tlds).scope,
+        manual_refresh_only=manual,
+        name_scope=scope,
+        whois_na_reason=whois_na_reason(d.name, d.whois_state, scope, d.lookup_error),
+        data_source=d.data_source,
+        data_fetched_at=d.data_fetched_at,
+        lookup_error=d.lookup_error,
+        lookup_server=d.lookup_server,
+        unpublished_fields=unpublished_fields(d.data_source, d.whois_data),
         id=d.id,
         name=d.name,
         registrar=d.registrar,
@@ -235,10 +296,12 @@ def _to_read(d: Domain, tlds: frozenset[str] | None = None) -> DomainRead:
         actual_nameservers=list(d.actual_nameservers or []),
         nameserver_drift=bool(d.nameserver_drift),
         dnssec_signed=bool(d.dnssec_signed),
+        dnssec_status=dnssec_status(d.dnssec_signed),
         whois_last_checked_at=d.whois_last_checked_at,
         whois_state=d.whois_state,
         whois_data=d.whois_data,
-        next_check_at=d.next_check_at,
+        # The sweep still revisits a manual row, but asks nothing.
+        next_check_at=None if manual else d.next_check_at,
         tags=dict(d.tags or {}),
         custom_fields=dict(d.custom_fields or {}),
         customer_id=d.customer_id,
@@ -403,6 +466,20 @@ async def update_domain(
         if existing.scalar_one_or_none() is not None:
             raise HTTPException(status_code=409, detail="A domain with that name already exists")
 
+    # #6190 — the last attempt's outcome was about the old name.
+    if "name" in changes and changes["name"] != d.name:
+        d.lookup_error = None
+        d.lookup_server = None
+        d.next_check_at = None
+        # No sweep will replace the old name's facts on a manual-only one.
+        if is_manual_only(changes["name"]):
+            _forget_registration(d)
+
+    # "n/a" is a fact about the old name; let the sweep look at the new one.
+    if "name" in changes and changes["name"] != d.name and d.whois_state == "n/a":
+        d.whois_state = "unknown"
+        d.next_check_at = None
+
     for k, v in changes.items():
         setattr(d, k, v)
 
@@ -411,15 +488,20 @@ async def update_domain(
     # list-page badge reflects the operator's edit immediately —
     # without forcing a full RDAP round trip.
     if "expected_nameservers" in changes and d.actual_nameservers is not None:
-        d.nameserver_drift = compute_nameserver_drift(d.expected_nameservers, d.actual_nameservers)
-        # And refresh the derived state label (preserving expiry
-        # buckets if applicable).
-        d.whois_state = derive_whois_state(
-            rdap_returned_data=d.whois_last_checked_at is not None,
-            expires_at=d.expires_at,
-            expected_nameservers=d.expected_nameservers,
-            actual_nameservers=d.actual_nameservers or [],
+        looked_up = d.whois_state in _DATA_STATES
+        d.nameserver_drift = (looked_up or bool(d.actual_nameservers)) and (
+            compute_nameserver_drift(d.expected_nameservers, d.actual_nameservers)
         )
+        # And refresh the derived state label (preserving expiry
+        # buckets if applicable). "n/a" / "unreachable" / "unknown" say
+        # something about the lookup, which an edit does not change.
+        if looked_up:
+            d.whois_state = derive_whois_state(
+                rdap_returned_data=True,
+                expires_at=d.expires_at,
+                expected_nameservers=d.expected_nameservers,
+                actual_nameservers=d.actual_nameservers or [],
+            )
 
     _audit(
         db,
@@ -461,11 +543,20 @@ async def refresh_whois(
     domain_id: uuid.UUID,
     db: DB,
     current_user: CurrentUser,
+    bulk: bool = Query(
+        False,
+        description=(
+            "Set when this call is one of a batch over many domains. A registry "
+            "that forbids automated lookups (.edu) is then not asked, and the "
+            "row comes back with manual_refresh_only true."
+        ),
+    ),
 ) -> DomainRead:
-    """Synchronously hit RDAP for this domain, write the response back,
-    and return the updated row.
+    """Synchronously hit RDAP (or, for a TLD without a usable RDAP server,
+    port-43 WHOIS) for this domain,
+    write the response back, and return the updated row.
 
-    Treats ``lookup_domain`` returning ``None`` as the "unreachable"
+    A lookup that produces nothing is the "unreachable"
     bucket — we still update ``whois_last_checked_at`` so operators
     see when we last tried (and the deferred scheduled task can
     use that for rate-limit pacing).
@@ -486,7 +577,12 @@ async def refresh_whois(
     )
 
     result = await refresh_one_domain(
-        d, interval_hours=interval_hours, tlds=(await effective_registry(db)).tlds
+        d,
+        interval_hours=interval_hours,
+        tlds=(await effective_registry(db)).tlds,
+        # This route is the Refresh button and its API equivalent. A batch
+        # is not a person asking about this one name.
+        requested_by_person=not bulk,
     )
 
     _audit(

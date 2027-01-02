@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -48,6 +48,9 @@ import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
  *
  * 2. **History** — recent drills, expandable to the per-check
  *    verdicts.
+ *
+ * A target that cannot be drilled at all shows why under "Last proven",
+ * whatever it passed before.
  *
  * ``failed`` and ``error`` are shown differently on purpose.
  * ``failed`` means the archive did not survive the test restore —
@@ -188,6 +191,22 @@ export function RestoreDrillsSection() {
     retry: (n, err) => !isRefused(err) && n < 3,
   });
 
+  // The poll above reads the history only. A drill that ends also changes
+  // its target's "Latest verdict", "Run drill" and "Last proven", and those
+  // two reads do not poll, so read them again when a row stops running
+  // (#6106).
+  const wasRunning = useRef<string[]>([]);
+  useEffect(() => {
+    const running = (drillsQ.data ?? [])
+      .filter((d) => d.state === "running")
+      .map((d) => d.id);
+    const ended = wasRunning.current.some((id) => !running.includes(id));
+    wasRunning.current = running;
+    if (!ended) return;
+    void qc.invalidateQueries({ queryKey: ["backup-targets"] });
+    void qc.invalidateQueries({ queryKey: ["restore-drill-readiness"] });
+  }, [drillsQ.data, qc]);
+
   const runDrill = useMutation({
     mutationFn: (id: string) => backupTargetsApi.runDrill(id),
     onSuccess: () => {
@@ -319,6 +338,12 @@ export function RestoreDrillsSection() {
                             )}
                           >
                             unknown
+                          </span>
+                        ) : readiness?.undrillable_reason && !t.write_only ? (
+                          // Something to fix, with the remedy in the reason:
+                          // shown in full, not only on hover.
+                          <span className="block max-w-md break-words text-amber-600 dark:text-amber-400">
+                            {readiness.undrillable_reason}
                           </span>
                         ) : readiness?.undrillable_reason ? (
                           // Say WHY, and never show a bare timestamp: a

@@ -269,6 +269,7 @@ async def test_overwrite_import_recount_is_durable_without_client_classes(
         )
         assert sn is not None and blk is not None
         assert len(live) == 1
-        # the import mirrors nothing into IPAM; the overwrite freed both old mirrors
-        assert sn.allocated_ips == 0
-        assert blk.allocated_ips - _BLOCK_BASE[block_id] == 0
+        # the overwrite freed both old mirrors, and the file's one reservation
+        # got its own (#6078)
+        assert sn.allocated_ips == 1
+        assert blk.allocated_ips - _BLOCK_BASE[block_id] == 1

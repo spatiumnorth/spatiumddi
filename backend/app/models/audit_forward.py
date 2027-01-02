@@ -43,8 +43,9 @@ class AuditForwardTarget(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # protocol: udp | tcp | tls
     protocol: Mapped[str] = mapped_column(String(10), nullable=False, default="udp")
     facility: Mapped[int] = mapped_column(Integer, nullable=False, default=16)
-    # Optional PEM-encoded CA certificate for TLS verification. When NULL
-    # on a TLS target, the system CA bundle is used.
+    # Optional PEM-encoded CA certificate for TLS verification, on a TLS
+    # syslog target and on a ``starttls`` / ``ssl`` email target. When NULL,
+    # the system CA bundle is used.
     ca_cert_pem: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # ── webhook fields ─────────────────────────────────────────────
@@ -131,6 +132,16 @@ class AuditForwardTarget(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     log_stream_last_drop_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+    # ── delivery result (#6036) ────────────────────────────────────
+    # Written by ``app.services.forward_status`` from every delivery path,
+    # and cleared when the target's connection settings change. All NULL =
+    # nothing sent since then. ``failing_since`` is set exactly while the
+    # latest known result is a failure; ``last_error`` is redacted.
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_failure_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    failing_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 __all__ = ["AuditForwardTarget"]

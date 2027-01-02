@@ -346,3 +346,40 @@ async def test_a_hold_needs_write_on_its_block(
     assert r.status_code == 403, r.text
     r = await client.get(f"/api/v1/ipam/holds/{hid}", headers=auth_headers)
     assert r.json()["status"] == "active" and r.json()["reason"] == "admin"
+
+
+async def test_a_hold_keeps_its_block_check_while_the_block_is_in_the_trash(
+    client: AsyncClient, db_session: AsyncSession, auth_headers: dict
+) -> None:
+    space, block = await _space_block(db_session)
+    subnet_write = [{"action": a, "resource_type": "subnet"} for a in ("read", "write")]
+    writer = await _limited(db_session, subnet_write)
+    block_writer = await _limited(
+        db_session,
+        [
+            *subnet_write,
+            {"action": "write", "resource_type": "ip_block", "resource_id": str(block.id)},
+        ],
+    )
+    await db_session.commit()
+    r = await client.post(
+        "/api/v1/ipam/holds",
+        json={"space_id": str(space.id), "network": "10.0.8.0/22", "reason": "admin"},
+        headers=auth_headers,
+    )
+    assert r.status_code == 201, r.text
+    hid = r.json()["id"]
+    r = await client.delete(f"/api/v1/ipam/blocks/{block.id}", headers=auth_headers)
+    assert r.status_code == 204, r.text
+    db_session.expunge_all()
+
+    r = await client.put(f"/api/v1/ipam/holds/{hid}", json={"reason": "mine"}, headers=writer)
+    assert r.status_code == 403, r.text
+    r = await client.post(f"/api/v1/ipam/holds/{hid}/release", headers=writer)
+    assert r.status_code == 403, r.text
+    r = await client.get(f"/api/v1/ipam/holds/{hid}", headers=auth_headers)
+    assert r.json()["status"] == "active" and r.json()["reason"] == "admin"
+
+    # A caller who may write the block still can.
+    r = await client.post(f"/api/v1/ipam/holds/{hid}/release", headers=block_writer)
+    assert r.status_code == 200, r.text

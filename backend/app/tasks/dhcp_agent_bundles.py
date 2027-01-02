@@ -59,7 +59,7 @@ def _fresh(server: DHCPServer, stored: DHCPAgentBundle | None) -> bool:
 async def _render_once(server_id: Any, *, force: bool = False) -> dict[str, Any]:
     async with task_session() as db:
         server = await db.get(DHCPServer, server_id)
-        if server is None:
+        if server is None or server.removing_at is not None:
             return {"status": "gone"}
         if is_agentless(server.driver):
             return {"status": "skipped"}
@@ -102,7 +102,7 @@ def render_dhcp_bundle(self: object, server_id: str) -> dict[str, Any]:  # type:
 
 async def _sweep() -> dict[str, int]:
     async with task_session() as db:
-        servers = list((await db.execute(select(DHCPServer))).scalars().all())
+        servers = list(await db.scalars(select(DHCPServer).where(DHCPServer.removing_at.is_(None))))
         stored = {
             b.server_id: b for b in (await db.execute(select(DHCPAgentBundle))).scalars().all()
         }

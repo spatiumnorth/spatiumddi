@@ -51,7 +51,11 @@ def _pub() -> tuple[bytes, str]:
 
 
 async def _appliance(
-    db: AsyncSession, *, state: str, last_seen_at: datetime | None = None
+    db: AsyncSession,
+    *,
+    state: str,
+    last_seen_at: datetime | None = None,
+    variant: str = "control-plane",
 ) -> Appliance:
     der, fp = _pub()
     row = Appliance(
@@ -62,7 +66,7 @@ async def _appliance(
         public_key_fingerprint=fp,
         state=state,
         deployment_kind="appliance",
-        appliance_variant="control-plane",
+        appliance_variant=variant,
     )
     db.add(row)
     await db.commit()
@@ -77,13 +81,17 @@ async def _break_ca(db: AsyncSession) -> None:
 
 @pytest.mark.parametrize("verb", ["approve", "rekey"])
 async def test_approve_and_rekey_answer_coded_409(
-    client: AsyncClient, db_session: AsyncSession, verb: str
+    client: AsyncClient, db_session: AsyncSession, stepup_budget: list[object], verb: str
 ) -> None:
     headers = await _admin(db_session)
     await _break_ca(db_session)
     state = "pending" if verb == "approve" else APPLIANCE_STATE_APPROVED
     row = await _appliance(db_session, state=state)
-    resp = await client.post(f"{_BASE}/appliances/{row.id}/{verb}", headers=headers)
+    resp = await client.post(
+        f"{_BASE}/appliances/{row.id}/{verb}",
+        headers=headers,
+        json={"stepup_password": "password123"},
+    )
     assert resp.status_code == 409, resp.text
     detail = resp.json()["detail"]
     assert detail["code"] == "appliance_ca_key_unreadable"
@@ -162,20 +170,6 @@ async def test_health_counts_unreadable_rows_without_values(
     assert any(c["column"] == "appliance_ca.key_encrypted" for c in data["columns"])
 
 
-async def test_copilot_approve_reports_the_code(db_session: AsyncSession) -> None:
-    from app.services.ai.operations import ApproveApplianceArgs, _apply_approve_appliance
-
-    await _admin(db_session)
-    user = (await db_session.execute(select(User))).scalars().one()
-    await db_session.refresh(user, ["groups"])
-    await _break_ca(db_session)
-    row = await _appliance(db_session, state="pending")
-    with pytest.raises(ValueError, match="appliance_ca_key_unreadable"):
-        await _apply_approve_appliance(
-            db_session, user, ApproveApplianceArgs(appliance_id=str(row.id))
-        )
-
-
 async def test_regenerate_refuses_a_readable_ca_unless_forced(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -206,13 +200,18 @@ async def test_regenerate_lists_offline_appliances(
 ) -> None:
     headers = await _admin(db_session)
     await _break_ca(db_session)
+    # Remote appliances: a control-plane node follows through its cluster (#7255).
     online = await _appliance(
-        db_session, state=APPLIANCE_STATE_APPROVED, last_seen_at=datetime.now(UTC)
+        db_session,
+        state=APPLIANCE_STATE_APPROVED,
+        last_seen_at=datetime.now(UTC),
+        variant="application",
     )
     stale = await _appliance(
         db_session,
         state=APPLIANCE_STATE_APPROVED,
         last_seen_at=datetime.now(UTC) - timedelta(hours=2),
+        variant="application",
     )
     resp = await client.post(
         f"{_BASE}/ca/regenerate", json={"confirm": "REGENERATE CA"}, headers=headers

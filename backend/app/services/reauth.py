@@ -38,7 +38,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 from app.core.security import verify_password
-from app.services.mfa import decrypt_secret, verify_totp
+from app.services.mfa import decrypt_secret, is_readable, verify_totp
 
 if TYPE_CHECKING:
     from app.models.auth import User
@@ -54,14 +54,16 @@ class ReauthOutcome(Enum):
     SIGN_IN_TOO_OLD = "sign_in_too_old"  # external-auth user; sign in again (#1241)
     REAUTH_REQUIRED = "reauth_required"  # OIDC / SAML user; re-authenticate at the IdP (#1354)
     PROVIDER_UNAVAILABLE = "provider_unavailable"  # directory could not answer (#1354)
+    PROVIDER_DISABLED = "provider_disabled"  # the account's provider is turned off
+    FACTOR_UNREADABLE = "factor_unreadable"  # stored under a lost key (#7295)
 
 
-def _totp_ok(user: User, code: str | None) -> bool:
+def _totp_ok(user: User, code: str | None, *, at: datetime | None = None) -> bool:
     """True iff ``code`` is a currently-valid TOTP for an MFA-enrolled user."""
     if not code or not user.totp_enabled or user.totp_secret_encrypted is None:
         return False
     try:
-        return verify_totp(decrypt_secret(user.totp_secret_encrypted), code)
+        return verify_totp(decrypt_secret(user.totp_secret_encrypted), code, at=at)
     except Exception:  # noqa: BLE001 — a decrypt/parse failure is just "no"
         return False
 
@@ -71,13 +73,29 @@ def uses_local_password(user: User) -> bool:
     return bool(user.auth_source == "local" and user.hashed_password)
 
 
+def local_password_matches(user: User, password: str | None) -> bool:
+    """True iff ``password`` is the account's local password.
+
+    For a caller who already holds a session: claim an attempt from the shared
+    step-up budget first (``app.api.stepup``). Nothing outside sign-in and
+    this module calls ``verify_password`` itself.
+    """
+    if not password or not user.hashed_password:
+        return False
+    return verify_password(password, user.hashed_password)
+
+
 def reverify_operator(
     user: User,
     *,
     password: str | None = None,
     totp_code: str | None = None,
+    totp_at: datetime | None = None,
 ) -> ReauthOutcome:
     """Re-confirm ``user`` for a sensitive action. See module docstring.
+
+    ``totp_at`` is when the request began to arrive, for a route whose answer
+    travels with a large upload: the code is judged at that moment.
 
     Never raises on a bad credential — returns an outcome so the caller keeps
     its own audit-on-denial + friction-sleep behaviour.
@@ -103,7 +121,11 @@ def reverify_operator(
     # the password check is never silently skipped for a credentialed account.
     if not user.totp_enabled:
         return ReauthOutcome.MFA_REQUIRED
-    if _totp_ok(user, totp_code):
+    # No code can match a secret that cannot be decrypted, so no answer is
+    # judged and none is counted as wrong (#7295).
+    if user.totp_secret_encrypted is not None and not is_readable(user.totp_secret_encrypted):
+        return ReauthOutcome.FACTOR_UNREADABLE
+    if _totp_ok(user, totp_code, at=totp_at):
         return ReauthOutcome.OK
     return ReauthOutcome.BAD_CREDENTIAL
 
@@ -128,9 +150,10 @@ def reverify_for_mfa_enrolment(
     """Step-up for STARTING an MFA enrolment (#1241).
 
     Since #1354 this is the step-up for local users and the FALLBACK for an
-    external account whose own provider cannot be asked (deleted, disabled);
-    every other external account is checked at its provider by
-    ``services/mfa_enrol_stepup.verify_enrol_stepup``.
+    external account that has no provider to ask (deleted); every other
+    external account is checked at its provider by
+    ``services/mfa_enrol_stepup.verify_enrol_stepup``, which refuses outright
+    while that provider is turned off.
 
     Enrolment used to need only a session, and it is the one step-up that
     cannot fall back on TOTP — there is none yet. So a hijacked session

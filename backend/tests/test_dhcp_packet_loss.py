@@ -571,6 +571,10 @@ async def test_alert_fires_on_queue_eviction_alone(db_session: AsyncSession) -> 
     assert "lost 403 packet(s)" in msg
     assert "403 read and then evicted" in msg
     assert "discarded by the kernel" not in msg
+    # #6297 — Kea's count includes its parked-packet limit: a stalled HA
+    # partner, not a short CPU.
+    assert "waiting for the partner" in msg
+    assert "HA partner is slow" in msg
 
 
 async def test_alert_sums_kernel_drops_and_queue_evictions(db_session: AsyncSession) -> None:

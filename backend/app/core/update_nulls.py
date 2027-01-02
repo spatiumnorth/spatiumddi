@@ -46,6 +46,7 @@ from pydantic import BaseModel
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.json_equality import json_equal
 from app.services.audit_redact import is_secret_field_name, redact_audit_value
 
 
@@ -147,7 +148,7 @@ def _same(old: Any, new: Any, *, unordered: bool) -> bool:
     a, b = _norm(old), _norm(new)
     if unordered and isinstance(a, list) and isinstance(b, list):
         return sorted(map(repr, a)) == sorted(map(repr, b))
-    return bool(a == b)
+    return json_equal(a, b)
 
 
 def snapshot(obj: Any, keys: Iterable[str]) -> dict[str, Any]:

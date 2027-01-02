@@ -2,6 +2,7 @@ from app.models.acme import ACMEAccount
 from app.models.acme_client import ACMEClientAccount, ACMEHTTPChallenge, ACMEOrder
 from app.models.address_set import ADDRESS_SET_RANGE_KINDS, AddressSet
 from app.models.agent_ingest import AgentIngestReceipt
+from app.models.agent_psk import AgentPskOverlap
 from app.models.ai import AIChatMessage, AIChatSession, AIProvider
 from app.models.alerts import AlertEvent, AlertRule
 from app.models.appliance import (
@@ -24,13 +25,19 @@ from app.models.av import AVFlowProfile, AVReservedRange
 from app.models.backup import BackupTarget, RestoreDrill
 from app.models.bacnet import BACnetDevice
 from app.models.base import Base
-from app.models.bgp_looking_glass import BGPLGPeer, BGPLGRoute, LookingGlassCollector
+from app.models.bgp_looking_glass import (
+    BGPLGBMPRouter,
+    BGPLGPeer,
+    BGPLGRoute,
+    LookingGlassCollector,
+)
 from app.models.bgp_monitor import BGPHijackDetection, BGPTrackedPrefix
 from app.models.block_sync import NetworkBlock, NetworkBlockPush
 from app.models.change_request import ApprovalPolicy, ChangeRequest
 from app.models.circuit import Circuit
 from app.models.cloud import CloudEndpoint
 from app.models.conformity import ConformityPolicy, ConformityResult
+from app.models.ct_watch import CTWatchAllowedIssuer, CTWatchCertificate, CTWatchDomain
 from app.models.cutover import (
     CutoverChecklistItem,
     CutoverEvent,
@@ -65,6 +72,7 @@ from app.models.dns import (
     DNSBlockList,
     DNSBlockListEntry,
     DNSBlockListException,
+    DNSBlockListRevision,
     DNSDelegationCheck,
     DNSIngestSnapshot,
     DNSRecord,
@@ -225,6 +233,7 @@ __all__ = [
     "NetworkBlock",
     "NetworkBlockPush",
     "LookingGlassCollector",
+    "BGPLGBMPRouter",
     "BGPLGPeer",
     "BGPLGRoute",
     "User",
@@ -267,6 +276,7 @@ __all__ = [
     "DNSBlockList",
     "DNSBlockListEntry",
     "DNSBlockListException",
+    "DNSBlockListRevision",
     "Router",
     "VLAN",
     "VRF",
@@ -288,6 +298,7 @@ __all__ = [
     "DHCPRecordOp",
     "NATMapping",
     "AgentIngestReceipt",
+    "AgentPskOverlap",
     "DNSMetricSample",
     "DHCPMetricSample",
     "DNSClientWindow",
@@ -333,6 +344,9 @@ __all__ = [
     "SavedView",
     "TLSCertTarget",
     "TLSCertProbe",
+    "CTWatchAllowedIssuer",
+    "CTWatchCertificate",
+    "CTWatchDomain",
     "EventSubscription",
     "EventOutbox",
     "Customer",

@@ -44,6 +44,7 @@ specifics:
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -55,7 +56,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.crypto import decrypt_dict
 from app.models.audit import AuditLog
 from app.models.cloud import CloudEndpoint
-from app.models.ipam import IPAddress, IPBlock, Subnet
+from app.models.ipam import CLOUD_SECONDARY, IPAddress, IPBlock, Subnet
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.cloud.base import (
     CloudConnectorError,
@@ -63,13 +64,17 @@ from app.services.cloud.base import (
     get_connector,
 )
 from app.services.dns.record_ops import retract_address_dns
+from app.services.integration_claim import claim_address, release_vanished
 from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
     addresses_in_space,
+    blocks_waited_for,
     drop_wrapper_block,
+    follow_resized_networks,
     gateway_changed,
     move_stays_in_space,
+    networks_to_mirror,
     owned_addresses_in_space,
     owned_by_other_integration,
     owned_subnets_in_space,
@@ -177,6 +182,25 @@ def _first_usable_host(cidr: str) -> str | None:
     return str(net.network_address + 1)
 
 
+_POWER_STATE = {
+    True: "(running)",
+    False: "(stopped)",
+    None: "(power state not known)",
+}
+
+
+def _still_describes(have: str, want: str) -> bool:
+    """Is ``have`` ``want``, or ``want`` with the power state that was last told?
+
+    A state that is not told this time has not changed (#7007).
+    """
+    unknown = _POWER_STATE[None]
+    return have == want or (
+        unknown in want
+        and have in (want.replace(unknown, _POWER_STATE[told], 1) for told in (True, False))
+    )
+
+
 def _find_enclosing_operator_block(
     blocks: list[IPBlock], cidr: str, endpoint_id: Any
 ) -> IPBlock | None:
@@ -216,21 +240,34 @@ def _find_enclosing_block(
     return best
 
 
-def _find_subnet_for_ip(subnets: list[Subnet], ip: str) -> Subnet | None:
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
-        return None
-    best: Subnet | None = None
-    best_prefix: int = -1
+def _subnet_finder[S: (Subnet, _DesiredSubnet)](
+    subnets: Iterable[S],
+) -> Callable[[str], S | None]:
+    """The most specific of ``subnets`` that encloses an address.
+
+    A node of a cluster has dozens of addresses (#7008), so each address is
+    looked up, not compared with every subnet of the space.
+    """
+    by_net: dict[Any, S] = {}
     for s in subnets:
         net = _parse_net(str(s.network))
-        if net is None:
-            continue
-        if addr in net and net.prefixlen > best_prefix:
-            best = s
-            best_prefix = net.prefixlen
-    return best
+        if net is not None:
+            by_net.setdefault(net, s)
+    sizes = sorted({(net.version, net.prefixlen) for net in by_net}, reverse=True)
+
+    def find(ip: str) -> S | None:
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return None
+        for version, prefixlen in sizes:
+            if version == addr.version:
+                found = by_net.get(ipaddress.ip_network((addr, prefixlen), strict=False))
+                if found is not None:
+                    return found
+        return None
+
+    return find
 
 
 async def _recompute_subnet_utilization(db: AsyncSession, subnet_id: Any) -> None:
@@ -339,26 +376,33 @@ def _compute_desired(
     # Instance NIC private IPs → cloud-instance rows. A NIC's public IP,
     # if present, becomes a cloud-public row too (almost always skipped
     # for want of an enclosing subnet — that's expected).
+    #
+    # A secondary address gets no name (#7008): IPAM publishes the name of each
+    # row, and on EKS these are the pods' addresses, dozens for each machine. A
+    # public address that leads to one keeps the name of its own resource. They
+    # come last, so that none takes a machine's place when two are the same.
     addresses: list[_DesiredAddress] = []
+    secondary: list[_DesiredAddress] = []
+    machine_behind: dict[str, str] = {}
     for inst in inv.instances:
-        desc = (
-            f"{endpoint.provider} instance {inst.name} ({'running' if inst.running else 'stopped'})"
-        )
+        desc = f"{endpoint.provider} instance {inst.name} {_POWER_STATE[inst.running]}"
         for nic in inst.nics:
             if nic.private_ip:
-                addresses.append(
+                (addresses if nic.primary else secondary).append(
                     _DesiredAddress(
                         address=nic.private_ip,
                         status="cloud-instance",
-                        hostname=inst.name,
-                        description=desc,
+                        hostname=inst.name if nic.primary else "",
+                        description=desc if nic.primary else desc + CLOUD_SECONDARY,
                         # MACADDR loads as lowercase colon form; Azure
                         # reports ``00-0D-3A-…``, which would compare
                         # unequal on every sync (#3596).
                         mac=nic.mac.lower().replace("-", ":") if nic.mac else None,
                     )
                 )
-            if nic.public_ip:
+            if nic.public_ip and not nic.primary:
+                machine_behind[nic.public_ip] = inst.name
+            elif nic.public_ip:
                 addresses.append(
                     _DesiredAddress(
                         address=nic.public_ip,
@@ -372,13 +416,15 @@ def _compute_desired(
     # Standalone public / Elastic IPs → cloud-public rows.
     for pub in inv.public_ips:
         label = pub.name or pub.address
+        use = "attached" if pub.attached else "unattached"
+        if pub.address in machine_behind:
+            use = f"attached to {machine_behind[pub.address]}"
         addresses.append(
             _DesiredAddress(
                 address=pub.address,
                 status="cloud-public",
                 hostname=label,
-                description=f"{endpoint.provider} public IP {label}"
-                + (" (attached)" if pub.attached else " (unattached)"),
+                description=f"{endpoint.provider} public IP {label} ({use})",
                 public=True,
             )
         )
@@ -398,7 +444,7 @@ def _compute_desired(
                     )
                 )
 
-    return blocks, subnets, addresses
+    return blocks, subnets, addresses + secondary
 
 
 # ── Apply: blocks + subnets ──────────────────────────────────────────
@@ -413,6 +459,28 @@ async def _apply_blocks_and_subnets(
     *,
     allow_delete: bool = True,
 ) -> None:
+    # #6830 — before anything is written: a network that changed its size is
+    # resized or kept, never doubled.
+    plan = await follow_resized_networks(
+        db,
+        "cloud_endpoint_id",
+        endpoint.id,
+        endpoint.ipam_space_id,
+        [d.network for d in desired_subnets],
+        summary=summary,
+        resize=allow_delete,
+    )
+    desired_subnets = [d for d in desired_subnets if d.network not in plan.skip]
+    desired_subnets = await networks_to_mirror(
+        db,
+        "cloud_endpoint_id",
+        endpoint.id,
+        endpoint.ipam_space_id,
+        desired_subnets,
+        lambda d: d.network,
+        summary.warnings,
+        plan.hold,
+    )
     block_rows = (
         (await db.execute(select(IPBlock).where(IPBlock.space_id == endpoint.ipam_space_id)))
         .scalars()
@@ -427,6 +495,8 @@ async def _apply_blocks_and_subnets(
     # If an enclosing block exists we nest beneath it rather than creating
     # a same-CIDR duplicate.
     desired_block_cidrs: set[str] = set()
+    missing = [_parse_net(d.network) for d in desired_blocks if d.network not in existing_networks]
+    waiting = await blocks_waited_for(db, endpoint.ipam_space_id, [n for n in missing if n])
     for d in desired_blocks:
         if d.network in existing_networks:
             # Already present (operator-curated, foreign, or ours). If it's
@@ -443,6 +513,8 @@ async def _apply_blocks_and_subnets(
         if enclosing is not None:
             # An operator / foreign block already encloses this CIDR — we
             # don't need our own block; subnets nest under the enclosing one.
+            continue
+        if _parse_net(d.network) in waiting:  # #6963
             continue
         new_block = IPBlock(
             space_id=endpoint.ipam_space_id,
@@ -484,7 +556,7 @@ async def _apply_blocks_and_subnets(
     # partial pull (#430) — a failed scope makes "absent" unreliable.
     if allow_delete:
         for net_str, row in current_subnets.items():
-            if net_str in desired_map:
+            if net_str in desired_map or row.id in plan.hold:
                 continue
             # #1558 / #3532: a subnet carrying operator content (addresses,
             # a DHCP scope live or in Trash, tags, links …) is un-claimed,
@@ -624,15 +696,19 @@ async def _apply_addresses(
         desired_map[d.address] = d
 
     # Phase 1 — claim pre-existing operator-owned rows at the desired
-    # addresses, stamping ``user_modified_at`` so their soft fields lock.
+    # addresses; ``claim_address`` decides whose soft fields lock (#6908).
     desired_addrs = list(desired_map.keys())
+    claimed_dirty: set[Any] = set()
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
         existing_rows = await addresses_in_space(db, space_ids, desired_addrs)
         for row in existing_rows:
             if row.cloud_endpoint_id == endpoint.id:
-                continue  # already ours
+                claimed_dirty |= await claim_address(
+                    db, row, "cloud_endpoint_id", endpoint.id, desired_map, summary.warnings
+                )
+                continue
             if row.cloud_endpoint_id is not None:
                 summary.warnings.append(
                     f"address {row.address} owned by another Cloud endpoint; not claiming"
@@ -648,9 +724,9 @@ async def _apply_addresses(
             # string (different space) would be wrongly adopted.
             if row.subnet_id not in {s.id for s in subnets}:
                 continue
-            row.cloud_endpoint_id = endpoint.id
-            if row.user_modified_at is None:
-                row.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, row, "cloud_endpoint_id", endpoint.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     # #2577 — the rows we may update, move and absence-delete: ours AND in
@@ -662,29 +738,35 @@ async def _apply_addresses(
         )
     }
 
-    dirty_subnets: set[Any] = set(endpoint_subnet_ids)
+    dirty_subnets: set[Any] = set(endpoint_subnet_ids) | claimed_dirty
 
     # Prune endpoint-owned rows no longer desired (preserve operator-edited
     # rows by releasing the FK instead of deleting). Skipped on a partial
     # pull (#430) — a failed scope makes "no longer desired" unreliable.
     if allow_delete:
-        gone: list[IPAddress] = []
-        for addr, row in current.items():
-            if addr not in desired_map:
-                dirty_subnets.add(row.subnet_id)
-                if row.user_modified_at is not None:
-                    row.cloud_endpoint_id = None
-                    summary.addresses_updated += 1
-                else:
-                    gone.append(row)
-                    summary.addresses_deleted += 1
+        vanished = [row for addr, row in current.items() if addr not in desired_map]
+        dirty_subnets.update(row.subnet_id for row in vanished)
+        gone = await release_vanished(db, vanished, "cloud_endpoint_id", summary)
+        summary.addresses_deleted += len(gone)
         # #3200 — one retraction for the whole sweep, before the deletes flush.
         await retract_address_dns(db, [r.id for r in gone])
         for row in gone:
             await db.delete(row)
 
+    # The claim pass above took every row we may claim; one still at a new
+    # address has another owner (warned there). Inserting next to it would hit
+    # ``uq_ip_address_subnet_address``.
+    await db.flush()
+    taken = {
+        (row.subnet_id, ipaddress.ip_address(str(row.address)))
+        for row in await addresses_in_space(
+            db, space_ids, [addr for addr in desired_map if addr not in current]
+        )
+    }
+
+    subnet_of = _subnet_finder(subnets)
     for addr, d in desired_map.items():
-        subnet = _find_subnet_for_ip(subnets, d.address)
+        subnet = subnet_of(d.address)
         if subnet is None:
             # No enclosing mirrored subnet — public / LB / out-of-band IP.
             summary.skipped_no_subnet += 1
@@ -721,7 +803,7 @@ async def _apply_addresses(
                 if (row.hostname or "") != d.hostname:
                     row.hostname = d.hostname
                     changed = True
-                if (row.description or "") != d.description:
+                if not _still_describes(row.description or "", d.description):
                     row.description = d.description
                     changed = True
                 if d.mac and (row.mac_address or "") != d.mac.lower():
@@ -731,12 +813,10 @@ async def _apply_addresses(
                 dirty_subnets.add(subnet.id)
                 summary.addresses_updated += 1
         else:
-            # The claim pass above took every row we may claim; one
-            # still at this (subnet, address) has another owner
-            # (warned there). Inserting next to it would hit
-            # ``uq_ip_address_subnet_address``.
-            if await address_taken(db, subnet.id, d.address):
+            place = (subnet.id, ipaddress.ip_address(d.address))
+            if place in taken:
                 continue
+            taken.add(place)
             db.add(
                 IPAddress(
                     subnet_id=subnet.id,
@@ -773,23 +853,13 @@ def _build_discovery_payload(
     enclosing subnet (``no_subnet``) / the instance had no NIC at all
     (``no_nic``). Mirrors the Proxmox reconciler's diagnostic snapshot.
     """
-    subnet_set = set()
-    for d in desired_subnets:
-        net = _parse_net(d.network)
-        if net is not None:
-            subnet_set.add(net)
-
-    def _in_a_subnet(ip: str) -> bool:
-        try:
-            addr = ipaddress.ip_address(ip)
-        except ValueError:
-            return False
-        return any(addr in net for net in subnet_set)
+    subnet_of = _subnet_finder(desired_subnets)
 
     instance_rows: list[dict[str, Any]] = []
     counters = {
         "instances_total": len(inv.instances),
         "instances_running": 0,
+        "instances_state_unknown": 0,
         "instances_mirrored": 0,
         "instances_no_subnet": 0,
         "instances_no_nic": 0,
@@ -797,8 +867,10 @@ def _build_discovery_payload(
     for inst in inv.instances:
         if inst.running:
             counters["instances_running"] += 1
-        nic_count = len(inst.nics)
-        mirrored = sum(1 for nic in inst.nics if nic.private_ip and _in_a_subnet(nic.private_ip))
+        elif inst.running is None:
+            counters["instances_state_unknown"] += 1
+        nic_count = sum(1 for nic in inst.nics if nic.primary)
+        mirrored = sum(1 for nic in inst.nics if nic.private_ip and subnet_of(nic.private_ip))
 
         issue: str | None = None
         hint: str | None = None
@@ -966,12 +1038,12 @@ async def reconcile_endpoint(db: AsyncSession, endpoint: CloudEndpoint) -> Recon
     # On a partial pull, record the failed scopes so the operator sees the
     # mirror is incomplete (and the interval backoff treats it as an error)
     # rather than a misleading green "last sync OK".
+    problems = list(inv.unanswered)
     if inv.failed_scopes:
         partial_msg = "partial pull — absence-delete skipped for: " + ", ".join(inv.failed_scopes)
-        endpoint.last_sync_error = partial_msg
+        problems.insert(0, partial_msg)
         summary.warnings.append(partial_msg)
-    else:
-        endpoint.last_sync_error = None
+    endpoint.last_sync_error = "; ".join(problems) or None
     endpoint.provider_account_id = inv.account_id
     endpoint.network_count = summary.network_count
     endpoint.instance_count = summary.instance_count

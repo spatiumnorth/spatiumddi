@@ -16,9 +16,10 @@ handed over, and only then stops.
   with both (``event_delivery``). A scheduled rotation flags
   ``secret_reveal_pending`` until an operator reads the new secret once.
 
-Agent pre-shared keys are NOT rotated here: an agent can only learn a new PSK
-through the key it already holds, and there is no authenticated channel for
-that today. See docs/features/AUTH.md.
+Agent pre-shared keys are NOT rotated on a schedule: they are environment
+variables of the control plane and of every agent, which nothing here can
+change. :mod:`app.services.agent_psk` gives the operator an overlap for
+changing one by hand. See docs/features/AUTH.md.
 
 No secret value ever reaches an audit row, a log line or the MCP surface;
 audit rows carry prefixes, ids and dates only.
@@ -36,8 +37,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import decrypt_str, encrypt_str
 from app.core.security import generate_api_token
-from app.models.auth import APIToken, User
+from app.models.auth import APIToken
 from app.models.event_subscription import EventSubscription
+from app.services.time_bound_grants import load_user_with_grants
 from app.tasks._system_audit import add_system_audit
 
 logger = structlog.get_logger(__name__)
@@ -302,7 +304,7 @@ async def run_rotation_sweep(db: AsyncSession, now: datetime | None = None) -> d
         expires = _aware(tok.expires_at)
         if due is None or due > now or (expires is not None and expires <= now):
             continue
-        owner = await db.get(User, tok.user_id)
+        owner = await load_user_with_grants(db, tok.user_id) if tok.user_id else None
         if owner is None or not owner.is_active:
             continue
         # The overlap can't outlast the interval, or predecessors would stack

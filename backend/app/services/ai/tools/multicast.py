@@ -37,15 +37,17 @@ from app.models.multicast import (
     MulticastMembership,
 )
 from app.models.vrf import VRF
+from app.services.ai.address_args import OptionalIpArg
 from app.services.ai.tools.base import register_tool
+from app.services.ai.uuid_args import OptionalUuidArg
 
 # ── find_multicast_group ────────────────────────────────────────────
 
 
 class FindMulticastGroupArgs(BaseModel):
-    space_id: str | None = Field(default=None, description="Filter by parent IPSpace UUID.")
-    domain_id: str | None = Field(default=None, description="Filter by PIM domain UUID.")
-    address: str | None = Field(
+    space_id: OptionalUuidArg = Field(default=None, description="Filter by parent IPSpace UUID.")
+    domain_id: OptionalUuidArg = Field(default=None, description="Filter by PIM domain UUID.")
+    address: OptionalIpArg = Field(
         default=None,
         description=(
             "Exact-match filter on the multicast address (e.g. "
@@ -118,7 +120,7 @@ async def find_multicast_group(
 
 
 class FindMulticastMembershipArgs(BaseModel):
-    group_id: str | None = Field(
+    group_id: OptionalUuidArg = Field(
         default=None,
         description=(
             "Filter to memberships of one group (UUID). Common ask: "
@@ -126,7 +128,7 @@ class FindMulticastMembershipArgs(BaseModel):
             "to a group_id via find_multicast_group first."
         ),
     )
-    ip_address_id: str | None = Field(
+    ip_address_id: OptionalUuidArg = Field(
         default=None,
         description=(
             "Filter to memberships involving this IPAM IP. Common ask: "
@@ -224,7 +226,7 @@ class FindMulticastDomainArgs(BaseModel):
             "shapes; SSM is source-specific (no RP)."
         ),
     )
-    vrf_id: str | None = Field(default=None, description="Filter by bound VRF UUID.")
+    vrf_id: OptionalUuidArg = Field(default=None, description="Filter by bound VRF UUID.")
     search: str | None = Field(
         default=None,
         description="Substring match on domain name (case-insensitive).",
@@ -289,7 +291,8 @@ class CountGroupsByVRFArgs(BaseModel):
     permission=("read", "multicast"),
     description=(
         "Count multicast groups bucketed by their PIM domain's VRF "
-        "binding. Returns one row per VRF (with name + ID) plus a "
+        "binding. Returns one row per VRF (with name + ID; the name needs "
+        "read on VRFs, else ``withheld``) plus a "
         "``no_domain`` bucket for groups that don't yet sit inside a "
         "PIM domain. Use for capacity-planning asks like 'how many "
         "streams run in the studio VRF'."
@@ -301,6 +304,8 @@ class CountGroupsByVRFArgs(BaseModel):
 async def count_multicast_groups_by_vrf(
     db: AsyncSession, user: User, args: CountGroupsByVRFArgs
 ) -> list[dict[str, Any]]:
+    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+
     # Left join groups → domain → vrf so groups without a domain (or
     # a domain without a VRF) bucket under ``no_domain`` rather than
     # vanishing from the count.
@@ -317,10 +322,21 @@ async def count_multicast_groups_by_vrf(
         .order_by(func.count(MulticastGroup.id).desc())
     )
     rows = (await db.execute(stmt)).all()
+    # The gate is read on multicast; a VRF's name needs read on VRFs.
+    names_vrfs = user_has_permission(user, "read", "vrf")
     out: list[dict[str, Any]] = []
     for vrf_id, vrf_name, count in rows:
         if vrf_id is None:
             out.append({"vrf_id": None, "vrf_name": "no_domain", "group_count": int(count)})
+        elif not names_vrfs:
+            out.append(
+                {
+                    "vrf_id": str(vrf_id),
+                    "vrf_name": None,
+                    "group_count": int(count),
+                    "withheld": ["vrf"],
+                }
+            )
         else:
             out.append(
                 {

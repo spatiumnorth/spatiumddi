@@ -297,7 +297,7 @@ async def chat(
         session         { session_id, name }
         content         { delta: "..." }       ← stream tokens
         tool_call       { id, name, arguments }← model wants to call X
-        tool_result     { id, preview, is_error }
+        tool_result     { tool_call_id, name, preview, is_error }
         done            { finish_reason, tokens_in, tokens_out }
         error           { message }
     """

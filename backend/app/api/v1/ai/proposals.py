@@ -2,9 +2,9 @@
 
 Endpoints to list, get, apply, and discard pending write-operation
 proposals. The chat surface fires ``POST /apply`` when the operator
-clicks the Apply button on a proposal card (the propose tool ran
+clicks the Approve button on a proposal card (the propose tool ran
 earlier and persisted the proposal); ``POST /discard`` is the
-explicit reject button.
+Reject button.
 
 Permissions:
     * **List / get / apply / discard** are all scoped to the calling
@@ -164,7 +164,7 @@ async def apply_proposal(
     # against the rare case where the model schema changed between
     # propose and apply (a redeploy mid-flight).
     try:
-        args = op.args_model.model_validate(row.args or {})
+        args = op.load_args(row.args)
     except Exception as exc:
         # Surface the validation failure as the proposal's error
         # state so the UI shows the right message.

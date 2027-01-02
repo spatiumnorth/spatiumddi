@@ -179,7 +179,7 @@ async function submit(container: HTMLElement) {
     target: { value: "t1" },
   });
   const pass = Array.from(
-    container.querySelectorAll('input[type="password"]'),
+    container.querySelectorAll('input[autocomplete="new-password"]'),
   ).at(-1) as HTMLInputElement;
   fireEvent.change(pass, { target: { value: "passphrase-123" } });
   fireEvent.submit(container.querySelector("form")!);

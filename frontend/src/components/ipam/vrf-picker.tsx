@@ -1,7 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { useFieldControl } from "@/components/ui/field";
+import { TenantRefusedSelect } from "@/components/tenant-refused";
 import { usePermissions } from "@/hooks/usePermissions";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { vrfsApi, type VRF } from "@/lib/api";
 
 interface VrfPickerProps {
@@ -22,7 +24,9 @@ export function VrfPicker({
   // The list route needs read on "vrf"; without it the list is never
   // asked (#3451) and the picker says why instead of offering only "None".
   const perms = usePermissions();
-  const canRead = perms.can("read", "vrf");
+  // The list also refuses every tenant user, whatever their roles (#6027).
+  const tenantUser = useTenantUser();
+  const canRead = !tenantUser && perms.can("read", "vrf");
   const { data } = useQuery({
     queryKey: ["vrfs-picker"],
     queryFn: () => vrfsApi.list(),
@@ -30,6 +34,10 @@ export function VrfPicker({
     enabled: canRead,
   });
   const vrfs = data ?? [];
+
+  if (tenantUser) {
+    return <TenantRefusedSelect className={className} linked={!!value} />;
+  }
 
   if (!canRead) {
     // Permissions not read yet, or the read failed, is not a role without

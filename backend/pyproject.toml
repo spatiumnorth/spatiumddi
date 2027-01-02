@@ -107,6 +107,8 @@ dev = [
     "pytest-cov>=6.0.0",
     "pytest-xdist>=3.6.0",
     "pytest-split>=0.9.0",
+    # CI passes --timeout, so a stuck test fails by name instead of hanging.
+    "pytest-timeout>=2.4.0",
     "httpx>=0.29.0",
     "ruff>=0.17.6",
     "black>=24.10.0",

@@ -11,7 +11,11 @@ const reveal = vi.fn();
 
 vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
-  return { ...actual, agentBootstrapKeysApi: { reveal } };
+  return {
+    ...actual,
+    agentBootstrapKeysApi: { reveal },
+    agentKeyRotationApi: { status: vi.fn().mockResolvedValue([]) },
+  };
 });
 vi.mock("@/hooks/usePermissions", () => ({
   NEEDS_SUPERADMIN: "needs superadmin",

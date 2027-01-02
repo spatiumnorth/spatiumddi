@@ -5,30 +5,15 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
+import time
 import types
 from typing import Any
 
 import pytest
+from structlog.testing import capture_logs
 
 from spatium_dhcp_agent import dhcp_fingerprint, mac_sighting, ra_sniffer
-from spatium_dhcp_agent import scapy_sniff as ss
-
-
-def test_any_names_the_interfaces(monkeypatch) -> None:
-    monkeypatch.setattr(ss.os, "listdir", lambda _p: ["lo", "eth1", "eth0"])
-    assert ss.sniff_interfaces("any") == ["eth0", "eth1"]
-    assert ss.sniff_interfaces("br0") == "br0"
-
-
-def test_any_with_no_interfaces_falls_back_to_scapy_default(monkeypatch) -> None:
-    monkeypatch.setattr(ss.os, "listdir", lambda _p: ["lo"])
-    assert ss.sniff_interfaces("any") is None
-
-    def boom(_p: str) -> list[str]:
-        raise OSError("no /sys")
-
-    monkeypatch.setattr(ss.os, "listdir", boom)
-    assert ss.sniff_interfaces("any") is None
 
 
 def test_load_layers_registers_ethernet_in_a_fresh_interpreter() -> None:
@@ -49,6 +34,86 @@ def test_load_layers_registers_ethernet_in_a_fresh_interpreter() -> None:
     assert out == ["True", "True"]
 
 
+_SNIFFERS = [
+    (dhcp_fingerprint.DhcpFingerprintShipper, "dhcp_fingerprint_sniffer"),
+    (mac_sighting.MacSightingShipper, "mac_sighting_sniffer"),
+    (ra_sniffer.RASnifferShipper, "ra_sniffer"),
+]
+
+
+class _ThreadedSniffer:
+    """scapy's ``AsyncSniffer``: ``start()`` always returns, the socket opens in
+    its thread, and a failed open only ends that thread."""
+
+    error: Exception | None = None
+    dies = threading.Event()
+
+    def __init__(self, **_kw: Any) -> None:
+        self.exception: Exception | None = None
+        self.thread: threading.Thread | None = None
+
+    def _run(self) -> None:
+        type(self).dies.wait(timeout=10.0)
+        self.exception = type(self).error
+
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        pass
+
+
+def _shipper(monkeypatch, cls, error: Exception | None) -> Any:
+    import scapy.sendrecv
+
+    _ThreadedSniffer.error = error
+    _ThreadedSniffer.dies = threading.Event()
+    monkeypatch.setattr(scapy.sendrecv, "AsyncSniffer", _ThreadedSniffer)
+    mod = sys.modules[cls.__module__]
+    monkeypatch.setattr(mod, "SNIFFER_SETTLE_SECONDS", 0.3, raising=False)
+    cfg = types.SimpleNamespace(control_plane_url="http://cp.invalid")
+    return cls(cfg, ["tok"], iface="eth9")  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("cls,prefix", _SNIFFERS)
+def test_a_sniffer_that_cannot_open_its_socket_is_not_called_started(
+    monkeypatch, cls, prefix
+) -> None:
+    shipper = _shipper(monkeypatch, cls, ValueError("Interface 'x' not found !"))
+    _ThreadedSniffer.dies.set()
+    with capture_logs() as logs:
+        assert shipper._start_sniffer() is False
+    assert f"{prefix}_started" not in [e["event"] for e in logs]
+    (entry,) = [e for e in logs if e["event"].endswith("_start_failed")]
+    assert "not found" in entry["error"]
+    assert entry["missing_capability"] is None
+
+
+@pytest.mark.parametrize("cls,prefix", _SNIFFERS)
+def test_a_sniffer_that_dies_after_it_started_is_reported_once(
+    monkeypatch, cls, prefix
+) -> None:
+    shipper = _shipper(monkeypatch, cls, PermissionError(1, "Operation not permitted"))
+    with capture_logs() as logs:
+        t = threading.Thread(target=shipper.run, daemon=True)
+        t.start()
+        for _ in range(100):
+            if any(e["event"] == f"{prefix}_started" for e in logs):
+                break
+            time.sleep(0.05)
+        _ThreadedSniffer.dies.set()
+        for _ in range(100):
+            if any(e["event"].endswith("_died") for e in logs):
+                break
+            time.sleep(0.05)
+        time.sleep(1.2)  # one more turn of the loop
+        shipper.stop()
+        t.join(timeout=5.0)
+    died = [e for e in logs if e["event"].endswith("_died")]
+    assert [e["missing_capability"] for e in died] == ["CAP_NET_RAW"]
+
+
 @pytest.mark.parametrize(
     "cls,env",
     [
@@ -57,7 +122,9 @@ def test_load_layers_registers_ethernet_in_a_fresh_interpreter() -> None:
         (ra_sniffer.RASnifferShipper, "DHCP_RA_SNIFFER_IFACE"),
     ],
 )
-def test_each_sniffer_loads_layers_before_opening_its_socket(monkeypatch, cls, env) -> None:
+def test_each_sniffer_loads_layers_before_opening_its_socket(
+    monkeypatch, cls, env
+) -> None:
     order: list[str] = []
     seen: dict[str, Any] = {}
 
@@ -67,18 +134,22 @@ def test_each_sniffer_loads_layers_before_opening_its_socket(monkeypatch, cls, e
             seen.update(kw)
 
         def start(self) -> None:
-            pass
+            # A real sniffer's thread outlives start() once its socket is open.
+            self.thread = threading.Thread(target=release.wait, daemon=True)
+            self.thread.start()
 
+    release = threading.Event()
     mod = types.ModuleType("scapy.sendrecv")
     mod.AsyncSniffer = FakeSniffer  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "scapy", types.ModuleType("scapy"))
     monkeypatch.setitem(sys.modules, "scapy.sendrecv", mod)
     mod_under_test = sys.modules[cls.__module__]
     monkeypatch.setattr(mod_under_test, "load_layers", lambda: order.append("layers"))
-    monkeypatch.setattr(ss.os, "listdir", lambda _p: ["lo", "eth0"])
+    monkeypatch.setattr(mod_under_test, "SNIFFER_SETTLE_SECONDS", 0.1, raising=False)
     monkeypatch.delenv(env, raising=False)
     monkeypatch.delenv("DHCP_FINGERPRINT_IFACE", raising=False)
     shipper = cls(object(), ["tok"])  # type: ignore[arg-type]
     assert shipper._start_sniffer() is True
     assert order == ["layers", "sniffer"]
-    assert seen["iface"] == ["eth0"]
+    assert seen["opened_socket"].wanted == "any"
+    release.set()

@@ -10,7 +10,8 @@ Three groups of routes:
   fields (``name``, ``framework``, ``check_kind``, etc.) — operators
   who want a different shape ``POST /policies/{id}/clone`` the row first (#5419).
 * ``/conformity/results`` — read-only history. Filterable by policy /
-  resource / status / since.
+  resource / status / since. ``current=true`` narrows it to what the
+  summary counts: each enabled policy's latest pass (#6794).
 * ``/conformity/summary`` — per-framework rollup for the Platform
   Insights dashboard card.
 * ``/conformity/checks`` — the catalog of available check_kinds, so
@@ -31,6 +32,7 @@ from sqlalchemy import delete, desc, func, select
 
 from app.api.deps import DB, CurrentUser
 from app.core.content_disposition import content_disposition
+from app.core.json_equality import json_equal
 from app.core.permissions import user_has_permission
 from app.core.responses import PdfResponse
 from app.core.update_nulls import resolve_update_changes
@@ -45,6 +47,7 @@ from app.services.conformity.checks import (
 )
 from app.services.conformity.clone import clone_policy_row
 from app.services.conformity.current import (
+    current_results_page,
     current_status_counts,
     retire_pass_if_rescoped,
 )
@@ -308,6 +311,7 @@ async def create_policy(body: PolicyCreate, db: DB, current_user: CurrentUser) -
             resource_display=body.name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "name": body.name,
@@ -360,6 +364,7 @@ async def clone_policy(
             resource_display=name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
             new_value={
                 "cloned_from": str(src.id),
@@ -417,7 +422,7 @@ async def update_policy(
     changed: dict[str, Any] = {}
     for key, value in payload.items():
         old = getattr(p, key)
-        if old != value:
+        if not json_equal(old, value):
             changed[key] = {"old": str(old)[:200], "new": str(value)[:200]}
             setattr(p, key, value)
     if "enabled" in changed and not p.enabled:
@@ -435,6 +440,7 @@ async def update_policy(
                 resource_display=p.name,
                 user_id=current_user.id,
                 user_display_name=current_user.username,
+                auth_source=current_user.auth_source,
                 result="success",
                 changed_fields=list(changed),
                 new_value=changed,
@@ -469,6 +475,7 @@ async def delete_policy(policy_id: uuid.UUID, db: DB, current_user: CurrentUser)
             resource_display=name,
             user_id=current_user.id,
             user_display_name=current_user.username,
+            auth_source=current_user.auth_source,
             result="success",
         )
     )
@@ -512,14 +519,48 @@ async def evaluate_policy_now(
 async def list_results(
     db: DB,
     current_user: CurrentUser,
+    response: Response,
     policy_id: uuid.UUID | None = Query(None),
     resource_kind: str | None = Query(None),
     resource_id: str | None = Query(None),
     status_filter: str | None = Query(None, alias="status"),
     since: datetime | None = Query(None),
+    current: bool = Query(
+        False,
+        description=(
+            "Only what holds now: the most recent evaluation of each enabled policy, "
+            "failures first. Without it, the rows of every evaluation, newest first."
+        ),
+    ),
     limit: int = Query(500, ge=1, le=5000),
 ) -> list[ConformityResult]:
+    """Evaluation results: the history, or with ``current`` what holds now.
+
+    The history has a row for every evaluation, so a failure stays in it
+    after it was put right, and one that stands is in it once per pass.
+    ``current=true`` answers with the rows the summary and the PDF count
+    (#6794), and ``X-Total-Count`` says how many match before ``limit``
+    cuts the list. The history carries no total: it is never pruned, and
+    counting it would read all of it.
+    """
     _require_read(current_user)
+    if status_filter and status_filter not in _STATUSES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"status must be one of {sorted(_STATUSES)}",
+        )
+    if current:
+        rows, total = await current_results_page(
+            db,
+            policy_id=policy_id,
+            resource_kind=resource_kind,
+            resource_id=resource_id,
+            status=status_filter,
+            since=since,
+            limit=limit,
+        )
+        response.headers["X-Total-Count"] = str(total)
+        return rows
     q = select(ConformityResult).order_by(desc(ConformityResult.evaluated_at)).limit(limit)
     if policy_id:
         q = q.where(ConformityResult.policy_id == policy_id)
@@ -528,11 +569,6 @@ async def list_results(
     if resource_id:
         q = q.where(ConformityResult.resource_id == resource_id)
     if status_filter:
-        if status_filter not in _STATUSES:
-            raise HTTPException(
-                status_code=400,
-                detail=f"status must be one of {sorted(_STATUSES)}",
-            )
         q = q.where(ConformityResult.status == status_filter)
     if since:
         q = q.where(ConformityResult.evaluated_at >= since)

@@ -46,7 +46,11 @@ import structlog
 
 from app.config import settings
 from app.core import shutdown as _shutdown
-from app.core.redis_client import make_async_redis
+from app.core.redis_client import (
+    ANSWER_TIMEOUT_SECONDS,
+    OPERATION_TIMEOUT_SECONDS,
+    make_async_redis,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -70,8 +74,9 @@ WAKE_TICK_SECONDS = 12.0
 # exactly like the pre-#358 poll.
 LONGPOLL_POLL_INTERVAL_FALLBACK = 2.0
 
-# Short connect timeout so a wedged Redis can't stall a request thread —
-# the publish swallows the failure and the subscribe degrades to poll.
+# Connect timeout for every client here. A wedged Redis must not stall a request:
+# the publish swallows the failure and the subscribe degrades to poll. The
+# answer is limited too, except on the subscription, which is meant to wait.
 _CONNECT_TIMEOUT = 2.0
 
 _PREFIX = "spatium:wake:"
@@ -180,6 +185,10 @@ async def publish_wake(*channels: str) -> None:
     Redis outage must never break the mutating request that triggered
     it (the parked poll falls back to its ``WAKE_TICK_SECONDS`` tick).
 
+    It gives up after ``OPERATION_TIMEOUT_SECONDS``: the request's database
+    session is held until this returns, so a Redis that accepts and never
+    answers must not keep it (#7591).
+
     MUST be called **after** ``db.commit()`` so the woken poll re-reads
     committed state. MUST NOT be called from the long-poll's own
     ``last_config_etag`` bookkeeping commit (that would self-wake-storm).
@@ -189,13 +198,18 @@ async def publish_wake(*channels: str) -> None:
         return
     client = None
     try:
-        client = make_async_redis(settings.redis_url, socket_connect_timeout=_CONNECT_TIMEOUT)
-        for ch in deduped:
-            await client.publish(ch, "1")
-            try:
-                await client.incr(_METRIC_PREFIX + _metric_class(ch))
-            except Exception:  # noqa: BLE001 — metric is best-effort
-                pass
+        async with asyncio.timeout(OPERATION_TIMEOUT_SECONDS):
+            client = make_async_redis(
+                settings.redis_url,
+                socket_connect_timeout=_CONNECT_TIMEOUT,
+                socket_timeout=ANSWER_TIMEOUT_SECONDS,
+            )
+            for ch in deduped:
+                await client.publish(ch, "1")
+                try:
+                    await client.incr(_METRIC_PREFIX + _metric_class(ch))
+                except Exception:  # noqa: BLE001 — metric is best-effort
+                    pass
     except Exception as exc:  # noqa: BLE001 — wake is advisory; never raise
         logger.warning("agent_wake_publish_failed", channels=deduped, error=str(exc))
     finally:
@@ -379,9 +393,12 @@ async def wake_subscription(channels: Iterable[str]) -> AsyncIterator[WakeSubscr
     pubsub = None
     degraded = False
     try:
+        # No ``socket_timeout``: this connection is meant to wait. The limit
+        # is on connecting and subscribing only.
         client = make_async_redis(settings.redis_url, socket_connect_timeout=_CONNECT_TIMEOUT)
         pubsub = client.pubsub()
-        await pubsub.subscribe(*chans)
+        async with asyncio.timeout(OPERATION_TIMEOUT_SECONDS):
+            await pubsub.subscribe(*chans)
     except Exception as exc:  # noqa: BLE001 — degrade to poll
         logger.warning("agent_wake_subscribe_failed", channels=chans, error=str(exc))
         degraded = True
@@ -391,7 +408,9 @@ async def wake_subscription(channels: Iterable[str]) -> AsyncIterator[WakeSubscr
     finally:
         if pubsub is not None:
             try:
-                await pubsub.unsubscribe()
+                # It reconnects if the connection is gone, and waits there.
+                async with asyncio.timeout(OPERATION_TIMEOUT_SECONDS):
+                    await pubsub.unsubscribe()
             except Exception:  # noqa: BLE001
                 pass
             try:
@@ -414,7 +433,11 @@ async def get_wake_metrics() -> dict[str, Any]:
     + hint on any error) so the dashboard never 500s."""
     client = None
     try:
-        client = make_async_redis(settings.redis_url, socket_connect_timeout=_CONNECT_TIMEOUT)
+        client = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=_CONNECT_TIMEOUT,
+            socket_timeout=ANSWER_TIMEOUT_SECONDS,
+        )
         published: dict[str, int] = {}
         async for key in client.scan_iter(match=_METRIC_PREFIX + "*"):
             key_s = key.decode() if isinstance(key, bytes) else str(key)

@@ -276,6 +276,16 @@ export function PeerDetailModal({
           </HeaderButton>
         </div>
 
+        {peer.source === "bmp" && (
+          <p className="rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+            Reported by a router over BMP. Its settings come from the router, so
+            it cannot be edited here.
+            {peer.peer_distinguisher &&
+              ` Route distinguisher ${peer.peer_distinguisher}.`}
+            {peer.last_down_reason && ` Down: ${peer.last_down_reason}.`}
+          </p>
+        )}
+
         {/* Card grid */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <SectionCard title="Session">
@@ -545,13 +555,15 @@ export function PeerDetailModal({
           >
             Delete
           </HeaderButton>
-          <HeaderButton
-            variant="primary"
-            onClick={() => onEdit(peer)}
-            {...writeGate}
-          >
-            Edit
-          </HeaderButton>
+          {peer.source !== "bmp" && (
+            <HeaderButton
+              variant="primary"
+              onClick={() => onEdit(peer)}
+              {...writeGate}
+            >
+              Edit
+            </HeaderButton>
+          )}
         </div>
       </div>
     </Modal>

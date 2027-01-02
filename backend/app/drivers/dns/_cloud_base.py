@@ -35,15 +35,19 @@ Per-driver credential dict shapes (decrypted from
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
+import json
 from abc import abstractmethod
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
 from typing import Any
 
 import structlog
 
 from app.core.crypto import decrypt_dict
-from app.drivers.dns._caa import caa_presentation
+from app.drivers.dns._caa import caa_key, caa_presentation, caa_text, parse_caa
+from app.drivers.dns._txt import _chunk_octets, quote_strings, quote_txt, txt_strings
 from app.drivers.dns.base import (
     ConfigBundle,
     DNSDriver,
@@ -66,6 +70,18 @@ class CloudDNSError(Exception):
     """
 
 
+#: How ``last_error`` begins when a provider took the records and refused only
+#: their TTL (#7300): the values are served, so nothing reads as unpublished.
+TTL_NOT_SET = "The records were written, but not their TTL: "
+
+
+class CloudDNSTTLNotSetError(CloudDNSError):
+    """Raised by a driver whose TTL is a call of its own, after the write."""
+
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(f"{TTL_NOT_SET}{str(cause) or cause.__class__.__name__}")
+
+
 class CloudDNSConflictError(CloudDNSError):
     """The provider already holds a resource SpatiumDDI must not take over.
 
@@ -78,60 +94,169 @@ class CloudDNSConflictError(CloudDNSError):
     """
 
 
-def provider_value_candidates(record: RecordData) -> set[str]:
-    """Spellings a cloud provider may store for one DB record's value.
+def parse_txt_rdata(rdata: str, base: int = 10) -> list[bytes]:
+    """The character-strings (octets) of TXT rdata as a zone file reads it.
 
-    Most providers store the value verbatim, but MX / SRV bake the
-    numeric fields into the rdata string (``"10 mail.example.com."``,
-    ``"0 5 5060 sip.example.com."``) while a SpatiumDDI DB row keeps
-    them in separate columns — so a managed-record match has to try
-    both shapes. Trailing-dot variants are included because providers
-    normalise host targets to FQDNs while DB rows may not.
+    A quoted string is one string and an unquoted word is one each, so
+    ``v=spf1 -all`` is two. ``\\nnn`` is one octet, in ``base`` 10 (RFC 1035)
+    or 8 (Route 53). Semicolons are text: rdata carries no comments.
     """
-    value = record.value
-    candidates = {value, value.rstrip(".")}
-    rtype = record.record_type.upper()
-    if record.priority is not None and rtype == "MX":
-        baked = f"{record.priority} {value}"
-        candidates.update({baked, baked.rstrip(".")})
-    elif (
-        record.priority is not None
-        and record.weight is not None
-        and record.port is not None
-        and rtype == "SRV"
-    ):
-        baked = f"{record.priority} {record.weight} {record.port} {value}"
-        candidates.update({baked, baked.rstrip(".")})
-    if rtype in ("MX", "SRV", "CAA"):
-        # Exactly what the write path sends, defaults included (#1526):
-        # an MX with no stored priority went out as "10 <target>", and a
-        # bare CAA value goes out quoted (#2943).
-        composed = compose_structured_rdata(record)
-        candidates.update({composed, composed.rstrip(".")})
-    return candidates
+    strings: list[bytes] = []
+    buf = bytearray()
+    quoted = started = False
+    digits = "01234567" if base == 8 else "0123456789"
+    i, n = 0, len(rdata)
+    while i < n:
+        ch = rdata[i]
+        if ch == "\\" and i + 1 < n:
+            code = rdata[i + 1 : i + 4]
+            if len(code) == 3 and all(c in digits for c in code) and int(code, base) <= 255:
+                buf.append(int(code, base))
+                i += 4
+            else:
+                buf += rdata[i + 1].encode("utf-8")
+                i += 2
+            started = True
+            continue
+        if ch == '"':
+            if quoted or started:
+                strings.append(bytes(buf))
+                buf.clear()
+            quoted, started = not quoted, False
+        elif ch.isspace() and not quoted:
+            if started:
+                strings.append(bytes(buf))
+                buf.clear()
+                started = False
+        else:
+            buf += ch.encode("utf-8")
+            started = True
+        i += 1
+    if quoted or started:
+        strings.append(bytes(buf))
+    return strings or [b""]
+
+
+def render_txt_rdata(strings: list[bytes], base: int = 10) -> str:
+    """Quoted strings for a provider's rdata: printable ASCII as itself, every
+    other octet as ``\\nnn`` in ``base``."""
+    width = "03o" if base == 8 else "03d"
+
+    def _octet(c: int) -> str:
+        if c in (0x22, 0x5C):
+            return "\\" + chr(c)
+        return chr(c) if 0x20 <= c < 0x7F else "\\" + format(c, width)
+
+    return " ".join('"' + "".join(map(_octet, s)) + '"' for s in strings)
+
+
+def joined_form(strings: list[bytes]) -> bool:
+    """Whether ``strings`` are one text, cut only where 255 bytes force it: what
+    a release that joined the strings on read stored."""
+    return strings == _chunk_octets(b"".join(strings))
 
 
 def managed_value_index(
     records: list[RecordData],
     apex: str,
     absolutize: Callable[[str, str], str],
-) -> dict[tuple[str, str], set[str]]:
-    """Index managed (DB) records by (absolute name, type) → value spellings.
+    legacy: Callable[[str], list[list[bytes]]] | None = None,
+) -> dict[tuple[str, str], set[tuple[Any, ...]]]:
+    """Index managed (DB) records by (absolute name, type) → value keys.
 
     Used by zone-delete emptying: a provider rrset value may only be
-    deleted when it appears in this index — anything else belongs to
+    deleted when its key appears in this index — anything else belongs to
     whoever else writes to the zone and must be left untouched.
     """
-    index: dict[tuple[str, str], set[str]] = {}
+    index: dict[tuple[str, str], set[tuple[Any, ...]]] = {}
     for rec in records:
         key = (normalize_fqdn(absolutize(rec.name, apex)), rec.record_type.upper())
-        index.setdefault(key, set()).update(provider_value_candidates(rec))
+        index.setdefault(key, set()).update(record_keys(rec, apex))
+        if legacy is not None and key[1] == "TXT":
+            index[key].update(rdata_key("TXT", quote_strings(s), apex) for s in legacy(rec.value))
     return index
 
 
-def value_is_managed(live_value: str, candidates: set[str]) -> bool:
-    """True when a provider-side rrset value matches a managed spelling."""
-    return live_value in candidates or live_value.rstrip(".") in candidates
+_NAME_VALUED_TYPES = frozenset({"ALIAS", "CNAME", "DNAME", "MX", "NS", "PTR", "SRV"})
+
+
+def _absolute_owner(name: str, apex: str) -> str:
+    """The FQDN of a record name that is relative to ``apex`` (or already under it)."""
+    label = (name or "").strip().lower().rstrip(".")
+    bare = apex.rstrip(".")
+    if label in ("", "@") or label == bare:
+        return apex
+    return label + "." if label.endswith("." + bare) else f"{label}.{apex}"
+
+
+def _comparable_values(record: RecordData, apex: str) -> set[str]:
+    """Spellings of one record's value under which two records are the same
+    one, whichever of the DB and the provider it came from."""
+    rtype = record.record_type.upper()
+    value = record.value.strip()
+    if rtype == "TXT":
+        # The joined text too: a provider read that joins the strings (Hetzner,
+        # Azure before #7076) still names the same record.
+        return {quote_txt(record.value), "joined " + b"".join(txt_strings(record.value)).hex()}
+    if rtype == "CAA":
+        return {caa_key(value)}
+    if rtype in ("A", "AAAA"):
+        try:
+            return {ipaddress.ip_address(value).compressed}
+        except ValueError:
+            return {value}
+    if rtype not in _NAME_VALUED_TYPES:
+        return {" ".join(value.split()).lower()}
+    numbers: tuple[int | None, ...] = (record.priority, record.weight, record.port)
+    target = value
+    if rtype in ("MX", "SRV") and record.priority is None:
+        # A provider that keeps the whole rdata in one string (Hetzner).
+        target, *split = split_structured_rdata(rtype, value)
+        numbers = tuple(split)
+    prefix = ""
+    if rtype == "MX":
+        prefix = f"{10 if numbers[0] is None else numbers[0]} "
+    elif rtype == "SRV":
+        prefix = "".join(f"{n or 0} " for n in numbers)
+    target = apex if target == "@" else target.lower()
+    out = {prefix + target.rstrip(".")}
+    if not target.endswith("."):
+        out.add(prefix + f"{target}.{apex}".rstrip("."))
+    return out
+
+
+def records_in_zone(records: Iterable[RecordData], apex: str) -> list[RecordData]:
+    """``records`` without what the provider itself puts in every zone."""
+    apex = normalize_fqdn(apex)
+    return [
+        r
+        for r in records
+        if r.record_type.upper() != "SOA"
+        and not (r.record_type.upper() == "NS" and _absolute_owner(r.name, apex) == apex)
+    ]
+
+
+def unmanaged_records(
+    live: Iterable[RecordData],
+    apex: str,
+    managed: Iterable[RecordData],
+    legacy: Callable[[str], list[list[bytes]]] | None = None,
+) -> list[str]:
+    """``"name TYPE"`` of every record at the provider that SpatiumDDI does not
+    have (#7080). ``live`` are the zone's records as the driver reads them."""
+    apex = normalize_fqdn(apex)
+    ours: dict[tuple[str, str], set[str]] = {}
+    for rec in managed:
+        key = (_absolute_owner(rec.name, apex), rec.record_type.upper())
+        ours.setdefault(key, set()).update(_comparable_values(rec, apex))
+        if legacy is not None and key[1] == "TXT":
+            ours[key].update(quote_strings(s) for s in legacy(rec.value))
+    foreign: set[str] = set()
+    for rec in records_in_zone(live, apex):
+        key = (_absolute_owner(rec.name, apex), rec.record_type.upper())
+        if not _comparable_values(rec, apex) & ours.get(key, set()):
+            foreign.add(f"{key[0]} {key[1]}")
+    return sorted(foreign)
 
 
 @dataclass(frozen=True)
@@ -150,6 +275,7 @@ class CloudDNSZone:
     is_reverse: bool = False
     dnssec_enabled: bool = False
     record_count: int | None = None
+    private: bool = False
 
 
 @dataclass(frozen=True)
@@ -171,7 +297,7 @@ def normalize_fqdn(name: str) -> str:
     return n
 
 
-def compose_structured_rdata(record: RecordData) -> str:
+def compose_structured_rdata(record: RecordData, txt_base: int = 10) -> str:
     """Compose the provider rdata string for one record from the split form.
 
     The record API stores MX / SRV split: ``value`` is the bare target and
@@ -179,10 +305,13 @@ def compose_structured_rdata(record: RecordData) -> str:
     whose rdata is a single string (Route 53, Google Cloud DNS) need the
     composed wire form — ``"<pref> <target>"`` for MX,
     ``"<priority> <weight> <port> <target>"`` for SRV. Defaults mirror the
-    agent renderers: MX preference 10, SRV fields 0. Every other type's
-    rdata is the value verbatim.
+    agent renderers: MX preference 10, SRV fields 0. A TXT value is quoted and
+    cut into strings of at most 255 bytes (#7076), escapes in ``txt_base``.
+    Every other type's rdata is the value verbatim.
     """
     rtype = record.record_type.upper()
+    if rtype == "TXT":
+        return render_txt_rdata(txt_strings(record.value), txt_base)
     if rtype == "MX":
         pref = record.priority if record.priority is not None else 10
         return f"{pref} {record.value}"
@@ -223,6 +352,111 @@ def split_structured_rdata(
     return raw, None, None, None
 
 
+# Types whose value is a host name: the same with or without the root dot, in
+# any case.
+_HOST_TYPES = frozenset({"CNAME", "NS", "MX", "PTR", "DNAME"})
+# Types whose priority is part of the record's identity (two MX with the same
+# exchange and different preferences are two records).
+_PRIORITY_TYPES = frozenset({"MX", "SRV", "URI"})
+
+# Types whose value is this many numbers and then hex digits, which a provider
+# may keep in the other case or in groups.
+_HEX_TYPES = {"DS": 3, "CDS": 3, "SSHFP": 2, "TLSA": 3, "SMIMEA": 3}
+
+
+def host_key(value: str, zone_fqdn: str) -> str:
+    text = (value or "").strip().lower()
+    if text == "@":
+        text = normalize_fqdn(zone_fqdn)
+    return text.rstrip(".")
+
+
+def _caa_value_key(value: str) -> str:
+    parsed = parse_caa(value)
+    if parsed is None:
+        return caa_key(value)
+    flags, tag, raw = parsed
+    tag = tag.lower()
+    if tag in ("issue", "issuewild"):
+        # The value starts with the CA's domain name, which DigitalOcean wants
+        # with a root dot and gives back without one.
+        domain, sep, rest = raw.partition(b";")
+        raw = domain.strip().lower().rstrip(b".") + sep + rest
+    return caa_text(flags, tag, raw)
+
+
+def value_key(record: RecordData, zone_fqdn: str) -> tuple[Any, ...]:
+    """The form in which two spellings of one value compare equal, for every
+    hosted driver's create, update and delete (#7328). The priority is
+    compared separately (:func:`value_priority`)."""
+    rtype = record.record_type.upper()
+    value = record.value or ""
+    if rtype == "TXT":
+        # The character-strings, so quoted and unquoted text are one value.
+        return tuple(txt_strings(value))
+    if rtype == "CAA":
+        return (_caa_value_key(value),)
+    if rtype in ("A", "AAAA"):
+        try:
+            return (ipaddress.ip_address(value.strip()).compressed,)
+        except ValueError:
+            # An alias target under an address type (Route 53).
+            return (host_key(value, zone_fqdn),)
+    if rtype == "SRV":
+        return (record.weight or 0, record.port or 0, host_key(value, zone_fqdn))
+    if rtype in _HOST_TYPES:
+        return (host_key(value, zone_fqdn),)
+    if rtype in _HEX_TYPES:
+        fields = value.split()
+        numbers = _HEX_TYPES[rtype]
+        return (*fields[:numbers], "".join(fields[numbers:]).lower())
+    return (value.strip(),)
+
+
+def value_priority(record: RecordData) -> int | None:
+    rtype = record.record_type.upper()
+    if rtype == "SRV":
+        return record.priority or 0
+    return record.priority if rtype in _PRIORITY_TYPES else None
+
+
+def rdata_key(rtype: str, rdata: str, zone_fqdn: str, txt_base: int = 10) -> tuple[Any, ...]:
+    """:func:`value_key` and priority of one rdata string, for the providers
+    that keep the whole rdata in one (Route 53, Google, Hetzner). TXT escapes
+    are read in ``txt_base``."""
+    rtype = rtype.upper()
+    priority = weight = port = None
+    if rtype == "TXT":
+        value = quote_strings(parse_txt_rdata(rdata, txt_base))
+    else:
+        value, priority, weight, port = split_structured_rdata(rtype, rdata)
+    record = RecordData(
+        name="@",
+        record_type=rtype,
+        value=value,
+        ttl=None,
+        priority=priority,
+        weight=weight,
+        port=port,
+    )
+    return (value_key(record, zone_fqdn), value_priority(record))
+
+
+def record_key(record: RecordData, zone_fqdn: str) -> tuple[Any, ...]:
+    """:func:`rdata_key` of one of our records, defaults filled in as the
+    write sends them."""
+    return rdata_key(record.record_type, compose_structured_rdata(record), zone_fqdn)
+
+
+def record_keys(record: RecordData, zone_fqdn: str) -> set[tuple[Any, ...]]:
+    """Every key a provider may hold one DB record's value under."""
+    keys = {record_key(record, zone_fqdn)}
+    if record.priority is None and record.record_type.upper() in ("MX", "SRV"):
+        # A row whose numbers are still inside its value.
+        keys.add(rdata_key(record.record_type, record.value, zone_fqdn))
+    return keys
+
+
 class CloudDNSDriverBase(DNSDriver):
     """Agentless base for cloud-hosted authoritative DNS providers."""
 
@@ -257,6 +491,17 @@ class CloudDNSDriverBase(DNSDriver):
         # informational. Accept anything so upstream validators don't block.
         return (True, [])
 
+    #: Whether ``CloudDNSZone.zone_id`` is an id of the provider's own, not the
+    #: zone's name again.
+    zone_id_is_opaque: bool = False
+
+    async def zone_copy_ids(self, server: Any, zone_name: str) -> frozenset[str] | None:
+        if not self.zone_id_is_opaque:
+            return None
+        apex = normalize_fqdn(zone_name)
+        zones = await self._list_zones(server, self._load_credentials(server))
+        return frozenset(z.zone_id for z in zones if z.name == apex and z.zone_id)
+
     def _account_identity(self, creds: dict[str, Any]) -> str | None:
         """The provider account these credentials reach; None when unknown."""
         return None
@@ -267,6 +512,120 @@ class CloudDNSDriverBase(DNSDriver):
         except Exception:  # noqa: BLE001 — unknown identity, caller fails safe
             return None
         return f"{self.name}:{account}" if account else None
+
+    def unnamed_destination(self, server: Any) -> str | None:
+        """The credentials themselves: another token may be another account."""
+        try:
+            creds = self._load_credentials(server)
+        except CloudDNSError:
+            return None
+        # Only ever compared; a key-derivation function as the input is secret.
+        return hashlib.scrypt(
+            json.dumps(creds, sort_keys=True, default=str).encode(),
+            salt=b"spatiumddi-zone-delete",
+            n=2**14,
+            r=8,
+            p=1,
+            dklen=16,
+        ).hex()
+
+    # ── TXT (#7076) ─────────────────────────────────────────────────────
+    #: The base of a ``\\nnn`` escape in the provider's TXT rdata.
+    txt_escape_base: int = 10
+    #: True where an older release read a TXT of several strings as one: Azure
+    #: before #7076, Hetzner before #7307.
+    joined_txt_on_read: bool = False
+
+    def legacy_txt_strings(self, value: str) -> list[list[bytes]]:
+        """The strings a release before #7076 left at the provider for a
+        stored TXT ``value``. Empty when it could not write one wrong."""
+        return []
+
+    def _as_held(
+        self,
+        changed: RecordData,
+        members: list[RecordData],
+        held: list[list[bytes]],
+        *,
+        deleting: bool,
+    ) -> list[RecordData]:
+        """``members`` for a write of the whole set, where a joined value stored
+        by an older release goes in the strings the provider holds (``held``),
+        so the write neither recuts it nor adds a second copy (#7307). The
+        record being written keeps its own strings, and one being deleted does
+        not come back."""
+        if changed.record_type.upper() != "TXT":
+            return members
+        mine = txt_strings(changed.value)
+        by_text = {b"".join(s): s for s in held if not (deleting and s == mine)}
+        out: list[RecordData] = []
+        for member in members:
+            strings = txt_strings(member.value)
+            other = by_text.get(b"".join(strings))
+            if (
+                other is not None
+                and strings not in held
+                and joined_form(strings)
+                and (deleting or strings != mine)
+            ):
+                member = replace(member, value=quote_strings(other))
+            out.append(member)
+        return out
+
+    def _live_key(self, rtype: str, rdata: str, zone_fqdn: str) -> tuple[Any, ...]:
+        """A live rdata in the form :func:`record_key` gives ours (#7328)."""
+        return rdata_key(rtype, rdata, zone_fqdn, self.txt_escape_base)
+
+    def _legacy_live_keys(
+        self, record: RecordData, members: Iterable[RecordData], zone_fqdn: str
+    ) -> set[tuple[Any, ...]]:
+        """:meth:`_legacy_keys` as keys (``quote_strings`` escapes in decimal)."""
+        return {
+            rdata_key(record.record_type, v, zone_fqdn) for v in self._legacy_keys(record, members)
+        }
+
+    def _doomed(
+        self, record: RecordData, members: list[RecordData], zone_fqdn: str
+    ) -> Callable[[str], bool]:
+        """Which live rdata a delete of ``record`` takes out: its value in any
+        spelling, or as an older release wrote it, unless a record that stays
+        (``members``) is that value too."""
+        rtype = record.record_type.upper()
+        keys = {record_key(record, zone_fqdn)}
+        keys |= self._legacy_live_keys(record, members, zone_fqdn)
+        spared = {record_key(m, zone_fqdn) for m in members}
+        return lambda rdata: (k := self._live_key(rtype, rdata, zone_fqdn)) in keys - spared
+
+    def _distinct_rdata(self, rtype: str, values: list[str], zone_fqdn: str) -> list[str]:
+        """``values`` with one spelling of each: a provider refuses a set that
+        holds a value twice."""
+        out: dict[tuple[Any, ...], str] = {}
+        for value in values:
+            out.setdefault(self._live_key(rtype, value, zone_fqdn), value)
+        return list(out.values())
+
+    def _legacy_keys(self, record: RecordData, members: Iterable[RecordData]) -> set[str]:
+        """Live values that are ``record`` as an older release wrote it, and
+        are not another record at the name (``members``) spelled that way."""
+        if record.record_type.upper() != "TXT":
+            return set()
+        old = {quote_strings(s) for s in self.legacy_txt_strings(record.value)}
+        return old - {quote_txt(m.value) for m in (record, *members)}
+
+    # ── What the provider holds and SpatiumDDI does not write ───────────
+    async def delete_refusals(
+        self, server: Any, zone_name: str, records: list[RecordData]
+    ) -> list[str | None]:
+        """Why each record cannot be deleted at the provider, or None (#7082).
+
+        Asked before a record leaves SpatiumDDI, so a refused one stays listed.
+        A provider with nothing it refuses to delete answers without a call.
+        """
+        return [None] * len(records)
+
+    def stored_record_name(self, name: str) -> str:
+        """A stored record name in the form the provider's reads return it."""
+        return name
 
     # ── Credential handling ─────────────────────────────────────────────
     def _load_credentials(self, server: Any) -> dict[str, Any]:
@@ -352,6 +711,20 @@ class CloudDNSDriverBase(DNSDriver):
         """
         if op not in {"create", "delete"}:
             raise ValueError(f"{self.name}.apply_zone_change: unsupported op {op!r}")
+        # #7086 — the API refuses this with a 422; refused here too for the
+        # paths that do not come through it (Sync with Servers, a zone owed
+        # from an older release). Only the create: a zone stored that way can
+        # still be deleted. Technitium's API driver has its own refusal (#1784).
+        zone_type = getattr(zone, "zone_type", None)
+        if (
+            self.name != "technitium_api"
+            and op == "create"
+            and zone_type not in (None, "", "primary")
+        ):
+            raise ValueError(
+                f"a {zone_type} zone cannot be made at a hosted DNS provider: SpatiumDDI "
+                "creates only primary zones there. Use a BIND9 group for it."
+            )
         creds = self._load_credentials(server)
         extra: dict[str, Any] = (
             {"adopt_existing": True} if adopt_existing and self.honours_adopt_existing else {}
@@ -371,6 +744,79 @@ class CloudDNSDriverBase(DNSDriver):
             changed=changed,
         )
         return changed
+
+    # ── A zone that is there already (#7080) ────────────────────────────
+    async def _live_records(
+        self, server: Any, creds: dict[str, Any], zone_name: str
+    ) -> list[RecordData]:
+        """Every record the provider holds in the zone, for the two checks
+        below. A driver whose record read leaves some out overrides this."""
+        return await self._list_zone_records(server, creds, zone_name)
+
+    def _take_existing_zone(
+        self, server: Any, zone_name: str, live: list[RecordData], adopt_existing: bool
+    ) -> bool:
+        """What a zone create does with a zone of that name that is there
+        already: ``False`` (nothing changed, take it as it is) when it holds no
+        records, or is SpatiumDDI's own reached through another server
+        (``adopt_existing``); otherwise refused, so that a later delete here
+        cannot take somebody's live zone with it."""
+        if records_in_zone(live, zone_name) and not adopt_existing:
+            raise CloudDNSConflictError(
+                f"{self.name}: a zone named {zone_name!r} already exists at the provider "
+                "and holds records; SpatiumDDI will not adopt a zone it did not create. "
+                "Use 'Import existing zones' (POST /api/v1/dns/import/cloud/preview, "
+                "then POST /api/v1/dns/import/cloud/commit) to bring it under "
+                "management, or delete it at the provider and retry."
+            )
+        logger.info(
+            "cloud_dns.zone_create_already_exists",
+            driver=self.name,
+            server=str(getattr(server, "id", "")),
+            zone=zone_name,
+        )
+        return False
+
+    async def existing_zone_refusal(self, server: Any, zone_name: str) -> str | None:
+        """Why a zone create would refuse the zone the provider lists under this
+        name, or None where it would take it. Only reads (#7266)."""
+        creds = self._load_credentials(server)
+        live = await self._live_records(server, creds, zone_name)
+        try:
+            self._take_existing_zone(server, zone_name, live, False)
+        except CloudDNSConflictError as exc:
+            return str(exc)
+        return None
+
+    #: Added to a zone delete that fails after SpatiumDDI's records were
+    #: taken out to make way for it (#7306).
+    records_gone_note = (
+        "SpatiumDDI's records had already been removed from the zone there. To "
+        "publish them again, restore the zone from the Trash if it is in it, then "
+        "use Sync with Servers."
+    )
+
+    # Route 53 and Google, which do not delete a zone that holds records, ask
+    # this too, before they empty it (#7306).
+    def _refuse_unmanaged_delete(
+        self,
+        zone_name: str,
+        live: list[RecordData],
+        managed_records: list[RecordData] | None,
+    ) -> list[RecordData]:
+        """Refuse a zone delete that would destroy records SpatiumDDI does not
+        have. These providers delete a zone with everything in it."""
+        foreign = unmanaged_records(live, zone_name, managed_records or [], self.legacy_txt_strings)
+        if foreign:
+            shown = ", ".join(foreign[:5]) + (
+                f" and {len(foreign) - 5} more" if len(foreign) > 5 else ""
+            )
+            raise CloudDNSError(
+                f"{self.name}: zone {zone_name!r} still contains records SpatiumDDI does "
+                f"not manage ({shown}), so it was left in place. Remove those records at "
+                "the provider (or import them), then retry."
+            )
+        return records_in_zone(live, zone_name)
 
     # ── Zone / record reads (import + drift sync) ───────────────────────
     async def pull_zones_from_server(self, server: Any) -> list[dict[str, Any]]:
@@ -394,9 +840,17 @@ class CloudDNSDriverBase(DNSDriver):
                 "dnssec_enabled": z.dnssec_enabled,
                 "zone_id": z.zone_id,
                 "record_count": z.record_count,
+                **({"private": True} if z.private else {}),
             }
             for z in zones
         ]
+
+    async def zone_signed(self, server: Any, zone: dict[str, Any]) -> bool | None:
+        """Whether the provider signs ``zone`` (a ``pull_zones_from_server``
+        entry), for the import preview (#6670). None, or raising, means it
+        could not be told. The zone list answers it unless a provider
+        overrides this with its own read."""
+        return bool(zone.get("dnssec_enabled"))
 
     async def pull_zone_records(
         self,
@@ -428,6 +882,17 @@ class CloudDNSDriverBase(DNSDriver):
             count=len(records),
         )
         return records
+
+    async def pull_zone_for_import(
+        self, server: Any, zone_name: str
+    ) -> tuple[list[RecordData], list[tuple[str, str]]]:
+        """``pull_zone_records``, plus ``(name, type)`` of every record set that
+        cannot be imported, so the import can name it (#7577)."""
+        return await self.pull_zone_records(server, zone_name), []
+
+    async def zones_left_out(self, server: Any) -> list[str]:  # noqa: ARG002
+        """Zones the account has that ``pull_zones_from_server`` does not list."""
+        return []
 
     async def probe(self, server: Any) -> CloudDNSProbe:
         """Cheap credential check for the Add-DNS-server test button.
@@ -508,9 +973,18 @@ __all__ = [
     "CloudDNSProbe",
     "CloudDNSZone",
     "compose_structured_rdata",
+    "joined_form",
+    "records_in_zone",
+    "unmanaged_records",
     "managed_value_index",
     "normalize_fqdn",
-    "provider_value_candidates",
+    "parse_txt_rdata",
+    "rdata_key",
+    "record_key",
+    "record_keys",
+    "render_txt_rdata",
     "split_structured_rdata",
-    "value_is_managed",
+    "value_key",
+    "value_priority",
+    "host_key",
 ]

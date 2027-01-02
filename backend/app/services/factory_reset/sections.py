@@ -75,6 +75,7 @@ class FactorySection:
 AUTH_RBAC_TABLES: tuple[str, ...] = (
     "user_session",
     "api_token",
+    "agent_psk_overlap",
     "auth_group_mapping",
     "auth_provider",
     "group_role",
@@ -176,6 +177,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dns_blocklist_exception",
             "dns_blocklist_entry",
             "dns_blocklist",
+            "dns_blocklist_revision",
             "dns_view",
             "dns_acl_entry",
             "dns_acl",
@@ -242,6 +244,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dhcp_discover_rate",
             "dhcp_config_op",
             "dhcp_fingerprint",
+            "dhcp_windows_write_mark",
         ),
         cascade_dependents=(
             "dhcp_agent_bundle",

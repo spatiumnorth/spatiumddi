@@ -38,6 +38,8 @@ import {
   type SubnetResizeCommitResponse,
   type SubnetResizePreviewResponse,
 } from "@/lib/api";
+import { type PreviewRequest, usePreviewResult } from "@/lib/previewResult";
+import { WarningNotes } from "@/components/ui/warning-notes";
 import { FormError } from "@/components/ui/form-error";
 
 // ── Shared UI bits ────────────────────────────────────────────────────────
@@ -82,10 +84,17 @@ function WarningList({ warnings }: { warnings: string[] }) {
   );
 }
 
+// #7397 — Split makes nothing smaller than a /30 (IPv6: /126).
+function splitCanMake(cidr: string): boolean {
+  return Number(cidr.split("/")[1]) <= (cidr.includes(":") ? 126 : 30);
+}
+
 export function BigYellowBanner({
+  oldCidr,
   newCidr,
   kind,
 }: {
+  oldCidr: string;
   newCidr: string;
   kind: "subnet" | "block";
 }) {
@@ -119,8 +128,22 @@ export function BigYellowBanner({
             </li>
             <li>
               Resize is grow-only, so this cannot be undone by resizing back to
-              the original CIDR. To return to a smaller size, delete the {kind}{" "}
-              and recreate it at the smaller size.
+              the original CIDR.{" "}
+              {isBlock ? (
+                <>
+                  A block cannot be split, and deleting it takes every block and
+                  subnet in it, with their addresses, DNS records and DHCP
+                  reservations.
+                </>
+              ) : (
+                <>
+                  {splitCanMake(oldCidr)
+                    ? "To get a smaller subnet again, use Tools → Split… and delete the parts you do not need."
+                    : `Split cannot make a subnet as small as ${oldCidr}.`}{" "}
+                  Deleting the whole subnet takes its addresses, DNS records and
+                  DHCP reservations with it.
+                </>
+              )}
             </li>
           </ul>
         </div>
@@ -223,42 +246,47 @@ export function ResizeSubnetModal({
   const [newCidr, setNewCidr] = useState("");
   const [moveGateway, setMoveGateway] = useState(false);
   const [replaceDefaults, setReplaceDefaults] = useState(true);
-  const [preview, setPreview] = useState<SubnetResizePreviewResponse | null>(
-    null,
-  );
   const [error, setError] = useState<string | null>(null);
   const [confirmText, setConfirmText] = useState("");
   const [committed, setCommitted] = useState<SubnetResizeCommitResponse | null>(
     null,
   );
 
+  // #6913 — the preview lasts only while the CIDR and the gateway box stay as they were.
+  const settings = {
+    new_cidr: newCidr.trim(),
+    // Forward so the server can surface a conflict when the CIDR has no
+    // usable host range (/31/32/127/128) — preview must reflect the same
+    // ask commit will receive.
+    move_gateway_to_first_usable: moveGateway,
+  };
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    SubnetResizePreviewResponse
+  >(settings);
+
   const previewMut = useMutation({
-    mutationFn: () =>
-      ipamApi.resizeSubnetPreview(subnet.id, {
-        new_cidr: newCidr.trim(),
-        // Forward so the server can surface a conflict when the CIDR has
-        // no usable host range (/31/32/127/128) — preview must reflect the
-        // same ask commit will receive.
-        move_gateway_to_first_usable: moveGateway,
-      }),
-    onSuccess: (data) => {
-      setPreview(data);
+    mutationFn: (
+      req: PreviewRequest<typeof settings, SubnetResizePreviewResponse>,
+    ) => ipamApi.resizeSubnetPreview(subnet.id, req.settings),
+    onSuccess: (data, req) => {
+      if (!req.accept(data)) return;
       setError(null);
       setConfirmText("");
     },
-    onError: (err) => {
-      setPreview(null);
-      setError(formatApiError(err, "Preview failed"));
+    onError: (err, req) => {
+      if (req.current()) setError(formatApiError(err, "Preview failed"));
     },
   });
 
   const commitMut = useMutation({
-    mutationFn: () =>
-      ipamApi.resizeSubnetCommit(subnet.id, {
-        new_cidr: newCidr.trim(),
-        move_gateway_to_first_usable: moveGateway,
+    mutationFn: () => {
+      if (!preview) throw new Error("Preview first");
+      return ipamApi.resizeSubnetCommit(subnet.id, {
+        ...preview.settings,
         replace_default_placeholders: replaceDefaults,
-      }),
+      });
+    },
     onSuccess: (data) => {
       setCommitted(data);
       qc.invalidateQueries({ queryKey: ["subnets"] });
@@ -283,9 +311,9 @@ export function ResizeSubnetModal({
     return /\//.test(v) && v !== subnet.network;
   }, [newCidr, subnet.network]);
 
-  const hasConflicts = (preview?.conflicts?.length ?? 0) > 0;
+  const hasConflicts = (preview?.value.conflicts?.length ?? 0) > 0;
   const confirmMatches =
-    preview && confirmText.trim() === preview.new_cidr.trim();
+    preview && confirmText.trim() === preview.value.new_cidr.trim();
   const canCommit =
     preview !== null &&
     !hasConflicts &&
@@ -320,6 +348,7 @@ export function ResizeSubnetModal({
             ))}
           </ul>
         </div>
+        <WarningNotes notes={committed.subnet.warnings} className="mt-3" />
       </ModalShell>
     );
   }
@@ -338,7 +367,7 @@ export function ResizeSubnetModal({
           </button>
           <button
             disabled={!canPreview || previewMut.isPending}
-            onClick={() => previewMut.mutate()}
+            onClick={() => previewMut.mutate(beginPreview())}
             className="rounded border bg-muted px-3 py-1.5 text-xs font-medium hover:bg-accent disabled:opacity-50"
           >
             {previewMut.isPending ? "Working…" : "Preview"}
@@ -381,7 +410,6 @@ export function ResizeSubnetModal({
             value={newCidr}
             onChange={(e) => {
               setNewCidr(e.target.value);
-              setPreview(null);
               setConfirmText("");
             }}
             placeholder="e.g. 192.168.0.0/23"
@@ -402,7 +430,6 @@ export function ResizeSubnetModal({
               // Preview encodes the gateway-move ask (for the
               // "impossible on /31/32" conflict), so any change
               // invalidates it.
-              setPreview(null);
               setConfirmText("");
             }}
           />
@@ -439,9 +466,13 @@ export function ResizeSubnetModal({
 
       {preview && (
         <div className="space-y-3">
-          <ConflictList conflicts={preview.conflicts} />
+          <ConflictList conflicts={preview.value.conflicts} />
           {!hasConflicts && (
-            <BigYellowBanner newCidr={preview.new_cidr} kind="subnet" />
+            <BigYellowBanner
+              oldCidr={subnet.network}
+              newCidr={preview.value.new_cidr}
+              kind="subnet"
+            />
           )}
 
           <div className="rounded border bg-muted/30 p-3 text-xs space-y-2">
@@ -449,32 +480,32 @@ export function ResizeSubnetModal({
             <div className="grid grid-cols-2 gap-1.5">
               <RangeRow
                 label="Network"
-                before={preview.old_network_ip}
-                after={preview.new_network_ip}
+                before={preview.value.old_network_ip}
+                after={preview.value.new_network_ip}
               />
               <RangeRow
                 label="Broadcast"
-                before={preview.old_broadcast_ip ?? "—"}
-                after={preview.new_broadcast_ip ?? "—"}
+                before={preview.value.old_broadcast_ip ?? "—"}
+                after={preview.value.new_broadcast_ip ?? "—"}
               />
               <RangeRow
                 label="Total usable IPs"
                 before={formatCount(
-                  preview.total_ips_before_exact,
-                  preview.total_ips_before,
+                  preview.value.total_ips_before_exact,
+                  preview.value.total_ips_before,
                 )}
                 after={formatCount(
-                  preview.total_ips_after_exact,
-                  preview.total_ips_after,
+                  preview.value.total_ips_after_exact,
+                  preview.value.total_ips_after,
                 )}
               />
               <RangeRow
                 label="Gateway (current)"
-                before={preview.gateway_current ?? "—"}
+                before={preview.value.gateway_current ?? "—"}
                 after={
                   moveGateway
-                    ? (preview.gateway_suggested_new_first_usable ?? "—")
-                    : (preview.gateway_current ?? "—")
+                    ? (preview.value.gateway_suggested_new_first_usable ?? "—")
+                    : (preview.value.gateway_current ?? "—")
                 }
               />
             </div>
@@ -483,67 +514,69 @@ export function ResizeSubnetModal({
                 <span className="text-muted-foreground">
                   IP rows in subnet:
                 </span>{" "}
-                {preview.affected_ip_addresses_total}
+                {preview.value.affected_ip_addresses_total}
               </div>
               <div>
                 <span className="text-muted-foreground">DHCP scopes:</span>{" "}
-                {preview.affected_dhcp_scopes}
-                {preview.affected_dhcp_scopes > 0
-                  ? ` (${countNoun(preview.affected_dhcp_pools, "pool")}, ${countNoun(preview.affected_dhcp_static_assignments, "static")})`
+                {preview.value.affected_dhcp_scopes}
+                {preview.value.affected_dhcp_scopes > 0
+                  ? ` (${countNoun(preview.value.affected_dhcp_pools, "pool")}, ${countNoun(preview.value.affected_dhcp_static_assignments, "static")})`
                   : ""}
               </div>
               <div>
                 <span className="text-muted-foreground">
                   Active DHCP leases:
                 </span>{" "}
-                {preview.affected_active_leases}
+                {preview.value.affected_active_leases}
               </div>
               <div>
                 <span className="text-muted-foreground">
                   Auto-generated DNS records:
                 </span>{" "}
-                {preview.affected_dns_records_auto}
+                {preview.value.affected_dns_records_auto}
               </div>
-              {(preview.reverse_zones_existing.length > 0 ||
-                preview.reverse_zones_will_be_created.length > 0) && (
+              {(preview.value.reverse_zones_existing.length > 0 ||
+                preview.value.reverse_zones_will_be_created.length > 0) && (
                 <div>
                   <span className="text-muted-foreground">Reverse zones:</span>{" "}
-                  {preview.reverse_zones_existing.length > 0 && (
+                  {preview.value.reverse_zones_existing.length > 0 && (
                     <span className="font-mono text-[10px]">
                       existing{" "}
-                      {summarizeZoneNames(preview.reverse_zones_existing)}
+                      {summarizeZoneNames(preview.value.reverse_zones_existing)}
                     </span>
                   )}
-                  {preview.reverse_zones_will_be_created.length > 0 && (
+                  {preview.value.reverse_zones_will_be_created.length > 0 && (
                     <span className="font-mono text-[10px]">
                       {" "}
                       + create{" "}
                       {summarizeZoneNames(
-                        preview.reverse_zones_will_be_created,
+                        preview.value.reverse_zones_will_be_created,
                       )}
                     </span>
                   )}
                 </div>
               )}
-              {(preview.placeholders_default_named.length > 0 ||
-                preview.placeholders_renamed.length > 0) && (
+              {(preview.value.placeholders_default_named.length > 0 ||
+                preview.value.placeholders_renamed.length > 0) && (
                 <div>
                   <span className="text-muted-foreground">Placeholders:</span>{" "}
-                  {preview.placeholders_default_named.length} default-named
+                  {preview.value.placeholders_default_named.length}{" "}
+                  default-named
                   {replaceDefaults
                     ? " (will be replaced)"
-                    : " (will stay)"}, {preview.placeholders_renamed.length}{" "}
-                  renamed (preserved)
+                    : " (will stay)"},{" "}
+                  {preview.value.placeholders_renamed.length} renamed
+                  (preserved)
                 </div>
               )}
             </div>
           </div>
 
-          <WarningList warnings={preview.warnings} />
+          <WarningList warnings={preview.value.warnings} />
 
           {!hasConflicts && (
             <TypeToConfirm
-              expected={preview.new_cidr}
+              expected={preview.value.new_cidr}
               value={confirmText}
               onChange={setConfirmText}
             />
@@ -593,32 +626,38 @@ export function ResizeBlockModal({
 }) {
   const qc = useQueryClient();
   const [newCidr, setNewCidr] = useState("");
-  const [preview, setPreview] = useState<BlockResizePreviewResponse | null>(
-    null,
-  );
   const [error, setError] = useState<string | null>(null);
   const [confirmText, setConfirmText] = useState("");
   const [committed, setCommitted] = useState<BlockResizeCommitResponse | null>(
     null,
   );
 
+  // #6913 — the preview lasts only while the CIDR stays as it was.
+  const settings = { new_cidr: newCidr.trim() };
+  const [preview, beginPreview] = usePreviewResult<
+    typeof settings,
+    BlockResizePreviewResponse
+  >(settings);
+
   const previewMut = useMutation({
-    mutationFn: () =>
-      ipamApi.resizeBlockPreview(block.id, { new_cidr: newCidr.trim() }),
-    onSuccess: (data) => {
-      setPreview(data);
+    mutationFn: (
+      req: PreviewRequest<typeof settings, BlockResizePreviewResponse>,
+    ) => ipamApi.resizeBlockPreview(block.id, req.settings),
+    onSuccess: (data, req) => {
+      if (!req.accept(data)) return;
       setError(null);
       setConfirmText("");
     },
-    onError: (err) => {
-      setPreview(null);
-      setError(formatApiError(err, "Preview failed"));
+    onError: (err, req) => {
+      if (req.current()) setError(formatApiError(err, "Preview failed"));
     },
   });
 
   const commitMut = useMutation({
-    mutationFn: () =>
-      ipamApi.resizeBlockCommit(block.id, { new_cidr: newCidr.trim() }),
+    mutationFn: () => {
+      if (!preview) throw new Error("Preview first");
+      return ipamApi.resizeBlockCommit(block.id, preview.settings);
+    },
     onSuccess: (data) => {
       setCommitted(data);
       qc.invalidateQueries({ queryKey: ["blocks"] });
@@ -641,9 +680,9 @@ export function ResizeBlockModal({
     return /\//.test(v) && v !== block.network;
   }, [newCidr, block.network]);
 
-  const hasConflicts = (preview?.conflicts?.length ?? 0) > 0;
+  const hasConflicts = (preview?.value.conflicts?.length ?? 0) > 0;
   const confirmMatches =
-    preview && confirmText.trim() === preview.new_cidr.trim();
+    preview && confirmText.trim() === preview.value.new_cidr.trim();
   const canCommit =
     preview !== null &&
     !hasConflicts &&
@@ -696,7 +735,7 @@ export function ResizeBlockModal({
           </button>
           <button
             disabled={!canPreview || previewMut.isPending}
-            onClick={() => previewMut.mutate()}
+            onClick={() => previewMut.mutate(beginPreview())}
             className="rounded border bg-muted px-3 py-1.5 text-xs font-medium hover:bg-accent disabled:opacity-50"
           >
             {previewMut.isPending ? "Working…" : "Preview"}
@@ -739,7 +778,6 @@ export function ResizeBlockModal({
             value={newCidr}
             onChange={(e) => {
               setNewCidr(e.target.value);
-              setPreview(null);
               setConfirmText("");
             }}
             placeholder="e.g. 10.0.0.0/8"
@@ -759,9 +797,13 @@ export function ResizeBlockModal({
 
       {preview && (
         <div className="space-y-3">
-          <ConflictList conflicts={preview.conflicts} />
+          <ConflictList conflicts={preview.value.conflicts} />
           {!hasConflicts && (
-            <BigYellowBanner newCidr={preview.new_cidr} kind="block" />
+            <BigYellowBanner
+              oldCidr={block.network}
+              newCidr={preview.value.new_cidr}
+              kind="block"
+            />
           )}
 
           <div className="rounded border bg-muted/30 p-3 text-xs space-y-2">
@@ -769,51 +811,51 @@ export function ResizeBlockModal({
             <div className="grid grid-cols-2 gap-1.5">
               <RangeRow
                 label="Network"
-                before={preview.old_network_ip}
-                after={preview.new_network_ip}
+                before={preview.value.old_network_ip}
+                after={preview.value.new_network_ip}
               />
               <RangeRow
                 label="Total addresses"
                 before={formatCount(
-                  preview.total_ips_before_exact,
-                  preview.total_ips_before,
+                  preview.value.total_ips_before_exact,
+                  preview.value.total_ips_before,
                 )}
                 after={formatCount(
-                  preview.total_ips_after_exact,
-                  preview.total_ips_after,
+                  preview.value.total_ips_after_exact,
+                  preview.value.total_ips_after,
                 )}
               />
             </div>
             <div className="pt-2 space-y-0.5">
               <div>
                 <span className="text-muted-foreground">Child blocks:</span>{" "}
-                {preview.child_blocks_count}
+                {preview.value.child_blocks_count}
               </div>
               <div>
                 <span className="text-muted-foreground">Child subnets:</span>{" "}
-                {preview.child_subnets_count}
+                {preview.value.child_subnets_count}
               </div>
               <div>
                 <span className="text-muted-foreground">
                   IP addresses in descendant subnets:
                 </span>{" "}
-                {preview.descendant_ip_addresses_total}
+                {preview.value.descendant_ip_addresses_total}
               </div>
             </div>
-            {(preview.child_blocks.length > 0 ||
-              preview.child_subnets.length > 0) && (
+            {(preview.value.child_blocks.length > 0 ||
+              preview.value.child_subnets.length > 0) && (
               <details className="pt-1">
                 <summary className="cursor-pointer text-muted-foreground">
                   Show descendants
                 </summary>
                 <div className="mt-1 max-h-48 overflow-auto rounded border bg-background p-2 space-y-1 font-mono text-[11px]">
-                  {preview.child_blocks.map((c) => (
+                  {preview.value.child_blocks.map((c) => (
                     <div key={`b-${c.id}`}>
                       <span className="text-violet-600">block</span> {c.network}
                       {c.name ? ` — ${c.name}` : ""}
                     </div>
                   ))}
-                  {preview.child_subnets.map((c) => (
+                  {preview.value.child_subnets.map((c) => (
                     <div key={`s-${c.id}`}>
                       <span className="text-blue-600">subnet</span> {c.network}
                       {c.name ? ` — ${c.name}` : ""}
@@ -824,11 +866,11 @@ export function ResizeBlockModal({
             )}
           </div>
 
-          <WarningList warnings={preview.warnings} />
+          <WarningList warnings={preview.value.warnings} />
 
           {!hasConflicts && (
             <TypeToConfirm
-              expected={preview.new_cidr}
+              expected={preview.value.new_cidr}
               value={confirmText}
               onChange={setConfirmText}
             />

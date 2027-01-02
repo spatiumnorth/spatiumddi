@@ -155,7 +155,12 @@ async def ensure_self_signed_cert() -> None:
             # was added on promote). Operator-uploaded / CSR-signed certs
             # are left untouched — the operator owns those SANs; we just
             # warn that the VIP isn't covered.
+            deferred: list[str] = []
             if active_row.source == CERT_SOURCE_SELF_SIGNED and not covered:
+                deferred = await appliances_a_new_cert_would_lose(db)
+                if deferred:
+                    logger.warning("appliance_cert_regeneration_deferred", appliances=deferred)
+            if active_row.source == CERT_SOURCE_SELF_SIGNED and not covered and not deferred:
                 logger.info(
                     "appliance_self_signed_cert_regenerating",
                     cert_id=str(active_row.id),
@@ -550,6 +555,52 @@ async def sync_active_cert_to_secret() -> dict[str, object]:
         return {"status": "deployed"}
 
 
+# How long a remote appliance that has not yet taken a new CA keeps the
+# certificate from being re-minted, and how recently one must have been heard
+# from to count while the CA key is unreadable.
+_NEW_CA_GRACE = _dt.timedelta(days=7)
+_ALIVE_WITHIN = _dt.timedelta(days=30)
+
+
+async def appliances_a_new_cert_would_lose(db: AsyncSession) -> list[str]:
+    """Remote appliances that could not verify a new certificate (#7255).
+
+    A remote supervisor adopts one only when the appliance CA it holds vouches
+    for it. With the CA key unreadable nothing can; after a regenerate, an
+    appliance that has not heartbeated since still holds the old CA. A SAN
+    that lags behind is a browser warning on a certificate that is self-signed
+    anyway, so the re-mint waits.
+    """
+    from app.models.appliance import (  # noqa: PLC0415
+        APPLIANCE_STATE_APPROVED,
+        Appliance,
+        ApplianceCA,
+    )
+    from app.services.appliance.ca_regenerate import (  # noqa: PLC0415
+        ca_key_readable,
+        is_control_plane_node,
+    )
+
+    ca = await db.get(ApplianceCA, 1)
+    if ca is None:
+        return []
+    now = _dt.datetime.now(_dt.UTC)
+    rows = (
+        await db.execute(
+            select(Appliance).where(
+                Appliance.state == APPLIANCE_STATE_APPROVED,
+                Appliance.last_seen_at > now - _ALIVE_WITHIN,
+            )
+        )
+    ).scalars()
+    remote = [r for r in rows if not is_control_plane_node(r.cluster_role, r.appliance_variant)]
+    if ca_key_readable(ca):
+        if now - ca.created_at > _NEW_CA_GRACE:
+            return []
+        remote = [r for r in remote if r.last_seen_at and r.last_seen_at < ca.created_at]
+    return sorted(r.hostname for r in remote)
+
+
 async def reconcile_cluster_cert_sans() -> dict[str, object]:
     """Grow the self-signed Web UI cert's SANs to cover every settled
     control-plane member (hostname + node IP) plus the control-plane VIP
@@ -637,6 +688,11 @@ async def reconcile_cluster_cert_sans() -> dict[str, object]:
         desired = _desired_sans(hostname, ips, extra_sans)
         if _sans_cover(active_row.sans_json, desired):
             return {"status": "covered", "sans": desired}
+
+        lose = await appliances_a_new_cert_would_lose(db)
+        if lose:
+            logger.warning("appliance_cert_regeneration_deferred", appliances=lose)
+            return {"status": "deferred", "appliances": lose}
 
         logger.info(
             "appliance_cluster_cert_regenerating",

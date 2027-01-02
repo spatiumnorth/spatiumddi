@@ -25,7 +25,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import false, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.auth import User
@@ -42,7 +42,8 @@ from app.models.proxmox import ProxmoxNode
 from app.models.tailscale import TailscaleTenant
 from app.models.unifi import UnifiController
 from app.models.vsphere import VSphereTarget
-from app.services.ai.tools.base import register_tool
+from app.services.ai.tools.base import register_tool, tool_permission_allows
+from app.services.feature_modules import get_enabled_modules
 from app.services.integration_credentials import credential_status
 from app.services.ipam.integration_space_audit import find_cross_space_adoptions, suspect_to_dict
 from app.services.tailscale.client import is_auth_rejected
@@ -748,6 +749,28 @@ def _firewall_owner_match(firewall_id: Any) -> Any:
     )
 
 
+# Vendor -> its owner column, the type its REST router asks for, and its
+# integration module. The two tools below span the three vendors, so their gate
+# takes any one of the types and each vendor's rows are narrowed here.
+_FIREWALL_VENDORS = (
+    (FirewallObject.panos_firewall_id, "panos_firewall", "integrations.paloalto"),
+    (FirewallObject.fortinet_firewall_id, "fortinet_firewall", "integrations.fortinet"),
+    (FirewallObject.meraki_org_id, "meraki_org", "integrations.meraki"),
+)
+
+
+async def _readable_vendor_rows(db: AsyncSession, user: User) -> Any:
+    """A predicate for the FirewallObject rows of the vendors whose type the
+    caller may read and whose integration is switched on."""
+    enabled = await get_enabled_modules(db)
+    owned = [
+        column.isnot(None)
+        for column, rtype, module in _FIREWALL_VENDORS
+        if module in enabled and tool_permission_allows(user, ("read", rtype))
+    ]
+    return or_(*owned) if owned else false()
+
+
 class FindFirewallObjectsArgs(BaseModel):
     firewall_id: str | None = Field(
         default=None,
@@ -788,7 +811,8 @@ _SOURCE_KIND_COL = {
         "IPAM' store. Each row carries source_kind, name, kind (host/network/"
         "range/fqdn/group), value, description, tags, the resolved CIDR, and "
         "whether it links to a live IPAM subnet/address. Use unlinked_only=true "
-        "to surface drift ('firewall objects with no IPAM row'). Read-only."
+        "to surface drift ('firewall objects with no IPAM row'). Covers the "
+        "vendors the caller may read whose integration is on. Read-only."
     ),
     args_model=FindFirewallObjectsArgs,
     category="read",
@@ -799,7 +823,7 @@ async def find_firewall_objects(
 ) -> dict[str, Any]:
     import uuid as _uuid  # noqa: PLC0415
 
-    stmt = select(FirewallObject)
+    stmt = select(FirewallObject).where(await _readable_vendor_rows(db, user))
     if args.firewall_id:
         try:
             stmt = stmt.where(_firewall_owner_match(_uuid.UUID(args.firewall_id)))
@@ -862,7 +886,8 @@ class CountFirewallObjectsArgs(BaseModel):
         "Count mirrored firewall address objects across every vendor (Palo Alto "
         "#605, Fortinet + Meraki #606) grouped by kind, plus the number that "
         "resolve to a CIDR/IP but link no IPAM row (the drift count). Use to "
-        "size the shadow-IPAM set. Read-only."
+        "size the shadow-IPAM set. Counts the vendors the caller may read "
+        "whose integration is on. Read-only."
     ),
     args_model=CountFirewallObjectsArgs,
     category="read",
@@ -880,8 +905,11 @@ async def count_firewall_objects(
         except ValueError:
             return {"total": 0, "by_kind": {}, "unlinked": 0, "error": "invalid firewall_id"}
 
-    kind_stmt = select(FirewallObject.kind, func.count(FirewallObject.id)).group_by(
-        FirewallObject.kind
+    readable = await _readable_vendor_rows(db, user)
+    kind_stmt = (
+        select(FirewallObject.kind, func.count(FirewallObject.id))
+        .where(readable)
+        .group_by(FirewallObject.kind)
     )
     if fw_filter is not None:
         kind_stmt = kind_stmt.where(_firewall_owner_match(fw_filter))
@@ -889,6 +917,7 @@ async def count_firewall_objects(
 
     unlinked_stmt = (
         select(func.count(FirewallObject.id))
+        .where(readable)
         .where(FirewallObject.resolved_cidr.isnot(None))
         .where(FirewallObject.ip_address_id.is_(None))
         .where(FirewallObject.subnet_id.is_(None))

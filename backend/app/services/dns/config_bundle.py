@@ -116,6 +116,7 @@ async def build_config_bundle(db: AsyncSession, server: DNSServer) -> ConfigBund
             dnssec_validation=effective_dnssec_validation(
                 opts_row.dnssec_validation, server.driver, len(opts_row.trust_anchors or ())
             ),
+            trust_anchor_telemetry=bool(opts_row.trust_anchor_telemetry),
             notify_enabled=opts_row.notify_enabled,
             also_notify=tuple(opts_row.also_notify or ()),
             allow_notify=tuple(opts_row.allow_notify or ()),
@@ -124,6 +125,7 @@ async def build_config_bundle(db: AsyncSession, server: DNSServer) -> ConfigBund
             allow_transfer=tuple(opts_row.allow_transfer or ("none",)),
             allow_transfer_tls_only=bool(opts_row.allow_transfer_tls_only),
             blackhole=tuple(opts_row.blackhole or ()),
+            allow_update_forwarding=tuple(opts_row.allow_update_forwarding or ()),
             query_log_enabled=opts_row.query_log_enabled,
             response_log_enabled=opts_row.response_log_enabled,
             query_log_sample_rate=opts_row.query_log_sample_rate or 1,
@@ -151,6 +153,9 @@ async def build_config_bundle(db: AsyncSession, server: DNSServer) -> ConfigBund
             ixfr_from_differences=opts_row.ixfr_from_differences,
             max_journal_size=opts_row.max_journal_size,
             notify_defer=opts_row.notify_defer,
+            stale_refresh_time=opts_row.stale_refresh_time,
+            max_recursion_queries=opts_row.max_recursion_queries,
+            max_query_count=opts_row.max_query_count,
             dnsdist_enabled=opts_row.dnsdist_enabled,
             dnsdist_max_qps_per_client=opts_row.dnsdist_max_qps_per_client,
             dnsdist_action=opts_row.dnsdist_action,
@@ -304,6 +309,7 @@ async def build_config_bundle(db: AsyncSession, server: DNSServer) -> ConfigBund
             allow_transfer=_tuple_or_none(z.allow_transfer),
             also_notify=_tuple_or_none(z.also_notify),
             notify_enabled=z.notify_enabled,
+            allow_update_forwarding=_tuple_or_none(z.allow_update_forwarding),
             view_name=view_name,
             forwarders=tuple(z.forwarders or ()),
             forward_only=bool(z.forward_only),
@@ -348,7 +354,9 @@ async def build_config_bundle(db: AsyncSession, server: DNSServer) -> ConfigBund
             recs = tuple(_record_data(r) for r in records_for_view(all_records, vd, geo))
             zones.append(_zone_data(z, recs, vd["name"]))
 
-    # Blocklists: one RPZ zone per view if views present, plus group-level.
+    # Blocklists: with operator views, one RPZ zone per view that draws on a
+    # list; the group's zone without views, and for the geo views + catch-all,
+    # which have no zone of their own (#6081).
     blocklists: list[EffectiveBlocklistData] = []
     if view_rows:
         for v in view_rows:
@@ -357,7 +365,7 @@ async def build_config_bundle(db: AsyncSession, server: DNSServer) -> ConfigBund
                 blocklists.append(
                     _to_blocklist_data(eff, f"spatium-blocklist-{v.name}.rpz.", view_name=v.name)
                 )
-    else:
+    if not view_rows or geo.active:
         eff = await build_effective_for_group(db, server.group_id)
         if eff.entries:
             blocklists.append(_to_blocklist_data(eff, "spatium-blocklist.rpz."))

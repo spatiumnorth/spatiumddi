@@ -329,7 +329,9 @@ def verify_session_token(submitted: str, stored_hash: str | None) -> bool:
     import hashlib
     import hmac
 
-    submitted_hash = hashlib.sha256(submitted.encode("ascii")).hexdigest()
+    # The caller's text, whatever it holds: a non-ASCII token is a wrong one
+    # (#6890), and a JSON body can carry a lone surrogate.
+    submitted_hash = hashlib.sha256(submitted.encode("utf-8", "surrogatepass")).hexdigest()
     return hmac.compare_digest(submitted_hash, stored_hash)
 
 

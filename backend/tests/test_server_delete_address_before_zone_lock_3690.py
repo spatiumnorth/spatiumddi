@@ -1,6 +1,6 @@
 """#3690: a DHCP server delete locks the address rows it writes before its zone rows.
 
-``delete_leases_for_server`` locked the zone rows of its leases' mirrors and
+Its lease teardown locked the zone rows of the leases' mirrors and
 only afterwards wrote the ``ip_address`` rows (a purged DNS record NULLs
 ``ip_address.dns_record_id``). The permanent zone delete takes those address
 rows first and the zone row second (#3691), so each held what the other
@@ -62,7 +62,7 @@ async def engine() -> AsyncGenerator[AsyncEngine, None]:
 async def test_server_delete_holds_its_addresses_before_its_zone(
     db_session: AsyncSession, engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from app.services.dhcp.lease_cleanup import delete_leases_for_server
+    from app.services.dhcp.lease_cleanup import tear_down_server_leases
 
     subnet, _ = await _ddns_subnet(db_session)
     zid = await _forward_zone(db_session, subnet)
@@ -86,9 +86,8 @@ async def test_server_delete_holds_its_addresses_before_its_zone(
 
     async def teardown() -> None:
         async with AsyncSession(engine, expire_on_commit=False) as db:
-            removed, _m = await delete_leases_for_server(db, srv_id)
+            removed, _m = await tear_down_server_leases(db, srv_id)
             assert removed == 1
-            await db.commit()
 
     await _race_after_zone_lock(engine, monkeypatch, zid, teardown)
 

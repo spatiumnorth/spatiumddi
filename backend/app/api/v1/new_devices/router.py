@@ -22,11 +22,12 @@ from app.api.deps import DB
 from app.api.pagination import DEFAULT_PAGE_SIZE, MAX_PAGE, MAX_PAGE_SIZE, Page
 from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp._mac import canonicalize_mac
-from app.core.agent_wake import collect_wake, dhcp_group_channel
+from app.api.v1.dhcp.mac_blocks import _kick_windows_sync
 from app.core.permissions import refuse_and_audit, require_permission, user_has_permission
 from app.models.auth import User
-from app.models.dhcp import DHCPMACBlock, DHCPServerGroup
+from app.models.dhcp import DHCPServerGroup
 from app.models.ipam import IPAddress, IpMacHistory, MACAllowlist, Subnet
+from app.services.dhcp.mac_blocks import put_blocks_in_force
 from app.services.ipam.new_device import (
     BUILTIN_VIRT_OUIS,
     acknowledge_sighting,
@@ -34,6 +35,7 @@ from app.services.ipam.new_device import (
     baseline_import,
     new_device_counts,
     normalize_oui_prefix,
+    not_merely_typed,
     remove_allowlist_entry,
 )
 from app.services.oui import bulk_lookup_vendors, normalize_mac_key
@@ -104,12 +106,19 @@ class BlockBody(BaseModel):
 
 class BlockResult(BaseModel):
     mac_address: str
+    # The groups this request put a block in force in: a new row, or one that
+    # was switched off or had ended (those are also in
+    # ``reactivated_group_ids``). ``already_blocked_group_ids`` had one in force.
     blocked_group_ids: list[uuid.UUID]
     already_blocked_group_ids: list[uuid.UUID]
+    reactivated_group_ids: list[uuid.UUID] = []
     # Set when ``block_upstream`` produced an active network block (or queued
     # one for two-person approval).
     upstream_block_created: bool = False
     upstream_change_request_id: str | None = None
+    # #7468 — servers in the chosen groups that are never told of the block
+    # (FortiGate): the device can still get a lease from them.
+    not_enforced_by: list[str] = []
 
 
 class AllowlistOut(BaseModel):
@@ -213,7 +222,7 @@ async def list_sightings(
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> Page[SightingOut]:
     """Paginated review queue. Defaults to unacknowledged new devices."""
-    conds: list[Any] = []
+    conds: list[Any] = [not_merely_typed()]
     if classification:
         if classification not in ("new", "acknowledged", "known"):
             raise HTTPException(status_code=422, detail="invalid classification")
@@ -439,8 +448,8 @@ async def delete_allowlist(allowlist_id: uuid.UUID, db: DB, user: WriteUser) -> 
 @router.post("/block", response_model=BlockResult)
 async def block_mac(body: BlockBody, db: DB, user: WriteUser, request: Request) -> BlockResult:
     """Block a MAC in one DHCP server group (or all groups when ``group_id`` is
-    omitted) — arpwatch with teeth. Creates ``dhcp_mac_block`` rows + wakes the
-    affected agents.
+    omitted) — arpwatch with teeth. Creates ``dhcp_mac_block`` rows, switches
+    on again one that is off or has ended, and wakes the affected agents.
 
     With ``block_upstream=True`` (#601) it *also* pushes an L2 quarantine to
     every armed UniFi target through the active block-sync surface — closing
@@ -547,58 +556,34 @@ async def block_mac(body: BlockBody, db: DB, user: WriteUser, request: Request) 
             ),
         )
 
-    already = {
-        r[0]
-        for r in (
-            await db.execute(
-                select(DHCPMACBlock.group_id).where(
-                    DHCPMACBlock.mac_address == body.mac_address,
-                    DHCPMACBlock.group_id.in_(group_ids),
-                )
-            )
-        ).all()
-    }
-    blocked: list[uuid.UUID] = []
-    for gid in group_ids:
-        if gid in already:
-            continue
-        db.add(
-            DHCPMACBlock(
-                group_id=gid,
-                mac_address=body.mac_address,
-                reason=body.reason,
-                description=body.description or "Blocked from new-device review (#459)",
-                enabled=True,
-                created_by_user_id=user.id,
-                updated_by_user_id=user.id,
-            )
-        )
-        collect_wake(dhcp_group_channel(gid))
-        blocked.append(gid)
-
-    if blocked:
-        write_audit(
-            db,
-            user=user,
-            action="create",
-            resource_type="dhcp_mac_block",
-            resource_id=body.mac_address,
-            resource_display=body.mac_address,
-            new_value={"mac_address": body.mac_address, "blocked_groups": len(blocked)},
-        )
+    outcome = await put_blocks_in_force(
+        db,
+        user,
+        mac_address=body.mac_address,
+        group_ids=group_ids,
+        reason=body.reason,
+        description=body.description,
+    )
     await db.commit()
+    if outcome.changed:
+        # Windows members learn of it from this sync, not from the agent wake.
+        _kick_windows_sync()
 
     upstream_created = False
     upstream_cr: str | None = None
     if body.block_upstream:
         upstream_created, upstream_cr = await _maybe_block_upstream(db, user, request, body)
 
+    from app.services.dhcp.mac_block_support import unenforced_mac_block_servers  # noqa: PLC0415
+
     return BlockResult(
         mac_address=body.mac_address,
-        blocked_group_ids=blocked,
-        already_blocked_group_ids=list(already),
+        blocked_group_ids=outcome.changed,
+        reactivated_group_ids=outcome.reactivated,
+        already_blocked_group_ids=outcome.already,
         upstream_block_created=upstream_created,
         upstream_change_request_id=upstream_cr,
+        not_enforced_by=await unenforced_mac_block_servers(db, group_ids),
     )
 
 

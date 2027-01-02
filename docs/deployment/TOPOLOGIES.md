@@ -66,7 +66,9 @@ config locally — non-negotiable #5 in `CLAUDE.md`.
 Everything in one Docker Compose stack, and what most homelab installs
 run. `make up` alone starts only the control plane; the DNS and DHCP
 services are behind Compose profiles, so bring this whole picture up
-with `COMPOSE_PROFILES=dns,dhcp make up`.
+with `COMPOSE_PROFILES=dns,dhcp make up`, after setting `DNS_AGENT_KEY` and
+`DHCP_AGENT_KEY` in `.env` (`openssl rand -hex 32` for each): without them the
+DNS and DHCP servers cannot register.
 
 <p align="center">
   <img src="../assets/topologies/topology-1-single-vm.svg" alt="Topology 1 — Single VM" width="900"/>
@@ -130,9 +132,9 @@ its PSK for a rotating JWT, then long-polls forever. See
 > and onboard them with an **8-digit pairing code** from `/appliance →
 > Fleet → Pairing codes` — no hex key to copy. The agent's supervisor registers, the
 > operator approves it on `/appliance → Fleet`, and roles are assigned
-> from the UI. See the README's
-> ["Joining DNS / DHCP agents"](https://github.com/spatiumnorth/spatiumddi/blob/main/README.md#joining-dns--dhcp-agents)
-> section + [`APPLIANCE.md`](APPLIANCE.md).
+> from the UI. See
+> [Add DNS / DHCP nodes](APPLIANCE_INSTALL.md#5-add-dns--dhcp-nodes)
+> + [`APPLIANCE.md`](APPLIANCE.md).
 
 ---
 
@@ -195,7 +197,10 @@ DNS / DHCP agents per Topology 2 / 3 above, pointing at the LB URL.
 
 - `k8s/ha/postgres-cluster.yaml` — CloudNativePG manifest (K8s analogue of
   Patroni). Three-node primary + 2 replicas with auto-failover.
-- `k8s/ha/redis-sentinel.yaml` — Redis Sentinel manifest.
+- `k8s/ha/redis-sentinel.yaml` — Redis Sentinel manifest, with the start
+  script of the Helm chart. Off Kubernetes, take over what that does as well:
+  a copy asks the Sentinels for the master before it starts. Otherwise there
+  can be two after a failover (#6981).
 - `k8s/ha/postgres-docker-compose.yaml` — a Patroni overlay for Docker
   Compose that **does not work and is unsupported in 1.0**: Patroni never
   starts, and on an existing install it comes up on empty volumes (see its
@@ -340,15 +345,18 @@ recommended HA path for operators who installed from the ISO.
   fast reschedule tolerations + a migrate Job gating app pods on the
   alembic head. No `celery-beat-leader` to run.
 - **Control-plane workloads stay on control-plane nodes** via a per-role
-  node label, so promoting a DNS-only appliance never schedules Postgres
-  onto it.
+  node label: a DNS-only appliance that is not promoted runs no
+  PostgreSQL. A promoted one does; every member carries a full copy of the
+  control plane.
 
 **Bring-up:**
 
-1. Install the first appliance (ISO, **Control plane** role) — that's
+1. Install the first appliance (ISO, **First node**) — that's
    the etcd seed + a working one-node control plane.
-2. Install two more appliances and pair them (Appliance role, or a
-   second/third Control-plane install).
+2. Install two more appliances as **Additional node**, pair and approve
+   them. Not as a second "First node": that is a separate SpatiumDDI, and
+   promote refuses it. See
+   [What each node is](APPLIANCE_INSTALL.md#what-each-node-is).
 3. `/appliance → Fleet → Manage control plane cluster…` → select the two
    → promote. Within ~60 s: etcd quorum across 3, CNPG at 3 instances,
    Redis Sentinel 3-node, api/worker/frontend at 3 replicas.
@@ -369,7 +377,9 @@ follow-up tracked on [#272](https://github.com/spatiumnorth/spatiumddi/issues/27
 
 **Demote / teardown:** demoting members in the Fleet UI reverses the
 scale (the etcd seed can't be demoted; demoting to an even count is
-refused). A control-plane node can't be **revoked** while it's a live
+refused). If the database's primary runs on a node you demote, it moves to
+one that stays, and sign-in and the API stop for up to about 20 seconds
+meanwhile. A control-plane node can't be **revoked** while it's a live
 cluster member — demote it first.
 
 **When to use Topology 4 / 6 instead:** you already run a managed Postgres
@@ -426,7 +436,7 @@ The switch happens when each group's agent picks up its new config, usually with
 
 **4. Sign zones (optional).** With the zones now on PowerDNS, signed zones are a single click — open the zone-edit modal, hit **Sign zone** in the DNSSEC card. PowerDNS generates KSK + ZSK (online signing), rectifies the zone, and the agent reports DS records back to the control plane. **Re-publish DS records to your registrar** — that's the only out-of-band step. The DNSSEC card has a per-DS copy-to-clipboard button. See [issue #127 Phase 3c](https://github.com/spatiumnorth/spatiumddi/issues/127) for the full flow.
 
-**Rollback recipe.** Until step 3 commits, the BIND group is still authoritative: delete the step-2 copies and nothing else has changed. After a zone has moved, move it back the same way: delete any BIND secondary you created for the soft cutover (the move refuses a name the group already holds), then **Move** the zone from the PowerDNS group to the BIND group. The zone keeps its ID and its records through both moves, so BIND is handed the same primary it served before, plus any edits made while the zone was on PowerDNS. If the zone was signed in step 4, the move back rolls its keys, which the preview asks you to acknowledge, and it is refused into a group with more than one DNS server (each would sign with its own keys, #1762): unsign the zone first in that case. Republish the DS records afterwards.
+**Rollback recipe.** Until step 3 commits, the BIND group is still authoritative: delete the step-2 copies and nothing else has changed. After a zone has moved, move it back the same way: delete any BIND secondary you created for the soft cutover (the move refuses a name the group already holds), then **Move** the zone from the PowerDNS group to the BIND group. The zone keeps its ID and its records through both moves, so BIND is handed the same primary it served before, plus any edits made while the zone was on PowerDNS. If the zone was signed in step 4, the move back rolls its keys, which the preview asks you to acknowledge, and it is refused into a group with more than one DNS server (each would sign with its own keys, #1762): unsign the zone first in that case, **in this order**: [take the DS record out at the parent and wait out its TTL](../features/DNS.md#unsigning-a-zone), then Unsign, move, sign again and publish the new DS.
 
 **Post-restore caveat for DNSSEC zones.** PowerDNS DNSSEC keys live on the agent's LMDB volume, not in the control-plane backup. A factory-reset + restore-from-backup that wipes the agent's volume regenerates keys and produces NEW DS records — which means a new round-trip to the registrar. The restore endpoint surfaces this as a `RestoreOutcomeResponse.warnings[]` advisory listing every signed zone; the BackupPage UI renders it as an amber callout. See [issue #127 Phase 4d](https://github.com/spatiumnorth/spatiumddi/issues/127).
 

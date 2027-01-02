@@ -25,7 +25,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.bgp_looking_glass import BGPLGRoute
+from app.models.bgp_looking_glass import BGPLGRoute, installed_view_clause
 from app.models.ipam import IPAddress, Subnet
 from app.models.multicast import MulticastDomain, MulticastGroup, MulticastMembership
 from app.models.network import NetworkDevice
@@ -37,6 +37,7 @@ async def _covering_candidates(
     stmt = select(BGPLGRoute).where(
         BGPLGRoute.prefix.op(">>=")(network_or_ip),
         BGPLGRoute.withdrawn_at.is_(None),
+        installed_view_clause(),
     )
     rows = (await db.execute(stmt)).scalars().all()
     out: list[tuple[Any, BGPLGRoute]] = []

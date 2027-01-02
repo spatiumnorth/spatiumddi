@@ -1,4 +1,12 @@
 {{- $cmp := "frontend" -}}
+{{- /* #5722: more than one web pod: each one drains before it stops (the
+       preStop hook below). One replica drains 0 s: there is no other pod to
+       take its traffic, so a drain would only add downtime. The replica count
+       decides the drain's length in the frontend-drain ConfigMap (bottom of
+       this file) and minReadySeconds, never the pod template: a template that
+       changed with the replica count would make the first promotion roll the
+       seed's only web pod (#2450, chart-template-stable.py). */ -}}
+{{- $drain := gt (int .Values.frontend.replicas) 1 -}}
 {{- if and (include "spatiumddi.isOpenShift" .) .Values.frontend.tls.enabled -}}
 {{- fail "frontend.tls.enabled is the appliance's :80/:443 nginx and needs to bind privileged ports, which OpenShift's restricted SCC refuses. On OpenShift leave it off and let the Route terminate TLS (openshift.route)." -}}
 {{- end -}}
@@ -14,30 +22,33 @@ metadata:
     {{- include "spatiumddi.componentLabels" (merge (dict "component" $cmp) .) | nindent 4 }}
 spec:
   replicas: {{ .Values.frontend.replicas }}
-  {{- if and .Values.frontend.hostNetwork (le (int .Values.frontend.replicas) 1) }}
-  # hostPort:80 is exclusive on a single node — a RollingUpdate
-  # would create the new pod before terminating the old, and it
-  # would sit Pending forever ("didn't have free ports for the
-  # requested pod ports"). Recreate ensures the old pod
-  # terminates first, freeing :80 for the new one. ~5 s of
-  # downtime on a chart upgrade is acceptable for an
-  # appliance-scale single-instance frontend.
-  strategy:
-    type: Recreate
-  {{- else }}
-  {{- /* #590 — every OTHER shape wants "terminate one, then replace it".
-         * hostNetwork + replicas > 1 (the multi-node appliance): Recreate
-           would take the ENTIRE UI down for a chart upgrade. One pod per
-           node means retiring a single pod frees that node's :80 for its
-           own replacement, so the other nodes keep serving.
+  {{- if $drain }}
+  # #5722: hold a roll on each new pod until MetalLB announces the VIP from
+  # its node again (a BGP route change takes seconds to reach the router),
+  # so the next node never drains while this one is still off the router.
+  # A Deployment field, outside the pod template: scaling does not roll it.
+  minReadySeconds: {{ .Values.frontend.minReadySeconds | int }}
+  {{- end }}
+  {{- /* #590 — every shape wants "terminate one, then replace it".
+         * hostNetwork (the appliance): the host ports 80 and 443 are one per
+           node, so a new pod beside the old one would sit Pending forever
+           ("didn't have free ports for the requested pod ports"). Retiring a
+           pod frees them for its own replacement. With more than one node
+           the others keep serving; on a single node the web UI is away for
+           a few seconds.
          * No hostNetwork (VIP path): required anti-affinity still makes a
            surge pod unschedulable once replicas == nodes.
          The strategy helper resolves both: surge-first when it is safe,
          terminate-first when a per-node exclusive resource (a hostPort, or
          an anti-affinity slot) has to be freed before the replacement can
-         land. */}}
-  {{- include "spatiumddi.deploymentStrategy" (dict "mode" (ternary "hard" .Values.frontend.podAntiAffinity .Values.frontend.hostNetwork) "replicas" .Values.frontend.replicas) | nindent 2 }}
-  {{- end }}
+         land.
+         #6516 — one replica on the host network used Recreate until then.
+         A Deployment under Recreate whose count changes while a rollout is
+         under way never moves again: with pods of two ReplicaSets left,
+         Kubernetes only rescales, and under Recreate it rescales nothing.
+         That kept a control plane shrunk from two copies to one in the
+         middle of an upgrade on the old web UI. */}}
+  {{- include "spatiumddi.deploymentStrategy" (dict "mode" (ternary "hard" .Values.frontend.podAntiAffinity .Values.frontend.hostNetwork) "replicas" .Values.frontend.replicas "cluster" $) | nindent 2 }}
   selector:
     matchLabels:
       {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" $cmp) .) | nindent 6 }}
@@ -94,8 +105,15 @@ spec:
               hostPort: 443
               {{- end }}
             {{- end }}
-          {{- if .Values.frontend.tls.enabled }}
           volumeMounts:
+            # #5722: the drain's length, read by the preStop hook below. A
+            # directory mount, never subPath: the kubelet updates the file in
+            # the running pod when the ConfigMap changes, so a promotion turns
+            # the seed pod's drain on without rolling it (#2450).
+            - name: frontend-drain
+              mountPath: /etc/spatium/frontend-drain
+              readOnly: true
+            {{- if .Values.frontend.tls.enabled }}
             # Replace the image's default 80-only template with the
             # appliance TLS template (Phase 11 wave 3 — issue #183).
             # subPath ensures only ``default.conf.template`` gets
@@ -111,7 +129,7 @@ spec:
             - name: tls-cert
               mountPath: /etc/nginx/tls
               readOnly: true
-          {{- end }}
+            {{- end }}
           env:
             # Issue #176: tell the frontend nginx where the api Service
             # is. The image defaults to ``api:8000`` (Docker Compose's
@@ -186,12 +204,41 @@ spec:
           readinessProbe:
             httpGet: { path: /nginx-health, port: http }
             initialDelaySeconds: 3
-            periodSeconds: 10
+            # #5722: a draining pod answers 503 at once; two failures two
+            # seconds apart take it out of the Service within ~4 s instead
+            # of ~30 s. One slow answer still does not. The same at every
+            # replica count (#2450): with one replica nothing drains, and the
+            # probe only notices an nginx that stopped answering sooner.
+            periodSeconds: 2
+            failureThreshold: 2
             timeoutSeconds: 5
+          # #5722: drain before stopping. Every web pod runs on its node's
+          # host network behind the VIP's LoadBalancer Service
+          # (externalTrafficPolicy: Local), and MetalLB announces the VIP from
+          # every node whose web pod is ready OR still serving. nginx closes
+          # its listeners the moment it is told to stop, while a terminating
+          # pod stays "serving" until its readiness probe fails, so the node
+          # kept the VIP (in BGP mode a /32 at the router) for seconds after
+          # its ports had closed and new connections sent there were refused
+          # (in L2 mode every new connection, the VIP being on one node).
+          # The hook marks the pod draining, so /nginx-health answers 503,
+          # the readiness probe fails, the pod leaves the Service and MetalLB
+          # withdraws the node, all while nginx still serves; nginx is told
+          # to stop only when the sleep ends. The sleep's length is the
+          # frontend-drain ConfigMap's (0 with one replica: the hook then does
+          # nothing). It counts against the default 30 s grace period, which
+          # bounds a stop as it always did.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-c", "s=$(cat /etc/spatium/frontend-drain/seconds 2>/dev/null); if [ ${s:-0} -gt 0 ] 2>/dev/null; then touch /tmp/spatium-draining; sleep $s; fi"]
           resources:
             {{- toYaml .Values.frontend.resources | nindent 12 }}
-      {{- if .Values.frontend.tls.enabled }}
       volumes:
+        - name: frontend-drain
+          configMap:
+            name: {{ include "spatiumddi.fullname" . }}-frontend-drain
+      {{- if .Values.frontend.tls.enabled }}
         - name: tls-config
           configMap:
             name: {{ include "spatiumddi.fullname" . }}-frontend-tls-conf
@@ -269,3 +316,17 @@ spec:
       port: 443
       targetPort: https
     {{- end }}
+---
+# #5722: how long each web pod drains before nginx stops: the preStop hook
+# reads it from a directory mount. It lives here and not in the pod template so
+# the replica count can decide it without rolling a pod: a promotion (one
+# replica to the node count) turns the seed pod's drain on in place (#2450).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "spatiumddi.fullname" . }}-frontend-drain
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "spatiumddi.componentLabels" (merge (dict "component" $cmp) .) | nindent 4 }}
+data:
+  seconds: {{ ternary (.Values.frontend.preStopSleepSeconds | int) 0 $drain | quote }}

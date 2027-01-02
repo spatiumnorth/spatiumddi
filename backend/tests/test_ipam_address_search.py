@@ -330,7 +330,8 @@ async def test_search_ids_envelope(client: AsyncClient, db_session: AsyncSession
     res = await client.get("/api/v1/ipam/addresses/search/ids?q=pick", headers=_auth(token))
     assert res.status_code == 200, res.text
     body = res.json()
-    assert set(body.keys()) == {"ids", "total", "capped"}
+    assert set(body.keys()) == {"ids", "total", "capped", "reservation_ids"}
+    assert body["reservation_ids"] == []
     assert body["total"] == 2
     assert body["capped"] is False
     assert set(body["ids"]) == {str(ip_a.id), str(ip_b.id)}

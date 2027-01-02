@@ -196,7 +196,7 @@ class AIOperationProposal(UUIDPrimaryKeyMixin, Base):
     operation's :func:`preview` instead of its :func:`apply`. The
     preview produces a human-readable description (no side effects),
     and a row of this type is persisted with the args. The chat
-    surface renders the proposal as an Apply / Discard card; the
+    surface renders the proposal as an Approve / Reject card; the
     actual mutation only runs after an explicit POST to
     ``/api/v1/ai/proposals/{id}/apply``.
 

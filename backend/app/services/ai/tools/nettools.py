@@ -112,7 +112,7 @@ async def network_ping(
         return refusal
     try:
         res = await run_ping(args.host)
-    except NetToolArgError as exc:
+    except ValueError as exc:  # NetToolArgError, or the host validator's own
         return {"error": str(exc)}
     return {
         "host": args.host,
@@ -155,7 +155,7 @@ async def network_traceroute(
         return refusal
     try:
         res = await run_traceroute(args.host)
-    except NetToolArgError as exc:
+    except ValueError as exc:  # NetToolArgError, or the host validator's own
         return {"error": str(exc)}
     return {
         "host": args.host,
@@ -397,8 +397,8 @@ async def network_whois(
 ) -> dict[str, Any]:
     try:
         res = await run_whois(args.query)
-    except NetToolArgError as exc:
-        return {"error": str(exc)}
+    except ValueError:  # NetToolArgError, or the host validator's own
+        return {"error": "query must be an IP address, a domain name or an AS number"}
     return {
         "query": args.query,
         "available": res.available,

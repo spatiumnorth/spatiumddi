@@ -45,6 +45,7 @@ import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import reported_reservation_name
 from app.drivers.dhcp import get_driver as get_dhcp_driver
 from app.drivers.dns import get_driver as get_dns_driver
 from app.drivers.dns._axfr import _DNSSEC_ARTEFACTS
@@ -54,7 +55,9 @@ from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer, DHCPStaticAssignmen
 from app.models.dns import DNSRecord, DNSServer, DNSZone
 from app.models.ipam import Subnet
 from app.services.cutover.canonical import ParityDifference, ParityReport
-from app.services.dhcp.option_validation import canonical_domain_options
+from app.services.dhcp.config_bundle import _with_v4_domain_name
+from app.services.dhcp.option_spelling import group_drivers
+from app.services.dhcp.option_validation import canonical_domain_options, option_key_code
 from app.services.dhcp_import.options import normalise_mac
 from app.services.dns.pull_from_server import _key, targets_are_relative
 
@@ -86,10 +89,9 @@ def _comparable_record(source_server: DNSServer, name: str, rtype: str) -> bool:
     different things:
 
     * **Path B** (WinRM ``Get-DnsServerResourceRecord``) maps only
-      ``_PULL_RECORD_TYPES``. Anything else reaches the parser as a raw
-      ``.ToString()`` it refuses to guess at, so a CAA / TLSA / SSHFP / NAPTR /
-      LOC row in the database would read as "Windows does not have it" purely
-      because the PowerShell walker cannot emit it.
+      ``_PULL_RECORD_TYPES`` and skips the rest, so a LOC / SVCB / HTTPS row in
+      the database would read as "Windows does not have it" purely because the
+      read does not return it.
     * **Path A** (AXFR) has no type allowlist but strips DNSSEC artefacts,
       which the signing daemon mints and rotates and which never exist as
       SpatiumDDI records anyway.
@@ -327,6 +329,26 @@ async def compute_dns_parity(
     not_compared = 0
     uncomparable_types: set[str] = set()
 
+    # #6160 — records Windows serves that the read cannot carry. One with
+    # nothing under that name and type here stops answering at cutover.
+    for name, rtype in getattr(on_wire, "unread", []):
+        if any(n.lower() == name.lower() and t == rtype for n, t in db_buckets):
+            continue  # counted with the database row below
+        report.differences.append(
+            ParityDifference(
+                classification=windows_only_class,  # type: ignore[arg-type]
+                name=_display_name(name),
+                record_type=rtype,
+                detail=(
+                    f"{_display_name(name)} {rtype} is served by Windows and SpatiumDDI "
+                    "cannot read it, so it was never brought across. Recreate it here "
+                    "or it stops answering at cutover."
+                ),
+                source_value=None,
+                target_value=None,
+            )
+        )
+
     for bucket in sorted(set(wire_buckets) | set(db_buckets)):
         name, rtype = bucket
         label = _display_name(name)
@@ -552,6 +574,13 @@ def _diff_dhcp_reservations(
             continue
         ours[mac] = (normalise_ip(row.ip_address), (row.hostname or "").strip())
 
+    # #6196 — Windows shows the full name of a client that has the reservation;
+    # that is not a difference from the name held here.
+    domain = (source.get("options") or {}).get("domain-name")
+    for mac, (wire_ip, wire_host) in wire.items():
+        our_host = ours[mac][1] if mac in ours else None
+        wire[mac] = (wire_ip, reported_reservation_name(wire_host, our_host, [domain]))
+
     for mac in sorted(set(wire) & set(ours)):
         wire_ip, wire_host = wire[mac]
         our_ip, our_host = ours[mac]
@@ -605,8 +634,15 @@ def _diff_dhcp_options(
     source: dict[str, Any],
     scope: DHCPScope,
     windows_only_class: str,
+    from_server: frozenset[str] = frozenset(),
+    served: dict[str, Any] | None = None,
 ) -> None:
-    """Compare scope options by canonical name.
+    """Compare the options a client gets, by canonical name.
+
+    ``source["options"]`` holds the Windows scope's own options over the
+    server's; ``from_server`` names those only the server sets (#6987).
+    ``served`` is what our side hands out, where that is more than the scope's
+    own options.
 
     ``domain-name`` / ``domain-search`` are compared in their DNS form on both
     sides (#2924): the importer stores them that way, while Windows reports
@@ -614,8 +650,20 @@ def _diff_dhcp_options(
     same configuration rather than a ``value_mismatch``. The values shown stay
     as each side has them.
     """
-    wire_raw = source.get("options") or {}
-    ours_raw = scope.options or {}
+    wire_raw = dict(source.get("options") or {})
+    ours_raw = (scope.options or {}) if served is None else served
+    # A raw option is ``opt-NN`` as Windows reports it and ``code:NN`` once
+    # imported for Kea: the same option, so compare it under our spelling.
+    for key in list(wire_raw):
+        code = option_key_code(key) if key.startswith("opt-") else None
+        if code is not None and f"code:{code}" in ours_raw:
+            wire_raw[f"code:{code}"] = wire_raw.pop(key)
+            if key in from_server:
+                from_server = from_server | {f"code:{code}"}
+
+    def _kind(key: str) -> str:
+        return "server option" if key in from_server else "scope option"
+
     wire = {str(k): normalise_option_value(v) for k, v in wire_raw.items()}
     ours = {str(k): normalise_option_value(v) for k, v in ours_raw.items()}
     wire_cmp = {
@@ -633,7 +681,7 @@ def _diff_dhcp_options(
             ParityDifference(
                 classification="value_mismatch",
                 name=key,
-                detail=f"Scope option {key!r} differs between Windows and SpatiumDDI.",
+                detail=f"{_kind(key).capitalize()} {key!r} differs between Windows and SpatiumDDI.",
                 source_value=wire[key],
                 target_value=ours[key],
             )
@@ -644,7 +692,7 @@ def _diff_dhcp_options(
                 classification=windows_only_class,  # type: ignore[arg-type]
                 name=key,
                 detail=(
-                    f"Windows hands out scope option {key!r}; this scope does not. "
+                    f"Windows hands out {_kind(key)} {key!r}; this scope does not. "
                     "Clients stop receiving it at cutover."
                 ),
                 source_value=wire[key],
@@ -670,7 +718,7 @@ def _diff_dhcp_activation(
 
     ``is_active`` is migration *state*, not configuration. Through the whole
     parallel-run phase the two sides are deliberately never both active (an
-    active managed scope is a hard blocker in
+    active managed scope beside a serving Windows one is a hard blocker in
     :mod:`app.services.cutover.readiness`, precisely so the two never answer at
     once), so a mismatch here is the expected posture rather than drift.
     Recording it as a ``ParityDifference`` would make ``is_parity`` structurally
@@ -701,7 +749,8 @@ async def compute_dhcp_parity(
     """Diff ``scope`` against the live Windows scope it was imported from.
 
     Compares lease time, activation posture, the pool set, reservations, and
-    scope options. Like the DNS side, a source-side failure comes back as
+    the options of the scope, the Windows server's own ones included (#6987).
+    Like the DNS side, a source-side failure comes back as
     ``status="error"``; a scope the source server does not have comes back as
     ``status="unmatched"``.
     """
@@ -776,6 +825,35 @@ async def compute_dhcp_parity(
 
     windows_only_class = "drifted_since_import" if scope.import_source else "never_imported"
 
+    server_read: dict[str, Any] = {"ok": True, "error": None, "options": {}}
+    if hasattr(driver, "get_server_options"):
+        server_read = await driver.get_server_options(source_server)
+    if server_read["ok"]:
+        report.server_options_compared = True
+    else:
+        # Not "in parity" without them: the server may give every scope its DNS
+        # servers, and nothing below would show that they are missing here.
+        report.status = "unverified"
+        report.error = (
+            "The options set for the whole Windows server (Server Options) could not be "
+            f"read: {server_read['error']}"
+        )
+    own = source.get("options") or {}
+    from_server = frozenset(set(server_read["options"]) - set(own))
+    source = {**source, "options": {**server_read["options"], **own}}
+    report.warnings.append(
+        "Options set in Windows DHCP policies, on reservations, or for a vendor or user "
+        "class are not read, so they were not compared."
+    )
+
+    # What Kea serves beside the scope's own options: option 15 from the subnet's
+    # domain name (#5895). It counts when Windows hands one out.
+    ours = dict(scope.options or {})
+    if "domain-name" in source["options"] and await group_drivers(db, scope.group_id) != {
+        "windows_dhcp"
+    }:
+        ours = _with_v4_domain_name(ours, subnet, address_family="ipv4")
+
     source_lease = int(source.get("lease_time") or 0)
     if source_lease == int(scope.lease_time):
         report.in_sync += 1
@@ -800,7 +878,14 @@ async def compute_dhcp_parity(
     _diff_dhcp_reservations(
         report, source=source, statics=statics, windows_only_class=windows_only_class
     )
-    _diff_dhcp_options(report, source=source, scope=scope, windows_only_class=windows_only_class)
+    _diff_dhcp_options(
+        report,
+        source=source,
+        scope=scope,
+        windows_only_class=windows_only_class,
+        from_server=from_server,
+        served=ours,
+    )
 
     logger.info(
         "cutover.parity.dhcp",

@@ -14,26 +14,26 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+from app.drivers.dns import CloudDNSProvider
+
+if TYPE_CHECKING:
+    from .overwrite import OverwriteSummary
 
 # Stable enum the importer stamps on every row it creates. Keep in
 # sync with the values the migration writes into ``import_source``.
 # The cloud-hosted DNS sources (issue #37, Part B) stamp the provider
-# name directly so provenance stays queryable per provider; all four
-# fit the ``import_source`` String(20) column.
+# name directly so provenance stays queryable per provider; all of them
+# fit the ``import_source`` String(20) column. The cloud names come from
+# the driver registry's own list (#6678), and this is also the ``source`` of
+# the preview / commit API model, so a new provider is named in one place.
 ImportSource = Literal[
     "bind9",
     "windows_dns",
     "powerdns",
     "technitium",
-    "cloudflare",
-    "route53",
-    "azure_dns",
-    "google_dns",
-    "digitalocean",
-    "hetzner",
-    "linode",
-    "vultr",
+    CloudDNSProvider,
 ]
 
 # Per-zone conflict resolution. ``rename`` requires ``rename_to`` to
@@ -99,6 +99,9 @@ class ImportedZone:
     masters: list[str] = field(default_factory=list)
     skipped_record_types: dict[str, int] = field(default_factory=dict)
     parse_warnings: list[str] = field(default_factory=list)
+    # #7577: ``[name, type]`` of record sets the source holds and the import
+    # cannot carry (a hosted provider's alias). Overwrite keeps what is there.
+    left_out: list[list[str]] = field(default_factory=list)
     # #1892: set by the commit when ``apex_ns_policy="replace"`` rewrote the
     # apex NS set; recorded in the zone's audit row. Never round-tripped.
     apex_ns_replaced: dict[str, Any] | None = None
@@ -130,6 +133,8 @@ class ZoneConflict:
     existing_record_count: int
     action: ConflictAction = "skip"
     rename_to: str | None = None
+    # #6662: what Overwrite would do to the zone that is there. Preview only.
+    overwrite: OverwriteSummary | None = None
 
 
 @dataclass
@@ -151,6 +156,21 @@ class ImportPreview:
     # ``None`` for file-based and API-endpoint sources. The commit uses it
     # to not push the records back to the server they came from (#1456).
     source_server_id: uuid.UUID | None = None
+    # #7266 — zones a commit would refuse because they are live at a hosted
+    # provider of the target group, or that could not be checked: name -> why.
+    # Preview only; the commit asks again.
+    provider_refusals: dict[str, str] = field(default_factory=dict)
+
+
+def signed_at_source_note(zone_name: str, how: str) -> str:
+    """#6670 — the preview's warning for a zone that is signed where it comes from."""
+    return (
+        f"Zone {zone_name!r} is DNSSEC-signed at the source ({how}). Signing and keys are "
+        "not imported. If the parent zone has a DS record for it, validating resolvers "
+        "answer SERVFAIL once the name servers change to unsigned or newly signed ones: "
+        "remove the DS and wait out its TTL first, then sign the zone here and publish "
+        "the new DS"
+    )
 
 
 REPLICA_ZONE_TYPES = frozenset({"secondary", "stub"})

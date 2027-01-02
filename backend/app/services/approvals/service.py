@@ -18,8 +18,9 @@ the *state-machine* invariants (a request only ever transitions out of
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -28,15 +29,17 @@ import structlog
 from fastapi import HTTPException, Request, status
 from sqlalchemy import event, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session
 
 from app.core.agent_wake import collecting_wakes
 from app.core.permissions import is_effective_superadmin
 from app.core.request_meta import clean_user_agent, client_ip
 from app.models.audit import AuditLog
-from app.models.auth import Group, User
+from app.models.auth import User
 from app.models.change_request import CHANGE_REQUEST_ORIGINS, ChangeRequest
 from app.services.api_token_scopes import enforce_operation_token_scope
+from app.services.dhcp import sync_notes
+from app.services.time_bound_grants import load_user_with_grants
 
 logger = structlog.get_logger(__name__)
 
@@ -71,6 +74,16 @@ class ChangeRequestStateError(Exception):
     """
 
 
+# A code span, kept as its content, or a pair of bold marks. One pass, so a
+# ``*`` inside a code span (a wildcard record name) is never read as a mark.
+_MARKDOWN_MARKS = re.compile(r"`([^`]*)`|\*\*(.+?)\*\*")
+
+
+def _plain_text(text: str) -> str:
+    """A preview's Markdown as plain words, as the Requests page draws it."""
+    return _MARKDOWN_MARKS.sub(lambda m: m.group(1) if m.group(1) is not None else m.group(2), text)
+
+
 def _audit(
     db: AsyncSession,
     *,
@@ -80,28 +93,52 @@ def _audit(
     cr: ChangeRequest,
     old_value: dict[str, Any] | None = None,
     new_value: dict[str, Any] | None = None,
+    error: str | None = None,
 ) -> None:
     """Append an ``audit_log`` row for a change-request transition.
 
+    ``error`` marks the transition as failed (#6504).
+
     ``user`` is the actor (None only for the system-driven expiry sweep,
-    which records a synthetic ``system`` actor). ``request`` is None on
-    non-HTTP paths (the Celery sweep) — source_ip / user_agent stay NULL.
+    which records a synthetic ``system`` actor). ``request`` is None for the
+    Celery sweep and the AI apply path: source_ip / user_agent are then left
+    unset, so the flush fills them from the request being served (the
+    Copilot's Apply) and they stay NULL in the worker (#6076).
     """
+    origin: dict[str, Any] = {}
+    if request is not None:
+        origin = {
+            "source_ip": client_ip(request),
+            "user_agent": clean_user_agent(request.headers.get("user-agent")),
+        }
+    from app.services.ai.operations_control import CONTROL_OPERATION_NAMES  # noqa: PLC0415
+
+    if cr.operation in CONTROL_OPERATION_NAMES:
+        # A request about the approval controls names only the object ("Approval
+        # self-protection lock"); the forwarded message says what is asked (#7250).
+        change = _plain_text(cr.preview_text)
+        display = _plain_text(cr.resource_display)
+        if change == "Delete approval policy":  # already gone: the preview lost the name
+            change = f"{change} {display}"
+        new_value = {**(new_value or {}), "change": change}
+    if action != _ACTION_REQUESTED:
+        # Who asked: the forwarded message about the decision names them (#7058).
+        new_value = {**(new_value or {}), "requested_by_name": cr.requested_by_display}
     db.add(
         AuditLog(
             user_id=user.id if user is not None else None,
             user_display_name=user.display_name if user is not None else "system",
             auth_source=user.auth_source if user is not None else "system",
-            source_ip=client_ip(request) if request is not None else None,
-            user_agent=(
-                clean_user_agent(request.headers.get("user-agent")) if request is not None else None
-            ),
+            **origin,
             action=action,
             resource_type="change_request",
             resource_id=str(cr.id),
-            resource_display=cr.resource_display,
+            # Plain words, also for a request stored before (#6504).
+            resource_display=_plain_text(cr.resource_display),
             old_value=old_value,
             new_value=new_value,
+            result="error" if error else "success",
+            error_detail=error,
         )
     )
 
@@ -169,7 +206,7 @@ async def create_change_request(
         operation=operation,
         resource_type=resource_type,
         resource_id=resource_id,
-        resource_display=resource_display,
+        resource_display=_plain_text(resource_display),
         args=args,
         preview_text=preview_text,
         risk_reason=risk_reason,
@@ -577,6 +614,7 @@ async def mark_failed(
             "requested_by": str(requester_id) if requester_id is not None else None,
         },
         new_value={"state": "failed", "error": audit_error or error},
+        error=audit_error or error,
     )
     logger.warning(
         "change_request.failed",
@@ -634,8 +672,8 @@ async def mark_expired(db: AsyncSession, cr: ChangeRequest) -> ChangeRequest:
 #
 # The error subclasses carry an HTTP-ish ``status_code`` so the two call
 # sites translate them uniformly. ``request`` is optional — None on the
-# AI propose→apply path (no FastAPI Request there); audit source_ip /
-# user_agent stay NULL exactly like the Celery sweep.
+# AI propose→apply path (no FastAPI Request there); the audit source_ip /
+# user_agent then come from the request being served (#6076).
 
 
 class DecisionError(Exception):
@@ -833,18 +871,11 @@ async def requester_preview_text(
     if cr.requested_by_user_id is None:
         return None
     try:
-        requester = (
-            await db.execute(
-                select(User)
-                .where(User.id == cr.requested_by_user_id)
-                .options(selectinload(User.groups).selectinload(Group.roles))
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
+        requester = await load_user_with_grants(db, cr.requested_by_user_id)
         op = get_operation(cr.operation)
         if requester is None or op is None:
             return None
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
         with previewing_for_requester(zone_free=zone_free):
             again = await op.preview(db, requester, args)
     except Exception as exc:  # noqa: BLE001 — the caller keeps what it has
@@ -893,19 +924,12 @@ async def _requester_error(
 
     requester = None
     if cr.requested_by_user_id is not None:
-        requester = (
-            await db.execute(
-                select(User)
-                .where(User.id == cr.requested_by_user_id)
-                .options(selectinload(User.groups).selectinload(Group.roles))
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
+        requester = await load_user_with_grants(db, cr.requested_by_user_id)
     op = get_operation(cr.operation)
     if requester is None or op is None:
         return _SAFE_FALLBACK
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
         hidden = unreadable_target_detail(requester, op, args)
         if hidden is not None:
             return hidden
@@ -1051,7 +1075,7 @@ def approval_refusal(approver: User, cr: ChangeRequest) -> DecisionError | None:
     # request pending for one who may.
     if op.superadmin_when is not None:
         try:
-            step_args = op.args_model.model_validate(cr.args or {})
+            step_args = op.load_args(cr.args)
         except Exception:  # noqa: BLE001 — the approve answers a stale schema itself
             step_args = None
         if step_args is not None and op.superadmin_when(step_args):
@@ -1091,7 +1115,7 @@ async def approval_refusal_at_target(
     if op is None or op.target_refusal is None:
         return None
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
     except Exception:  # noqa: BLE001 — the approve answers a stale schema itself
         return None
     target = await op.target_refusal(db, approver, args)
@@ -1120,7 +1144,7 @@ async def scope_drift_refusal(
     if op is None:
         return None
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
         preview = await op.preview(db, approver, args)
     except Exception:  # noqa: BLE001 — the press answers a failing preview itself
         return None
@@ -1135,6 +1159,56 @@ async def scope_drift_refusal(
     if preview.idempotent or preview.preview_text == cr.preview_text:
         return None
     return DecisionConflict(SCOPE_CHANGED_MESSAGE)
+
+
+# Why a control request approved after the lock was lifted changes nothing
+# (#7250), and the note such a row carried before it had ``not_made``.
+LOCK_LIFTED_REASON = (
+    "the approval lock was lifted before the decision, so the request no longer applies"
+)
+_LOCK_LIFTED_NOTE = "self-protection lock already off; gated change no longer applies"
+
+
+def not_made_reason(result: dict[str, Any] | None) -> str | None:
+    """Why an ``executed`` request's change was not carried out, else ``None``.
+
+    Reads both the ``not_made`` key and the older rows that only carry the note.
+    """
+    if not result:
+        return None
+    if result.get("not_made"):
+        return str(result["not_made"])
+    return LOCK_LIFTED_REASON if result.get("note") == _LOCK_LIFTED_NOTE else None
+
+
+async def approve_noop_reason(db: AsyncSession, approver: User, cr: ChangeRequest) -> str | None:
+    """Why approving this pending request would change nothing, read without pressing (#7424).
+
+    Only approval-control requests can resolve that way: the lock was lifted
+    (step 4c) or the change is already in place (step 5a). Read-only; ``None``
+    when unsure, which leaves the press to decide.
+    """
+    from app.services.ai import operations  # noqa: PLC0415
+    from app.services.ai.operations_control import (  # noqa: PLC0415
+        CONTROL_OPERATION_NAMES,
+        is_controls_protected,
+    )
+
+    if cr.state != "pending" or cr.operation not in CONTROL_OPERATION_NAMES:
+        return None
+    op = operations.get_operation(cr.operation)
+    if op is None:
+        return None
+    try:
+        args = op.load_args(cr.args)
+        preview = await op.preview(db, approver, args)
+    except Exception:  # noqa: BLE001 — the press answers a failing preview itself
+        return None
+    if preview.idempotent:
+        return "the change is already in place"
+    if getattr(args, "kind", None) != "unlock" and not await is_controls_protected(db):
+        return LOCK_LIFTED_REASON
+    return None
 
 
 async def approve_change_request(
@@ -1194,7 +1268,7 @@ async def approve_change_request(
     # interpolates ``input_value`` (the frozen args). Log the detail
     # server-side and surface a generic message.
     try:
-        args = op.args_model.model_validate(cr.args or {})
+        args = op.load_args(cr.args)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "change_request.args_revalidation_failed",
@@ -1218,7 +1292,12 @@ async def approve_change_request(
     )
 
     if cr.operation in CONTROL_OPERATION_NAMES and isinstance(args, ModifyApprovalControlArgs):
-        if await control_gate_premise_lost(db, args):
+        # A change already in place (break-glass got there first) is not one
+        # that was "not made": step 5a resolves that (#7250).
+        if (
+            await control_gate_premise_lost(db, args)
+            and not (await op.preview(db, approver, args)).idempotent
+        ):
             requester_id = cr.requested_by_user_id
             await mark_approved(db, cr, approver=approver, request=request, note=note)
             await mark_executed(
@@ -1229,7 +1308,10 @@ async def approve_change_request(
                 request=request,
                 result={
                     "idempotent": True,
-                    "note": "self-protection lock already off; gated change no longer applies",
+                    "note": _LOCK_LIFTED_NOTE,
+                    # The forwarded message and the console give this as the
+                    # reason (#7250, #7424).
+                    "not_made": LOCK_LIFTED_REASON,
                 },
             )
             await db.commit()
@@ -1417,7 +1499,15 @@ async def approve_change_request(
             db, cr, approver=approver, request=request, note=note
         ) as approval_audit:
             async with collecting_wakes():
-                result = await op.apply(db, approver, args)
+                # #6120 - the requester reads the result too, and may not read
+                # what the approver can: a reservation note names no values.
+                made_for = (
+                    operations.applying_request(str(cr.id))
+                    if cr.origin == "portal"
+                    else nullcontext()
+                )
+                with sync_notes.values_hidden(requester_id != approver.id), made_for:
+                    result = await op.apply(db, approver, args)
     except OperationPermissionError as exc:
         await _safe_rollback(db)
         raise DecisionForbidden(str(exc)) from exc

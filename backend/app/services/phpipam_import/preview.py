@@ -15,7 +15,9 @@ Cross-references that need the whole pull in hand live here:
   section. A section whose subnets sit in more than one VRF (or in a VRF and
   out of any) is split into one space per VRF, ``"<section> / <vrf>"``, because
   an ``IPSpace`` has one VRF and overlapping CIDRs in different VRFs must stay
-  apart. ``single`` collapses everything into the operator's ``target_space_id``.
+  apart. Two VRFs of one name get a name of their own each, as in the NetBox
+  importer (``names.py``, #7157). ``single`` collapses everything into the
+  operator's ``target_space_id``.
 * **Block vs subnet** — phpIPAM nests subnets through ``masterSubnetId``;
   here a subnet that encloses another in the same space becomes an ``IPBlock``,
   a leaf a ``Subnet`` (the same rule as the NetBox importer, so overlapping
@@ -34,6 +36,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
+from dataclasses import replace
 from typing import Any
 
 import structlog
@@ -45,10 +48,10 @@ from app.services.netbox_import.canonical import (
     ImportedSpace,
     ImportedSubnet,
     ImportedVLAN,
-    ImportedVRF,
     ImportPreview,
 )
 from app.services.netbox_import.mapping import classify_prefixes
+from app.services.netbox_import.names import VRFNames
 
 from .client import PULL_CEILING, PhpipamClient, PhpipamClientError
 from .fetch import (
@@ -121,7 +124,11 @@ async def preview_phpipam_import(
     on an unreachable / unauthorised phpIPAM, and when the pull would pass
     :data:`PULL_CEILING` prefix + address rows.
     """
-    from app.services.netbox_import.commit import detect_conflicts
+    from app.services.netbox_import.commit import (
+        detect_conflicts,
+        tenant_name_warnings,
+        tenant_target_warning,
+    )
 
     filters = filters or {}
     section_filter: set[int] | None = (
@@ -188,28 +195,36 @@ async def preview_phpipam_import(
             usable.append((sec_id, row, net))
 
         # ── Spaces (decided before addresses, which carry their subnet's) ──
-        vrf_names = {to_int(v.get("vrfId")): str(v.get("name") or "").strip() for v in raw_vrfs}
+        # By the names phpIPAM has, made unique among themselves: a VRF that was
+        # renamed here must not rename its spaces on the next run. Where that is
+        # another VRF's space here, by its link, it is not this one's.
+        vrfs = [iv for v in raw_vrfs if (iv := map_vrf(v)) is not None]
+        vrf_names = {to_int(v.get("vrfId")): "" for v in raw_vrfs}
+        vrf_names |= {n.vrf.netbox_id: n.name for n in VRFNames(vrfs, source="phpipam").all}
+        names = await VRFNames.here(db, vrfs, source="phpipam")
         section_name = _section_names(sections)
         sec_vrfs: dict[int, set[int]] = {}
         for sec_id, row, _net in usable:
             sec_vrfs.setdefault(sec_id, set()).add(to_int(row.get("vrfId")) or 0)
+        split = {
+            sec_id: names.spaces_in(
+                section_name[sec_id], {v: vrf_names[v] for v in ids if vrf_names.get(v)}
+            )
+            for sec_id, ids in sec_vrfs.items()
+            if len(ids) > 1
+        }
 
-        def space_for(sec_id: int, vrf_id: int) -> tuple[str, str | None]:
-            """``(space name, vrf name to link)`` for a subnet of a section."""
+        def space_for(sec_id: int, vrf_id: int) -> str:
+            """The space name for a subnet of a section."""
             base = section_name[sec_id]
-            vrfs_here = sec_vrfs.get(sec_id, set())
-            if len(vrfs_here) <= 1:
-                vname = vrf_names.get(vrf_id) if vrf_id else None
-                return base, vname or None
-            if not vrf_id:
-                return base, None
-            vname = vrf_names.get(vrf_id)
-            return (f"{base} / {vname}" if vname else f"{base} / VRF {vrf_id}"), vname or None
+            if sec_id not in split or not vrf_id:
+                return base
+            return split[sec_id].get(vrf_id, f"{base} / VRF {vrf_id}")
 
         def space_name_of(sec_id: int, row: dict[str, Any]) -> str | None:
             if not use_sections:
                 return None
-            return space_for(sec_id, to_int(row.get("vrfId")) or 0)[0]
+            return space_for(sec_id, to_int(row.get("vrfId")) or 0)
 
         # ── Addresses, subnet by subnet, under the ceiling ───────────
         addr_rows: list[tuple[str | None, dict[str, Any], IPNetwork]] = []
@@ -256,14 +271,13 @@ async def preview_phpipam_import(
                 f"imported (SpatiumDDI has no custom fields on {controller} rows)."
             )
 
-    # ── VRFs ─────────────────────────────────────────────────────────
-    vrfs: list[ImportedVRF] = []
+    # ── VRFs, each under a name of its own (#7157) ───────────────────
     for v in raw_vrfs:
-        iv = map_vrf(v)
-        if iv is None:
+        if not vrf_names[to_int(v.get("vrfId"))]:
             warnings.append(f"phpIPAM VRF id={v.get('vrfId')} has no name; skipped.")
-            continue
-        vrfs.append(iv)
+    warnings[:0] = names.notes()
+    vrfs = [replace(n.vrf, name=n.name) for n in names.all]
+    vrf_here = {n.vrf.netbox_id: n.name for n in names.all}
 
     # ── VLANs (one synthetic router) — dedupe on vid + name ──────────
     vlans: list[ImportedVLAN] = []
@@ -311,12 +325,18 @@ async def preview_phpipam_import(
         for sec in sections:
             sec_id = int(to_int(sec["id"]) or 0)
             for vrf_id in sorted(sec_vrfs.get(sec_id, {0})):
-                name, vname = space_for(sec_id, vrf_id)
-                add_space(name, vname, str(sec.get("description") or "").strip())
+                add_space(
+                    space_for(sec_id, vrf_id),
+                    vrf_here.get(vrf_id),
+                    str(sec.get("description") or "").strip(),
+                )
+        warnings.extend(await tenant_name_warnings(db, [s.name for s in spaces]))
     elif target_space_id is None:
         warnings.append(
             "space_strategy='single' requires target_space_id; the commit will reject this plan."
         )
+    elif warning := await tenant_target_warning(db, target_space_id):
+        warnings.append(warning)
 
     # ── Block vs subnet, per space ───────────────────────────────────
     seen_cidr: set[tuple[str | None, str]] = set()

@@ -125,6 +125,8 @@ _POWERDNS_NOT_APPLIED: dict[str, str] = {
     "is_recursive": _PDNS_AUTH,
     "allow_recursion": _PDNS_AUTH,
     "dnssec_validation": "PowerDNS authoritative does not validate (it does not resolve)",
+    "trust_anchor_telemetry": "PowerDNS authoritative does not validate, so it sends no "
+    "trust-anchor telemetry",
     "allow_notify": "PowerDNS has no allow-notify list rendered from the group",
     "allow_query": "PowerDNS authoritative has no client query ACL",
     "allow_query_cache": "PowerDNS has no cache-access ACL",
@@ -152,6 +154,11 @@ _POWERDNS_NOT_APPLIED: dict[str, str] = {
     "ixfr_from_differences": "the PowerDNS agent does not apply ixfr-from-differences",
     "max_journal_size": "PowerDNS keeps no BIND-style journal to cap",
     "notify_defer": "PowerDNS has no NOTIFY deferral setting",
+    "stale_refresh_time": "PowerDNS authoritative has no resolver cache to serve stale from",
+    "max_recursion_queries": "PowerDNS authoritative does not recurse",
+    "max_query_count": "PowerDNS authoritative does not recurse",
+    "allow_update_forwarding": "the PowerDNS agent does not render update forwarding "
+    "(forward-dnsupdate)",
     "doq_enabled": "the PowerDNS dnsdist front has no DNS-over-QUIC listener",
     "doq_port": "the PowerDNS dnsdist front has no DNS-over-QUIC listener",
 }
@@ -165,6 +172,7 @@ _POWERDNS_PARTIAL: dict[str, str] = {
 _TECHNITIUM_NOT_APPLIED: dict[str, str] = {
     **dict.fromkeys(_FIXED_FIELDS, _FIXED),
     "allow_transfer_tls_only": _XFR_TLS_BIND9_ONLY,
+    "doh_path": "Technitium answers DNS-over-HTTPS at /dns-query only",
     **{field: why for field, (_default, why) in TECHNITIUM_UNSUPPORTED.items()},
 }
 _TECHNITIUM_PARTIAL: dict[str, str] = {
@@ -228,6 +236,7 @@ _BIND9_APPLIED = frozenset(
         "is_recursive",
         "allow_recursion",
         "dnssec_validation",
+        "trust_anchor_telemetry",
         "notify_enabled",
         "also_notify",
         "allow_notify",
@@ -261,6 +270,10 @@ _BIND9_APPLIED = frozenset(
         "ixfr_from_differences",
         "max_journal_size",
         "notify_defer",
+        "stale_refresh_time",
+        "max_recursion_queries",
+        "max_query_count",
+        "allow_update_forwarding",
     }
 )
 _POWERDNS_APPLIED = frozenset(
@@ -275,7 +288,7 @@ _POWERDNS_APPLIED = frozenset(
 )
 _TECHNITIUM_APPLIED = frozenset(
     {
-        *_LISTENER_FIELDS,
+        *(f for f in _LISTENER_FIELDS if f != "doh_path"),
         "doq_enabled",
         "doq_port",
         "forwarders",

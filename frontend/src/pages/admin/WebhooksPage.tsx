@@ -36,6 +36,7 @@ import {
   webhooksApi,
   formatApiError,
 } from "@/lib/api";
+import { parseHeaderLines } from "@/lib/headerLines";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
@@ -125,23 +126,6 @@ export function SubscriptionEditor({
     active: !!revealedSecret && revealedSecret !== secret,
   });
 
-  const parseHeaders = (): Record<string, string> | null => {
-    const lines = headers
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (lines.length === 0) return null;
-    const out: Record<string, string> = {};
-    for (const line of lines) {
-      const idx = line.indexOf(":");
-      if (idx < 1) continue;
-      const k = line.slice(0, idx).trim();
-      const v = line.slice(idx + 1).trim();
-      if (k) out[k] = v;
-    }
-    return Object.keys(out).length > 0 ? out : null;
-  };
-
   const mut = useMutation({
     mutationFn: async () => {
       if (existing) {
@@ -170,7 +154,7 @@ export function SubscriptionEditor({
         );
         // Write-only headers (#1579): an explicit ``{}`` clears, typed lines
         // replace, and an absent key keeps the stored values.
-        const typedHeaders = clearHeaders ? {} : parseHeaders();
+        const typedHeaders = clearHeaders ? {} : parseHeaderLines(headers);
         if (typedHeaders) body.headers = typedHeaders;
         // ``""`` removes the secret; absent keeps it.
         if (removeSecret) body.secret = "";
@@ -184,7 +168,7 @@ export function SubscriptionEditor({
         enabled,
         url: url.trim(),
         event_types: eventTypes.length > 0 ? eventTypes : null,
-        headers: parseHeaders(),
+        headers: parseHeaderLines(headers),
         timeout_seconds: timeoutSeconds,
         max_attempts: maxAttempts,
         // On create we let the server auto-generate a blank secret.

@@ -7,6 +7,11 @@ needs a live Sentinel so it's exercised in cluster e2e, not here.
 
 from __future__ import annotations
 
+import errno
+import socket
+
+import pytest
+
 from app.core.redis_client import _parse_sentinel_url, is_sentinel_url
 
 
@@ -130,3 +135,70 @@ def test_default_reaches_the_sentinel_hops() -> None:
 
     hop_kwargs = _sentinel_kwargs(None, _with_default_timeouts({}))
     assert hop_kwargs["socket_connect_timeout"] == DEFAULT_CONNECT_TIMEOUT_SECONDS
+
+
+def test_a_new_client_asks_first_the_sentinel_that_answered_last(monkeypatch) -> None:
+    # #7103 — Celery's addresses have the same names with a dot at the end, and
+    # share the memory with the clients of ``REDIS_URL``.
+    from redis.asyncio.sentinel import Sentinel
+    from redis.sentinel import Sentinel as SentinelSync
+
+    from app.core import redis_client
+
+    def in_turn(kind, dot: str = "") -> list[str]:
+        client = kind([(f"redis-{i}.x{dot}", 26379) for i in range(3)])
+        return [s.connection_pool.connection_kwargs["host"] for s in client.sentinels]
+
+    for kind in (Sentinel, SentinelSync):
+        monkeypatch.setattr(redis_client, "_answered_last", None)
+        assert in_turn(kind) == ["redis-0.x", "redis-1.x", "redis-2.x"]
+        redis_client._remember_who_answered(kind([("redis-1.x", 26379)]))
+        assert in_turn(kind) == ["redis-1.x", "redis-0.x", "redis-2.x"]
+        assert in_turn(kind, ".") == ["redis-1.x.", "redis-0.x.", "redis-2.x."]
+
+
+@pytest.mark.parametrize(
+    "why, asked_of_five",
+    [
+        (socket.gaierror(socket.EAI_AGAIN, "DNS did not answer"), 2),
+        (socket.gaierror(socket.EAI_NONAME, "its node is not ready"), 5),
+        (TimeoutError("its node is gone"), 5),
+        (ConnectionRefusedError(errno.ECONNREFUSED, "its pod starts"), 5),
+    ],
+    ids=lambda value: str(value.args[-1]) if isinstance(value, OSError) else None,
+)
+def test_only_dns_that_does_not_answer_ends_a_lookup_early(monkeypatch, why, asked_of_five) -> None:
+    # #7103 — a name that DNS has no answer for holds a lookup for seconds. The
+    # chart's three or five must not make it longer than the one name that Celery
+    # had before. When DNS answers, each Sentinel is asked, to the last.
+    from redis.backoff import NoBackoff
+    from redis.connection import Connection
+    from redis.exceptions import RedisError
+    from redis.retry import Retry
+    from redis.sentinel import MasterNotFoundError
+    from redis.sentinel import Sentinel as SentinelSync
+
+    from app.core import redis_client
+
+    asked: list[str] = []
+
+    def connect(self) -> None:
+        asked.append(self.host)
+        raise why
+
+    monkeypatch.setattr(redis_client, "_answered_last", None)
+    monkeypatch.setattr(Connection, "_connect", connect)
+    names = [f"redis-{i}.x." for i in range(5)]
+    once = {"retry": Retry(NoBackoff(), 0)}  # as celery_app.py has it
+    client = SentinelSync([(name, 26379) for name in names], sentinel_kwargs=once)
+    for _ in range(2):  # each lookup of a client begins anew
+        asked.clear()
+        with pytest.raises(MasterNotFoundError) as error:
+            client.discover_master("mymaster")
+        assert asked == names[:asked_of_five]
+        assert str(error.value).count("DNS had no answer for two others") == 5 - asked_of_five
+    # Outside a lookup each Sentinel is asked, whatever the last one met.
+    for sentinel in client.sentinels:
+        with pytest.raises(RedisError) as error:
+            sentinel.sentinel_masters()
+        assert "not asked" not in str(error.value)

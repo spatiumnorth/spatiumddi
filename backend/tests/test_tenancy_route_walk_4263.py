@@ -40,6 +40,7 @@ NON_IPAM_TENANT_AWARE_GET = {
     "/api/v1/search",
     "/api/v1/search/types",
     "/api/v1/ai/mcp",
+    "/api/v1/version",  # the version alone for a tenant user (#6317)
 }
 
 

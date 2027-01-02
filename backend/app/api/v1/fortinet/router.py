@@ -34,6 +34,7 @@ from app.models.dns import DNSServerGroup
 from app.models.fortinet import FortinetFirewall
 from app.models.ipam import IPSpace, Subnet
 from app.models.panos import FirewallObject
+from app.services.firewall_mirror import readable_ranges
 from app.services.fortinet.client import FortinetClient, FortinetClientError
 from app.services.integration_ownership import release_integration_rows
 
@@ -219,6 +220,8 @@ class DriftReport(BaseModel):
     objects_unlinked: int
     subnets_uncovered: int
     subnets_uncovered_cidrs: list[str]
+    # True when some ranges are left out: the caller may not read the subnet.
+    subnet_ranges_withheld: bool = False
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -464,7 +467,7 @@ async def list_objects(
 
 
 @router.get("/firewalls/{firewall_id}/drift", response_model=DriftReport)
-async def drift_report(firewall_id: uuid.UUID, db: DB, _: CurrentUser) -> DriftReport:
+async def drift_report(firewall_id: uuid.UUID, db: DB, current_user: CurrentUser) -> DriftReport:
     """Two-way drift between the firewall's address objects and IPAM."""
     f = await db.get(FortinetFirewall, firewall_id)
     if f is None:
@@ -505,13 +508,15 @@ async def drift_report(firewall_id: uuid.UUID, db: DB, _: CurrentUser) -> DriftR
             select(Subnet.id, Subnet.network).where(Subnet.space_id == f.ipam_space_id)
         )
     ).all()
-    uncovered = [str(net) for sid, net in space_subnets if sid not in covered_subnet_ids]
+    uncovered = [(sid, str(net)) for sid, net in space_subnets if sid not in covered_subnet_ids]
+    ranges = readable_ranges(current_user, uncovered)
 
     return DriftReport(
         objects_total=int(total),
         objects_unlinked=int(unlinked),
         subnets_uncovered=len(uncovered),
-        subnets_uncovered_cidrs=uncovered[:200],
+        subnets_uncovered_cidrs=ranges[:200],
+        subnet_ranges_withheld=len(ranges) < len(uncovered),
     )
 
 
@@ -532,7 +537,13 @@ async def test_connection(
             raise HTTPException(status_code=404, detail="Fortinet firewall not found")
         require_secret_for_changed_connection(
             stored,
-            {"host": body.host, "port": body.port, "api_token": body.api_token},
+            {
+                "host": body.host,
+                "port": body.port,
+                "api_token": body.api_token,
+                "verify_tls": body.verify_tls,
+                "ca_bundle_pem": body.ca_bundle_pem,
+            },
             destination=("host", "port"),
             secrets={"api_token": stored.api_token_encrypted},
         )

@@ -121,9 +121,11 @@ class OIDCConfig:
 
 
 # Module-level caches — keyed by provider id so invalidation can target a
-# single provider after an admin saves new config.
-_DISCOVERY_CACHE: dict[str, tuple[dict[str, Any], float]] = {}
-_JWKS_CACHE: dict[str, tuple[dict[str, Any], float]] = {}
+# single provider after an admin saves new config. Each entry also names the
+# URL it was read from: the invalidation reaches only the process that took the
+# save, and the others must not answer from the old address (#7133).
+_DISCOVERY_CACHE: dict[str, tuple[dict[str, Any], float, str]] = {}
+_JWKS_CACHE: dict[str, tuple[dict[str, Any], float, str]] = {}
 
 
 def invalidate_caches(provider_id: str) -> None:
@@ -133,7 +135,7 @@ def invalidate_caches(provider_id: str) -> None:
 
 async def _fetch_discovery(cfg: OIDCConfig, provider_id: str) -> dict[str, Any]:
     cached = _DISCOVERY_CACHE.get(provider_id) if provider_id else None
-    if cached and cached[1] > time.time():
+    if cached and cached[1] > time.time() and cached[2] == cfg.discovery_url:
         return cached[0]
     try:
         async with httpx.AsyncClient(timeout=10) as client:
@@ -145,13 +147,13 @@ async def _fetch_discovery(cfg: OIDCConfig, provider_id: str) -> dict[str, Any]:
     except ValueError as exc:
         raise OIDCServiceError(f"discovery response was not JSON: {exc}") from exc
     if provider_id:
-        _DISCOVERY_CACHE[provider_id] = (doc, time.time() + 3600)
+        _DISCOVERY_CACHE[provider_id] = (doc, time.time() + 3600, cfg.discovery_url)
     return doc
 
 
 async def _fetch_jwks(jwks_uri: str, provider_id: str) -> KeySetSerialization:
     cached = _JWKS_CACHE.get(provider_id) if provider_id else None
-    if cached and cached[1] > time.time():
+    if cached and cached[1] > time.time() and cached[2] == jwks_uri:
         return cast(KeySetSerialization, cached[0])
     try:
         async with httpx.AsyncClient(timeout=10) as client:
@@ -161,7 +163,7 @@ async def _fetch_jwks(jwks_uri: str, provider_id: str) -> KeySetSerialization:
     except httpx.HTTPError as exc:
         raise OIDCServiceError(f"JWKS fetch failed: {exc}") from exc
     if provider_id:
-        _JWKS_CACHE[provider_id] = (jwks, time.time() + 3600)
+        _JWKS_CACHE[provider_id] = (cast("dict[str, Any]", jwks), time.time() + 3600, jwks_uri)
     return jwks
 
 
@@ -242,6 +244,8 @@ async def exchange_code(
     except ValueError as exc:
         raise OIDCServiceError(f"token response was not JSON: {exc}") from exc
 
+    if not isinstance(tokens, dict):
+        raise OIDCServiceError("token response was not a JSON object")
     id_token = tokens.get("id_token")
     if not id_token:
         raise OIDCServiceError("no id_token in token response")
@@ -287,32 +291,52 @@ async def exchange_code(
                     userinfo_endpoint,
                     headers={"Authorization": f"Bearer {access_token}"},
                 )
-                if r.status_code == 200:
-                    for k, v in r.json().items():
+                if r.status_code == 200 and isinstance(info := r.json(), dict):
+                    for k, v in info.items():
                         merged.setdefault(k, v)
         except (httpx.HTTPError, ValueError):
             pass  # userinfo is optional
 
-    sub = merged.get("sub")
+    sub = _text_claim(merged, "sub")
     if not sub:
         raise OIDCServiceError("ID token missing 'sub' claim")
 
-    username_raw = merged.get(cfg.claim_username) or sub
     email = merged.get(cfg.claim_email)
-    display_name = merged.get(cfg.claim_display_name)
-    groups_raw = merged.get(cfg.claim_groups) or []
-    if isinstance(groups_raw, str):
-        groups = [groups_raw]
-    else:
-        groups = [str(g) for g in groups_raw]
 
     return ExternalAuthResult(
-        external_id=str(sub),
-        username=str(username_raw).strip(),
-        email=str(email) if email else None,
-        display_name=str(display_name) if display_name else None,
-        groups=groups,
+        external_id=sub,
+        username=(_text_claim(merged, cfg.claim_username) or sub).strip(),
+        email=email if isinstance(email, str) and email else None,
+        display_name=_text_claim(merged, cfg.claim_display_name),
+        groups=_groups_claim(merged, cfg.claim_groups),
     )
+
+
+def _text_claim(claims: dict[str, Any], name: str) -> str | None:
+    """A claim that names the person, as text, or None when absent or empty.
+
+    A whole number reads as its digits. Any other shape is refused: its printed
+    form is not a name. How long it may be is ``sync_external_user``'s to say.
+    """
+    value = claims.get(name)
+    if value is None or value in ("", [], {}):
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    raise OIDCServiceError(f"claim {name!r} is not text ({type(value).__name__})")
+
+
+def _groups_claim(claims: dict[str, Any], name: str) -> list[str]:
+    """The group names in a claim: one string, a list, or the keys of an object
+    (some providers send roles that way)."""
+    value = claims.get(name) or []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, dict)):
+        return [str(g) for g in value]
+    raise OIDCServiceError(f"claim {name!r} is not a list of group names ({type(value).__name__})")
 
 
 async def probe_discovery(
@@ -325,7 +349,10 @@ async def probe_discovery(
         return {"ok": False, "message": str(exc), "details": {}}
 
     try:
-        doc = await _fetch_discovery(cfg, str(provider.id))
+        # No provider id: ask the address now, and keep nothing (#7133). An
+        # unsaved provider has none to file it under, and a saved one must not
+        # read "OK" from a server that has since gone.
+        doc = await _fetch_discovery(cfg, "")
     except OIDCServiceError as exc:
         return {"ok": False, "message": str(exc), "details": {}}
 

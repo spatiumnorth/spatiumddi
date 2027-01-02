@@ -36,12 +36,27 @@ from app.models.ipam import IPAddress, IPBlock, Subnet
 from app.models.tailscale import TailscaleTenant
 from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.cname_conflict import find_record_insert_conflict
-from app.services.dns.record_ops import retract_address_dns
+from app.services.dns.mirror_record_ops import (
+    MirrorRecordChanges,
+    queue_mirror_record_changes,
+    release_unbound_mirror_zones,
+    remove_mirror_names,
+)
+from app.services.dns.record_ops import (
+    provision_zone_at_agentless_servers,
+    retract_address_dns,
+)
+from app.services.integration_claim import (
+    claim_address,
+    merged_custom_fields,
+    release_vanished,
+)
 from app.services.integration_ownership import (
     SpaceRelease,
     address_taken,
     addresses_in_space,
     move_stays_in_space,
+    networks_to_mirror,
     owned_addresses_in_space,
     owned_by_other_integration,
     owned_subnets_in_space,
@@ -258,6 +273,16 @@ async def _ensure_block_and_subnet(
         summary.warnings.append(f"unparseable CIDR on tenant: {cidr!r}")
         return None
     cidr_norm = str(net)
+    if not await networks_to_mirror(
+        db,
+        "tailscale_tenant_id",
+        tenant.id,
+        tenant.ipam_space_id,
+        [cidr_norm],
+        str,
+        summary.warnings,
+    ):
+        return None
 
     # #2577 — the overlay subnet in the tenant's own space only; one it owns
     # in another space (its old space, after a space change) is released.
@@ -347,13 +372,17 @@ async def _apply_addresses(
 
     # Claim pre-existing operator rows at desired addresses.
     desired_addrs = list(desired_map.keys())
+    claimed_dirty: set[Any] = set()
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
         existing = await addresses_in_space(db, tenant.ipam_space_id, desired_addrs)
         for row in existing:
             if row.tailscale_tenant_id == tenant.id:
-                continue  # already ours
+                claimed_dirty |= await claim_address(
+                    db, row, "tailscale_tenant_id", tenant.id, desired_map, summary.warnings
+                )
+                continue
             if row.tailscale_tenant_id is not None:
                 summary.warnings.append(
                     f"address {row.address} owned by another Tailscale tenant; not claiming"
@@ -364,9 +393,9 @@ async def _apply_addresses(
                     f"address {row.address} owned by another integration; not claiming"
                 )
                 continue
-            row.tailscale_tenant_id = tenant.id
-            if row.user_modified_at is None:
-                row.user_modified_at = datetime.now(UTC)
+            claimed_dirty |= await claim_address(
+                db, row, "tailscale_tenant_id", tenant.id, desired_map, summary.warnings
+            )
         await db.flush()
 
     # #2577 — the rows we may update, move and absence-delete: ours AND in
@@ -378,21 +407,14 @@ async def _apply_addresses(
         )
     }
 
-    dirty_subnets: set[Any] = {s.id for s in subnets if s.tailscale_tenant_id == tenant.id}
+    dirty_subnets: set[Any] = {
+        s.id for s in subnets if s.tailscale_tenant_id == tenant.id
+    } | claimed_dirty
 
-    gone: list[IPAddress] = []
-    for addr, row in current.items():
-        if addr not in desired_map:
-            dirty_subnets.add(row.subnet_id)
-            if row.user_modified_at is not None:
-                # Operator has invested edits; un-claim, leave the
-                # row as a "manually managed" entry rather than
-                # silently deleting their data.
-                row.tailscale_tenant_id = None
-                summary.addresses_updated += 1
-            else:
-                gone.append(row)
-                summary.addresses_deleted += 1
+    vanished = [row for addr, row in current.items() if addr not in desired_map]
+    dirty_subnets.update(row.subnet_id for row in vanished)
+    gone = await release_vanished(db, vanished, "tailscale_tenant_id", summary)
+    summary.addresses_deleted += len(gone)
     # #3200 — one retraction for the whole sweep, before the deletes flush.
     await retract_address_dns(db, [r.id for r in gone])
     for row in gone:
@@ -446,8 +468,9 @@ async def _apply_addresses(
                 # edits to soft fields don't lock these, since the
                 # tailnet metadata (last_seen, version, tags) is
                 # most useful when fresh.
-                if (row.custom_fields or {}) != d.custom_fields:
-                    row.custom_fields = d.custom_fields
+                wanted = merged_custom_fields(row, d.custom_fields, "tailscale_tenant_id")
+                if (row.custom_fields or {}) != wanted:
+                    row.custom_fields = wanted
                     changed = True
             if changed:
                 dirty_subnets.add(subnet.id)
@@ -555,8 +578,21 @@ async def _apply_synthetic_dns(
         summary.dns_skipped = True
         return
     if not summary.tailnet_domain:
+        # No machine has a name: the names of the last sync go (#7395).
+        summary.dns_records_deleted += await remove_mirror_names(
+            db, own_fk="tailscale_tenant_id", target_id=tenant.id, group_id=tenant.dns_group_id
+        )
         summary.dns_skipped = True
         return
+    # #7395 — a zone of a domain the source has left is handed to the operator.
+    await release_unbound_mirror_zones(
+        db,
+        own_fk="tailscale_tenant_id",
+        target_id=tenant.id,
+        bound_group_id=tenant.dns_group_id,
+        domain=summary.tailnet_domain,
+        host_names=[d.name or "" for d in devices],
+    )
 
     # BIND9 zone names canonically end with a trailing dot. Other
     # subsystems in this repo round-trip both shapes; we follow the
@@ -601,6 +637,8 @@ async def _apply_synthetic_dns(
         )
         db.add(zone)
         await db.flush()
+        # A server without an agent has to be given the zone before its records.
+        await provision_zone_at_agentless_servers(db, zone)
         summary.dns_zones_created += 1
 
     # Compute desired records.
@@ -622,10 +660,12 @@ async def _apply_synthetic_dns(
         # second won't show up in `desired_keys` and will be deleted.
         current_by_key.setdefault(key, r)
 
+    changes = MirrorRecordChanges()
     # Delete records no longer in the desired set.
     for key, row in current_by_key.items():
         if key in desired_keys:
             continue
+        changes.delete(row)
         await db.delete(row)
         summary.dns_records_deleted += 1
 
@@ -649,19 +689,21 @@ async def _apply_synthetic_dns(
             )
             continue
         fqdn = zone_name.rstrip(".") if label == "@" else f"{label}.{zone_name.rstrip('.')}"
-        db.add(
-            DNSRecord(
-                zone_id=zone.id,
-                name=label,
-                fqdn=fqdn,
-                record_type=rtype,
-                value=value,
-                ttl=_SYNTHESISED_RECORD_TTL,
-                auto_generated=True,
-                tailscale_tenant_id=tenant.id,
-            )
+        new_row = DNSRecord(
+            zone_id=zone.id,
+            name=label,
+            fqdn=fqdn,
+            record_type=rtype,
+            value=value,
+            ttl=_SYNTHESISED_RECORD_TTL,
+            auto_generated=True,
+            tailscale_tenant_id=tenant.id,
         )
+        db.add(new_row)
+        changes.creates.append(new_row)
         summary.dns_records_created += 1
+
+    await queue_mirror_record_changes(db, changes)
 
 
 # ── Entry point ───────────────────────────────────────────────────────
@@ -669,6 +711,15 @@ async def _apply_synthetic_dns(
 
 async def reconcile_tenant(db: AsyncSession, tenant: TailscaleTenant) -> ReconcileSummary:
     summary = ReconcileSummary(ok=False)
+    # #7395 — zones left behind by an unbind or a rebind. Needs nothing from the
+    # source, so it comes first, and commits before the fetch.
+    if await release_unbound_mirror_zones(
+        db,
+        own_fk="tailscale_tenant_id",
+        target_id=tenant.id,
+        bound_group_id=tenant.dns_group_id,
+    ):
+        await db.commit()
     # #2577 — a target whose IP space is in Trash syncs nothing: it would
     # rebuild its rows as live rows inside the trashed space.
     if await refuse_sync_into_trashed_space(db, tenant, summary):
@@ -720,6 +771,8 @@ async def reconcile_tenant(db: AsyncSession, tenant: TailscaleTenant) -> Reconci
     # DNS group. Skipped silently when the operator hasn't bound a
     # group; an existing operator-managed zone with the same name
     # is left alone (warning surfaced via summary.warnings).
+    # The group as it is now: it may have been changed during the fetch (#7395).
+    await db.refresh(tenant, ["dns_group_id"])
     await _apply_synthetic_dns(db, tenant, devices, summary)
 
     tenant.last_synced_at = datetime.now(UTC)

@@ -230,6 +230,15 @@ _ZONE_ID_COLUMNS: tuple[tuple[str, str | None, str], ...] = (
 )
 
 
+_ZONE_REFERENCE_NAMES = {
+    "ip_space": "space(s)",
+    "ip_block": "block(s)",
+    "subnet": "subnet(s)",
+    "ipam_template": "IPAM template(s)",
+    "ip_address": "address(es)",
+}
+
+
 def _strip_plan_zones(node: Any, dead: set[str]) -> bool:
     if not isinstance(node, dict):
         return False
@@ -247,9 +256,9 @@ async def prune_zone_ids(db: AsyncSession, zone_ids: Iterable[object]) -> None:
     """Remove ``zone_ids`` from every IPAM row that names a DNS zone (#3443).
 
     Called by every path that deletes a zone row (Trash purge, permanent
-    delete, the scheduled purge, a reverse-zone retirement, an importer's
-    overwrite, deleting the group a trashed zone belongs to, deleting the
-    Tailscale tenant / NetBird instance whose zones cascade with it). Raw UPDATEs, so
+    delete, the scheduled purge, a reverse-zone retirement, deleting the group
+    a trashed zone belongs to, deleting the Tailscale tenant / NetBird instance
+    whose zones cascade with it). Raw UPDATEs, so
     rows in the Trash lose the id too and a restore brings back no dead
     reference. Ids compare by their hex digits, so any spelling
     ``stored_zone_uuid`` resolves is matched, and the entries kept stay in
@@ -302,6 +311,30 @@ async def prune_zone_ids(db: AsyncSession, zone_ids: Iterable[object]) -> None:
             from sqlalchemy.orm.attributes import flag_modified  # noqa: PLC0415
 
             flag_modified(plan, "tree")
+
+
+async def count_zone_references(db: AsyncSession, zone_id: object) -> dict[str, int]:
+    """How many IPAM rows name ``zone_id`` as a DNS zone, per kind, leaving out
+    the kinds with none. Rows in the Trash count: a restore brings them back."""
+    zid = stored_zone_uuid(zone_id)
+    if zid is None:
+        return {}
+    out: dict[str, int] = {}
+    for table, text_col, list_col in _ZONE_ID_COLUMNS:
+        where = [f"""EXISTS (
+                SELECT 1 FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof({list_col}) = 'array' THEN {list_col} ELSE '[]'::jsonb END
+                ) x WHERE {norm_uuid_sql("x #>> '{}'")} = :id
+            )"""]
+        if text_col:
+            where.append(f"{norm_uuid_sql(text_col)} = :id")
+        count = await db.scalar(
+            text(f"SELECT count(*) FROM {table} WHERE {' OR '.join(where)}"),  # noqa: S608
+            {"id": zid.hex},
+        )
+        if count:
+            out[_ZONE_REFERENCE_NAMES[table]] = int(count)
+    return out
 
 
 async def prune_dead_zone_ids_asyncpg(conn: Any) -> None:

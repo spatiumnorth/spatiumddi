@@ -206,6 +206,8 @@ class MerakiClient:
         self._verify_tls = verify_tls
         self._ca_bundle_pem = ca_bundle_pem.strip()
         self._client: httpx.AsyncClient | None = None
+        # What ``find_client`` has read: network id → MAC address → client id.
+        self._seen: dict[str, dict[str, str]] = {}
 
     # ── Lifecycle ────────────────────────────────────────────────────
 
@@ -353,6 +355,17 @@ class MerakiClient:
                 )
             )
         return out
+
+    async def network_exists(self, network_id: str) -> bool:
+        """``GET /networks/{id}``. 404 for a network that was deleted, and for one that the
+        key has no access to any more."""
+        try:
+            await self._get_json(f"/networks/{network_id}")
+        except MerakiClientError as exc:
+            if exc.status_code == 404:
+                return False
+            raise
+        return True
 
     async def _fetch_vlans(self, network_id: str) -> list[dict[str, Any]]:
         """Raw ``GET /networks/{id}/appliance/vlans`` list.
@@ -566,18 +579,22 @@ class MerakiClient:
         """Return the Meraki client id whose MAC matches, or None.
 
         Scans ``GET /networks/{id}/clients`` over a 31-day timespan so a client
-        that hasn't been chatty in the last day is still resolvable.
+        that hasn't been chatty in the last day is still resolvable. The list of a
+        network is read once in the life of this object, which is one pass.
         """
         target = _normalise_mac(mac)
         if target is None:
             return None
-        params = {"perPage": 1000, "timespan": 2678400}
-        for c in await self._get_paginated(f"/networks/{network_id}/clients", params):
-            if _normalise_mac(str(c.get("mac") or "") or None) == target:
+        if network_id not in self._seen:
+            seen: dict[str, str] = {}
+            params = {"perPage": 1000, "timespan": 2678400}
+            for c in await self._get_paginated(f"/networks/{network_id}/clients", params):
+                key = _normalise_mac(str(c.get("mac") or "") or None)
                 client_id = str(c.get("id") or "").strip()
-                if client_id:
-                    return client_id
-        return None
+                if key is not None and client_id:
+                    seen.setdefault(key, client_id)
+            self._seen[network_id] = seen
+        return self._seen[network_id].get(target)
 
     async def get_client_policy(self, network_id: str, client_id: str) -> _MerakiClientPolicy:
         """``GET /networks/{id}/clients/{client_id}/policy``."""

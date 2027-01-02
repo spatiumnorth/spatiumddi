@@ -66,6 +66,12 @@ services:
       # HEARTBEAT_INTERVAL: "30"
       # LONGPOLL_TIMEOUT: "30"
       # RIB_POLL_INTERVAL: "30"
+
+      # ── BMP (#4625) ───────────────────────────────────────────────
+      # The collector listens on TCP/BMP_PORT only while a BMP router is
+      # configured, and accepts only those routers' addresses.
+      BMP_PORT: "${BMP_PORT:-1790}"
+      # BMP_LISTEN_ADDRESS: "192.0.2.10"   # default: every address
     volumes:
       - lg_agent_state:/var/lib/spatium-lg-agent
       # Private-CA / self-signed control plane: the CA TLS_CA_PATH names.

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import ipaddress
@@ -10,11 +11,11 @@ import re
 import uuid
 import zipfile
 import zlib
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, cast
 
 import structlog
 from fastapi import (
@@ -37,10 +38,9 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, not_, or_, select
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy import update as sa_update
 from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -54,8 +54,16 @@ from app.api.pagination import (
     paginate,
 )
 from app.api.pre_body_auth import PreBodyAuthUploadRoute
-from app.api.v1._common import WinRMSettings, winrm_settings_from_blob
+from app.api.v1._common import (
+    WinRMSettings,
+    readable_credentials,
+    stored_credentials_or_422,
+    unreadable_credentials,
+    verify_tls_from_blob,
+    winrm_settings_from_blob,
+)
 from app.config import settings
+from app.core.address_text import parse_address, parse_network
 from app.core.agent_wake import (
     appliance_channel,
     collect_wake,
@@ -64,16 +72,19 @@ from app.core.agent_wake import (
 )
 from app.core.celery_dispatch import dispatch
 from app.core.content_disposition import content_disposition
-from app.core.crypto import decrypt_dict, encrypt_dict, encrypt_str
+from app.core.crypto import encrypt_dict, encrypt_str
 from app.core.dns_names import (
     admin_email_error,
     bind_check_names_error,
+    canonical_record_fields,
+    dns_form_target,
     primary_ns_error,
     record_value_error,
     validate_fqdn,
     validate_hostname,
     validate_record_owner,
 )
+from app.core.json_equality import json_equal
 from app.core.permissions import (
     _token_grants_for,
     is_effective_superadmin,
@@ -88,8 +99,15 @@ from app.core.permissions import (
 )
 from app.core.responses import CsvResponse, DnsZoneResponse, ZipResponse
 from app.core.stored_secret_guard import (
+    VERIFY_TLS_DEFAULTS,
+    WINRM_TLS_DEFAULTS,
+    checked_credential_block,
+    require_secret_for_changed_connection,
+    require_secret_for_new_winrm_port,
+    require_secret_for_weaker_tls,
     require_secret_with_destination_change,
     sent_server_credential,
+    winrm_port,
 )
 from app.core.update_nulls import (
     AUDIT_INCOMPLETE_KEY,
@@ -97,19 +115,27 @@ from app.core.update_nulls import (
     audit_deleted_row,
     audit_diff,
     audit_value,
+    changed_keys,
     resolve_update_changes,
 )
-from app.drivers._winrm import validate_transport, winrm_settings_diff
+from app.drivers._winrm import ps_error_text, validate_transport, winrm_settings_diff
 from app.drivers.dns import _DRIVERS as _DNS_DRIVERS
 from app.drivers.dns import (
+    CLOUD_DNS_DRIVERS,
     CREDENTIALED_DNS_DRIVERS,
     TOPOLOGY_PULL_DRIVERS,
+    blocklist_capable,
     get_driver,
     is_agentless,
     supports_topology_pull,
     ttl_refusal,
 )
-from app.drivers.dns.base import DynamicUpdateCaps, UpdateAclConflictError, UpdateAclEntry
+from app.drivers.dns.base import (
+    DynamicUpdateCaps,
+    RecordData,
+    UpdateAclConflictError,
+    UpdateAclEntry,
+)
 from app.drivers.dns.windows import test_winrm_credentials
 from app.models.appliance import ApplianceCertificate
 from app.models.audit import AuditLog
@@ -146,6 +172,8 @@ from app.models.dns import (
     dnssec_algorithm_name,
 )
 from app.models.metrics import DNSMetricSample
+from app.services import service_loss
+from app.services.agents.config_apply import held_zone_state
 from app.services.agents.container_oom import daemon_reported_by
 from app.services.agents.daemon_state import is_not_serving
 from app.services.agents.memory_status import (
@@ -156,6 +184,7 @@ from app.services.agents.memory_status import (
     memory_history,
 )
 from app.services.agents.spool_status import SpoolStatus
+from app.services.agents.version_skew import VersionSkew, dns_server_skew
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_risky import DeleteZoneArgs
 from app.services.api_token_scopes import read_only_post, token_outbound, token_write
@@ -165,15 +194,20 @@ from app.services.appliance.group_names import (
 )
 from app.services.appliance.tls import certificate_store_location
 from app.services.approvals.gate import gate_or_execute
+from app.services.audit_chain import lock_audit_chain
 from app.services.dns import (
+    agentless_held,
     answer_filter,
     dnssec_policy_support,
     dnssec_signers,
     option_support,
+    signed_zone_ttl,
     technitium_api_apex,
     technitium_api_scope,
+    view_coverage,
 )
 from app.services.dns.agent_instance import duplicate_active as duplicate_agent_active
+from app.services.dns.blocklist_coverage import unapplied_blocklist_warning
 from app.services.dns.bundle_dirty import mark_bundles_dirty
 from app.services.dns.cname_conflict import (
     APEX_CNAME_DETAIL,
@@ -233,6 +267,7 @@ from app.services.dns.new_object_defaults import (
     default_zone_ttl,
     load_dns_defaults,
 )
+from app.services.dns.ns_address import apex_ns_warning
 from app.services.dns.powerdns_alias import (
     ALIAS_NO_FORWARDER_MESSAGE,
     alias_resolver,
@@ -245,8 +280,13 @@ from app.services.dns.record_ops import (
     enqueue_record_op,
     enqueue_record_ops_batch,
     enqueue_record_ops_bulk,
+    note_zones_seen_at_provider,
     queued_op_counts,
     record_op_payload,
+    refused_zone_changes,
+    resolve_primary_server,
+    zone_create_in_trash_where,
+    zone_not_on_server_message,
 )
 from app.services.dns.resolver_presets import (
     all_presets,
@@ -260,6 +300,7 @@ from app.services.dns.reverse_zone import (
 )
 from app.services.dns.scheduled_changes import record_fingerprint
 from app.services.dns.scheduled_changes import record_label as scheduled_record_label
+from app.services.dns.scheduled_changes import run_order as scheduled_run_order
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.server_move import (
     CATALOG_UNSUPPORTED_DRIVERS,
@@ -268,21 +309,21 @@ from app.services.dns.server_move import (
     ServerMoveResult,
     catalog_unsupported_message,
     classless_zone_refusal,
-    elect_primary,
     ensure_group_catalog_compatible,
     ensure_group_classless_compatible,
     ensure_group_dnssec_policy_compatible,
-    ensure_group_powerdns_compatible,
     ensure_group_record_types_compatible,
     ensure_group_single_driver,
     ensure_group_views_compatible,
+    ensure_group_zone_types_compatible,
     lock_server_row,
     move_server_to_group,
-    powerdns_zone_type_refusal,
     record_type_refusal,
+    served_zone_type_refusal,
     views_refusal,
     views_unsupported_message,
 )
+from app.services.dns.server_removal import mark_removing, start_removals
 from app.services.dns.server_resync import resync_after_reenable
 from app.services.dns.technitium_options import (
     allow_query_problem as technitium_query_problem,
@@ -311,6 +352,7 @@ from app.services.dns.tld_registry import (
 from app.services.dns.tsig import (
     RESERVED_TSIG_PREFIX,
     group_key_names,
+    group_view_descriptors,
     normalize_tsig_name,
     rotate_group_tsig_key,
     tsig_secret_problem,
@@ -319,6 +361,7 @@ from app.services.dns.tsig import (
 from app.services.dns.tsig_algorithms import key_refusal as tsig_key_refusal
 from app.services.dns.view_collisions import RenderGuard
 from app.services.dns.zone_apex import apex_name_length_error, served_apex_for_zones
+from app.services.dns.zone_citations import ZONE_CITING_FIELDS
 from app.services.dns.zone_forward_transport import zone_forward_transport_refusal
 from app.services.dns.zone_guards import soa_field_error, zone_name_taken
 from app.services.dns.zone_move import (
@@ -357,6 +400,7 @@ from app.services.ipam.zone_binding import prune_group_ids, prune_zone_ids
 from app.services.lock_order import (
     address_ids_of_records,
     lock_addresses_before,
+    lock_dns_group_names,
     lock_zone_rows,
 )
 from app.services.log_stream_forward import prune_filter_ids
@@ -438,6 +482,7 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /groups/{group_id}/tsig-keys/{key_id}/rotate": _G,
     "DELETE /groups/{group_id}/tsig-keys/{key_id}": _G,
     "GET /groups/{group_id}/memory-estimate": _G,
+    "GET /groups/{group_id}/blocklist-coverage": _G,
     "GET /groups/{group_id}/views": _G,
     "POST /groups/{group_id}/views": _G,
     "PUT /groups/{group_id}/views/{view_id}": _G,
@@ -459,6 +504,7 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /groups/{group_id}/zones/{zone_id}/dnssec/unsign": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/dnssec/rollover": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/dnssec/ack-ds-change": _Z,
+    "POST /groups/{group_id}/zones/{zone_id}/dnssec/ds-removed": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/move/preview": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/move/commit": _Z,
     "GET /zone-templates": _Z,
@@ -853,6 +899,12 @@ class ServerGroupResponse(BaseModel):
     # loads is too heavy for the list); null there and for non-BIND9 groups.
     # ``GET /groups/{id}/memory-estimate`` returns the same object.
     memory_estimate: DNSMemoryEstimateResponse | None = None
+    # #6159 — what a zone in this group can be, so a form offers only that.
+    # False when a server in the group has no DNSSEC signing: the sign
+    # endpoint and ``dnssec_enabled`` answer 422 there.
+    dnssec_signing_supported: bool = True
+    # Zone types a zone in this group cannot be given (create or change), 422.
+    unsupported_zone_types: list[str] = []
     created_at: datetime
     modified_at: datetime
 
@@ -865,6 +917,7 @@ class ServerGroupResponse(BaseModel):
         drivers: list[str] | None = None,
         warnings: list[str] | None = None,
         has_views: bool = False,
+        windows_writes: bool = False,
     ) -> ServerGroupResponse:
         return cls(
             id=g.id,
@@ -896,9 +949,42 @@ class ServerGroupResponse(BaseModel):
                     drivers or [], g, option_support.GROUP_FIELDS
                 ).items()
             },
+            dnssec_signing_supported=set(drivers or []) <= dnssec_signers.SIGNING_DRIVERS,
+            # #7086 — a hosted provider is given primary zones only.
+            unsupported_zone_types=(
+                _windows_unsupported_zone_types()
+                if windows_writes
+                else (
+                    ["secondary", "stub", "forward"]
+                    if CLOUD_DNS_DRIVERS.intersection(drivers or [])
+                    else []
+                )
+            ),
             created_at=g.created_at,
             modified_at=g.modified_at,
         )
+
+
+def _windows_unsupported_zone_types() -> list[str]:
+    creatable = get_driver("windows_dns").capabilities()["creatable_zone_types"]
+    return [t for t in ("primary", "secondary", "stub", "forward") if t not in creatable]
+
+
+async def _groups_with_windows_writes(db: DB, group_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+    """Which of these groups hold a Windows DNS server with credentials, the
+    ones whose zones SpatiumDDI creates on the server (#6159)."""
+    if not group_ids:
+        return set()
+    rows = await db.execute(
+        select(DNSServer.group_id)
+        .where(
+            DNSServer.group_id.in_(group_ids),
+            DNSServer.driver == "windows_dns",
+            DNSServer.credentials_encrypted.is_not(None),
+        )
+        .distinct()
+    )
+    return {gid for (gid,) in rows.all()}
 
 
 CATALOG_VIEWS_WARNING = (
@@ -1038,6 +1124,22 @@ class WindowsCredentialsInput(BaseModel):
         return v
 
 
+def _refuse_windows_api_settings(driver: str, *, api_port: int | None, api_key: str | None) -> None:
+    """422 an rndc / REST API port or key on a Windows DNS server (#6159).
+
+    The driver reads neither: it writes over WinRM (``windows_credentials``)
+    or RFC 2136 on ``port``.
+    """
+    if driver == "windows_dns" and (api_port is not None or api_key):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "api_port and api_key do not apply to a Windows DNS server; "
+                "its WinRM port belongs in windows_credentials."
+            ),
+        )
+
+
 class ServerCreate(BaseModel):
     name: str
     driver: str = "bind9"
@@ -1087,6 +1189,9 @@ class ServerUpdate(BaseModel):
     status: str | None = None
     notes: str | None = None
     is_enabled: bool | None = None
+    # #7379 — accept that the change leaves a server group with zones without a
+    # working server; without it such a change is a 409.
+    acknowledge_service_loss: bool = False
     # #934 — move this server to another server group. Same contract as the
     # DHCP side's ``server_group_id``: omitted / null leaves it alone,
     # re-sending the current group is a no-op. The handler routes it through
@@ -1111,6 +1216,11 @@ class ServerUpdate(BaseModel):
     # Cloud DNS driver credentials (issue #37). Same contract as the
     # windows block: None = leave alone, {} = clear, dict = replace.
     cloud_credentials: dict[str, Any] | None = None
+
+    @field_validator("windows_credentials")
+    @classmethod
+    def _well_formed_block(cls, v: Any) -> Any:
+        return checked_credential_block(WindowsCredentialsInput, v)
 
     @field_validator("driver")
     @classmethod
@@ -1156,6 +1266,9 @@ class ServerResponse(BaseModel):
     # null otherwise). Lets the edit dialog show what is stored, so an
     # untouched save sends nothing and keeps it. Never carries the secrets.
     winrm_settings: WinRMSettings | None = None
+    # The stored certificate check of a technitium_api server with readable
+    # credentials (null otherwise), so the edit dialog shows what is stored.
+    verify_tls: bool | None = None
     is_agentless: bool
     # Agent-state fields used by the Server Detail modal — surfacing
     # these lets operators answer "what's this server doing right now"
@@ -1165,6 +1278,10 @@ class ServerResponse(BaseModel):
     last_seen_ip: str | None
     # #2078 — the agent's own version; NULL = never reported (UNKNOWN).
     agent_version: str | None = None
+    # #5941 — derived, never stored: ``agent_version`` against the control
+    # plane's release. ``unknown`` for a dev / nightly / unreported version,
+    # ``not_applicable`` for a driver that has no agent.
+    version_skew: VersionSkew
     last_config_etag: str | None
     pending_approval: bool
     # #4173 — a delete was requested and the worker is still removing the
@@ -1174,6 +1291,11 @@ class ServerResponse(BaseModel):
     # Per-server maintenance mode (issue #182).
     maintenance_mode: bool = False
     maintenance_started_at: datetime | None = None
+    # #6052 — the driver renders the blocklists of its group.
+    applies_blocklists: bool = True
+    # #6052 — set only on the answer to a save that moved the server, or
+    # changed its driver, into a group whose lists it does not apply.
+    move_warnings: list[str] = Field(default_factory=list)
     # #882 — last config-apply verdict reported by the agent.
     # ``ok`` / ``reverted`` / ``revert_failed`` / ``no_previous``; NULL when
     # the agent has never reported (a pre-#882 agent, or an agentless driver
@@ -1261,6 +1383,7 @@ class ServerResponse(BaseModel):
             port=s.port,
             api_port=s.api_port,
             roles=list(s.roles or []),
+            applies_blocklists=blocklist_capable(s.driver),
             status=s.status,
             is_enabled=s.is_enabled,
             last_sync_at=s.last_sync_at,
@@ -1272,11 +1395,17 @@ class ServerResponse(BaseModel):
                 if s.driver == "windows_dns"
                 else None
             ),
+            verify_tls=(
+                verify_tls_from_blob(s.credentials_encrypted)
+                if s.driver == "technitium_api"
+                else None
+            ),
             is_agentless=is_agentless(s.driver),
             agent_id=s.agent_id,
             last_seen_at=s.last_seen_at,
             last_seen_ip=s.last_seen_ip,
             agent_version=s.agent_version,
+            version_skew=dns_server_skew(s.driver, s.agent_version),
             last_config_etag=s.last_config_etag,
             pending_approval=s.pending_approval,
             removing=s.removing_at is not None,
@@ -1400,6 +1529,8 @@ class ServerOptionsUpdate(BaseModel):
     recursion_enabled: bool | None = None
     allow_recursion: list[str] | None = None
     dnssec_validation: str | None = None
+    # #5976 — BIND9 ``trust-anchor-telemetry`` (RFC 8145); off unless opted in.
+    trust_anchor_telemetry: bool | None = None
     notify_enabled: str | None = None
     also_notify: list[str] | None = None
     allow_notify: list[str] | None = None
@@ -1407,6 +1538,8 @@ class ServerOptionsUpdate(BaseModel):
     allow_query_cache: list[str] | None = None
     allow_transfer: list[str] | None = None
     blackhole: list[str] | None = None
+    # #3570: BIND address-match list; empty = unset (BIND's own ``none``)
+    allow_update_forwarding: list[str] | None = None
     query_log_enabled: bool | None = None
     # Issue #914 — BIND9 only, and only alongside query logging (see the
     # 422 in ``update_options``).
@@ -1443,6 +1576,9 @@ class ServerOptionsUpdate(BaseModel):
     ixfr_from_differences: str | None = None
     max_journal_size: int | None = Field(default=None, ge=4096, le=1099511627776)
     notify_defer: int | None = Field(default=None, ge=1, le=86400)
+    stale_refresh_time: int | None = Field(default=None, ge=0, le=86400)
+    max_recursion_queries: int | None = Field(default=None, ge=1, le=1000)
+    max_query_count: int | None = Field(default=None, ge=1, le=10000)
     # dnsdist front for PowerDNS (#146 Phase 2)
     dnsdist_enabled: bool | None = None
     dnsdist_max_qps_per_client: int | None = Field(default=None, ge=1, le=1000000)
@@ -1570,6 +1706,7 @@ class ServerOptionsResponse(BaseModel):
     recursion_enabled: bool
     allow_recursion: list[str]
     dnssec_validation: str
+    trust_anchor_telemetry: bool = False
     notify_enabled: str
     also_notify: list[str]
     allow_notify: list[str]
@@ -1577,6 +1714,7 @@ class ServerOptionsResponse(BaseModel):
     allow_query_cache: list[str]
     allow_transfer: list[str]
     blackhole: list[str]
+    allow_update_forwarding: list[str]
     dnstap: DnstapSettings | None = None
     query_log_enabled: bool
     response_log_enabled: bool
@@ -1605,6 +1743,9 @@ class ServerOptionsResponse(BaseModel):
     ixfr_from_differences: str | None
     max_journal_size: int | None
     notify_defer: int | None
+    stale_refresh_time: int | None
+    max_recursion_queries: int | None
+    max_query_count: int | None
     dnsdist_enabled: bool
     dnsdist_max_qps_per_client: int | None
     dnsdist_action: str
@@ -1681,6 +1822,9 @@ class AclUpdate(BaseModel):
     name: str | None = None
     description: str | None = None
     entries: list[AclEntryCreate] | None = None
+    # #7378 — accept that clients no view matches are refused; without it a
+    # change that takes clients out of every view is a 409.
+    acknowledge_refused_clients: bool = False
 
 
 class AclResponse(BaseModel):
@@ -1719,6 +1863,9 @@ class ViewCreate(BaseModel):
     deny_answer_private: bool = False
     deny_answer_ranges: list[str] | None = None
     deny_answer_except_from: list[str] | None = None
+    # #7378 — accept that clients no view matches are refused; without it a
+    # change that takes clients out of every view is a 409.
+    acknowledge_refused_clients: bool = False
 
     @field_validator("forward_policy")
     @classmethod
@@ -1747,6 +1894,9 @@ class ViewUpdate(BaseModel):
     deny_answer_private: bool | None = None
     deny_answer_ranges: list[str] | None = None
     deny_answer_except_from: list[str] | None = None
+    # #7378 — accept that clients no view matches are refused; without it a
+    # change that takes clients out of every view is a 409.
+    acknowledge_refused_clients: bool = False
 
     @field_validator("forward_policy")
     @classmethod
@@ -1841,7 +1991,8 @@ def resolved_zone_kind(name: str, kind: str | None, zone_type: str) -> str:
 
 def _validate_masters_format(v: list[str] | None) -> list[str]:
     """Validate each ``masters`` entry is a bare IP or ``ip@port`` — the only
-    shapes the BIND9 ``masters { ... };`` renderer accepts. Rejects anything
+    shapes the BIND9 ``masters { ... };`` renderer accepts; a zone index
+    (``%eth0``) only on a link-local address. Rejects anything
     carrying named-config metacharacters (``;`` ``{`` ``}`` whitespace, etc.)
     so a crafted value can't be injected into the rendered server config
     (issue #336 — config-injection hardening)."""
@@ -1852,10 +2003,11 @@ def _validate_masters_format(v: list[str] | None) -> list[str]:
             continue
         host, sep, port = entry.partition("@")
         try:
-            ipaddress.ip_address(host)
+            parse_address(host, zone_ok=True)
         except ValueError as exc:
+            reason = f": {exc}" if "%" in host else ""
             raise ValueError(
-                f"master {entry!r} must be a bare IPv4/IPv6 address (optionally 'ip@port')"
+                f"master {entry!r} must be a bare IPv4/IPv6 address (optionally 'ip@port'){reason}"
             ) from exc
         if sep and (not (port.isascii() and port.isdigit()) or not (1 <= int(port) <= 65535)):
             raise ValueError(f"master {entry!r}: port must be an integer in 1..65535")
@@ -2038,6 +2190,9 @@ class ZoneCreate(BaseModel):
     allow_transfer: list[str] | None = None
     also_notify: list[str] | None = None
     notify_enabled: str | None = None
+    # #3570: BIND address-match list; a secondary zone's own update-forwarding
+    # grant (null inherits the group's).
+    allow_update_forwarding: list[str] | None = None
     # Forward-zone fields. Required when ``zone_type == "forward"``;
     # ignored otherwise.
     forwarders: list[str] = []
@@ -2151,6 +2306,9 @@ class ZoneUpdate(BaseModel):
     allow_transfer: list[str] | None = None
     also_notify: list[str] | None = None
     notify_enabled: str | None = None
+    # #3570: BIND address-match list; a secondary zone's own update-forwarding
+    # grant (null inherits the group's).
+    allow_update_forwarding: list[str] | None = None
     # Dynamic-update (RFC 2136) ACL toggle (issue #641). The ACL rows
     # themselves are managed through the dedicated
     # ``/zones/{id}/update-acl`` endpoint; this flag gates whether they
@@ -2282,6 +2440,7 @@ class ZoneResponse(BaseModel):
     allow_transfer: list[str] | None
     also_notify: list[str] | None
     notify_enabled: str | None
+    allow_update_forwarding: list[str] | None
     forwarders: list[str]
     forward_only: bool
     # #2121 — the forward zone's own upstream transport; not the group's.
@@ -2295,6 +2454,8 @@ class ZoneResponse(BaseModel):
     # disable edit/delete controls; the API enforces it on the
     # write paths regardless of UI state.
     tailscale_tenant_id: uuid.UUID | None = None
+    # The same for a NetBird zone (#6558: the UI offers no scheduled change).
+    netbird_instance_id: uuid.UUID | None = None
     customer_id: uuid.UUID | None = None
     tags: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
@@ -2321,6 +2482,10 @@ class ZoneResponse(BaseModel):
     # server (agentless API): SpatiumDDI will not keep it signed. Derived at
     # serialisation.
     dnssec_unmanaged_warning: bool = False
+    # #6157 — set when the zone is not on its group's agentless server yet:
+    # one sentence saying so, with the server's refusal when a create failed.
+    # Derived at serialisation from ``agentless_create_due_at`` / ``_error``.
+    provider_create_warning: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -2354,6 +2519,8 @@ async def _zones_out(db: DB, zones: Sequence[DNSZone]) -> list[ZoneResponse]:
         row.name_scope = scope.scope
         row.dnssec_multi_signer = bool(z.dnssec_enabled) and z.group_id in multi
         row.dnssec_unmanaged_warning = bool(z.dnssec_enabled) and z.group_id in unmanaged
+        # Whoever is served the zone reads zones, so gets the server's answer.
+        row.provider_create_warning = zone_not_on_server_message(z, with_answer=True)
         row.name_scope_detail = ZoneNameScopeDetail(
             scope=scope.scope,
             reason=scope.reason,
@@ -2406,6 +2573,14 @@ class RecordCreate(BaseModel):
         # An RFC 2317 delegation owner (``64/26``) passes by shape here and is
         # held to NS / DS in a classless child's parent by the handlers' check-names (#4166).
         return validate_record_owner(v, field="record name", allow_classless=True)
+
+    @model_validator(mode="after")
+    def _stored_form(self) -> RecordCreate:
+        # #6749 — every way of typing a new record builds one of these.
+        self.value, self.priority, self.weight, self.port = canonical_record_fields(
+            self.record_type, self.value, self.priority, self.weight, self.port
+        )
+        return self
 
 
 class RecordUpdate(BaseModel):
@@ -2485,6 +2660,10 @@ class RecordResponse(BaseModel):
     # Always None for agent-based groups (their ops apply asynchronously
     # by design) and on a clean agentless apply.
     provider_warning: str | None = None
+    # #6242 — set on a create / update that leaves an apex NS record of a
+    # BIND9 zone with no address inside the zone. The record is saved, but
+    # BIND does not serve it until the address exists.
+    zone_warning: str | None = None
 
     model_config = {"from_attributes": True}
 
@@ -2597,6 +2776,8 @@ def _agentless_op_warning(op: Any) -> str | None:
     error = getattr(op, "last_error", None)
     if not error:
         return None
+    if agentless_held.is_held_message(error):
+        return error
     if op.state == "failed":
         return f"DNS provider rejected this change and retries are exhausted: {error}"
     return f"DNS provider did not accept this change yet; it is scheduled for retry: {error}"
@@ -2686,6 +2867,29 @@ def _normalize_record_struct_fields(
             detail=f"{rtype} records do not take {', '.join(extra)}",
         )
     return None, None, None
+
+
+def _drop_stray_struct_fields(
+    record_type: str,
+    priority: int | None,
+    weight: int | None,
+    port: int | None,
+    named: Collection[str],
+) -> tuple[int | None, int | None, int | None]:
+    """An edit's priority / weight / port without the stored numbers the type
+    does not take, unless the edit names them (#7117).
+
+    A row imported before the fix can hold one (Linode sends ``priority: 0``
+    for every record); refusing it would refuse a change of the value or TTL.
+    """
+    takes = {"MX": ("priority",), "SRV": ("priority", "weight", "port")}.get(
+        record_type.upper(), ()
+    )
+
+    def keep(field: str, value: int | None) -> int | None:
+        return value if field in takes or field in named else None
+
+    return keep("priority", priority), keep("weight", weight), keep("port", port)
 
 
 def _validate_soa_field(v: str | None, field: str | None = None) -> str:
@@ -2829,8 +3033,11 @@ async def list_groups(db: DB, current_user: CurrentUser) -> list[ServerGroupResp
     drivers = await _drivers_by_group(db, [g.id for g in groups])
     warns = await _scope_warnings_by_group(db, [g.id for g in groups], drivers)
     with_views = await _groups_with_views(db, [g.id for g in groups])
+    win = await _groups_with_windows_writes(db, [g.id for g in groups])
     return [
-        ServerGroupResponse.from_model(g, drivers.get(g.id), warns.get(g.id), g.id in with_views)
+        ServerGroupResponse.from_model(
+            g, drivers.get(g.id), warns.get(g.id), g.id in with_views, g.id in win
+        )
         for g in groups
     ]
 
@@ -2886,6 +3093,7 @@ async def get_group(group_id: uuid.UUID, db: DB, _: CurrentUser) -> ServerGroupR
         drivers.get(group.id),
         warns.get(group.id),
         group.id in await _groups_with_views(db, [group.id]),
+        group.id in await _groups_with_windows_writes(db, [group.id]),
     )
     est = await group_memory_estimate(db, group.id)
     if est is not None:
@@ -2998,6 +3206,7 @@ async def update_group(
         drivers.get(group.id),
         warns.get(group.id),
         group.id in await _groups_with_views(db, [group.id]),
+        group.id in await _groups_with_windows_writes(db, [group.id]),
     )
 
 
@@ -3040,6 +3249,7 @@ async def rotate_group_key(
         drivers.get(group.id),
         warns.get(group.id),
         group.id in await _groups_with_views(db, [group.id]),
+        group.id in await _groups_with_windows_writes(db, [group.id]),
     )
 
 
@@ -3170,13 +3380,51 @@ async def delete_group(group_id: uuid.UUID, db: DB, current_user: SuperAdmin) ->
 # ── DNS Server endpoints ────────────────────────────────────────────────────
 
 
+class BlocklistCoverageResponse(BaseModel):
+    warning: str | None
+
+
+@router.get("/groups/{group_id}/blocklist-coverage", response_model=BlocklistCoverageResponse)
+async def blocklist_coverage(
+    group_id: uuid.UUID,
+    db: DB,
+    current_user: CurrentUser,
+    driver: str = Query(..., description="Driver of the server about to join the group"),
+) -> BlocklistCoverageResponse:
+    """Asked before a server is moved or added into this group (#6052): would
+    it leave the group's blocklists unapplied? ``warning`` is null when it
+    would not, and for a caller who may not read blocklists."""
+    group = await _require_group(group_id, db)
+    if driver not in VALID_DRIVERS:
+        raise HTTPException(
+            status_code=422, detail=f"driver must be one of {sorted(VALID_DRIVERS)}"
+        )
+    return BlocklistCoverageResponse(
+        warning=await unapplied_blocklist_warning(db, current_user, group, driver)
+    )
+
+
 @router.get("/groups/{group_id}/servers", response_model=list[ServerResponse])
-async def list_servers(group_id: uuid.UUID, db: DB, _: CurrentUser) -> list[ServerResponse]:
+async def list_servers(
+    group_id: uuid.UUID,
+    db: DB,
+    _: CurrentUser,
+    version_skew: list[VersionSkew] | None = Query(
+        None,
+        description=(
+            "Keep only servers with one of these verdicts (repeatable). "
+            "``behind`` + ``ahead`` is every agent on another release."
+        ),
+    ),
+) -> list[ServerResponse]:
     await _require_group(group_id, db)
     result = await db.execute(
         select(DNSServer).where(DNSServer.group_id == group_id).order_by(DNSServer.name)
     )
-    return [ServerResponse.from_model(s) for s in result.scalars().all()]
+    rows = [ServerResponse.from_model(s) for s in result.scalars().all()]
+    if version_skew:
+        rows = [r for r in rows if r.version_skew in version_skew]
+    return rows
 
 
 async def _validate_driver_credentials(driver: str, creds: dict[str, Any]) -> None:
@@ -3271,7 +3519,7 @@ async def create_server(
         )
         await ensure_group_catalog_compatible(db, group, body.driver)
         await ensure_group_classless_compatible(db, group, body.driver)
-        await ensure_group_powerdns_compatible(db, group, body.driver)  # #4570
+        await ensure_group_zone_types_compatible(db, group, body.driver)  # #4570
         await ensure_group_dnssec_policy_compatible(db, group, body.driver)
         await ensure_group_views_compatible(db, group, body.driver)
         await ensure_group_record_types_compatible(db, group, body.driver)  # #5827
@@ -3309,6 +3557,8 @@ async def create_server(
         data["is_primary"] = True
 
     server = DNSServer(**data)
+
+    _refuse_windows_api_settings(body.driver, api_port=body.api_port, api_key=body.api_key)
 
     # Windows-only optional credential block. Driver-check + both-fields
     # required on first set — mirror DHCP.
@@ -3418,10 +3668,22 @@ async def update_server(
     current_user: SuperAdmin,
 ) -> ServerResponse:
     server = await _require_server(group_id, server_id, db)
+    # #7155 — how the server reached its provider, before this request changes it.
+    was = SimpleNamespace(
+        id=server.id,
+        name=server.name,
+        driver=server.driver,
+        host=server.host,
+        port=server.port,
+        credentials_encrypted=server.credentials_encrypted,
+    )
     if body.group_id is not None and body.group_id != server.group_id:
         # #1703 — before ANY write to the row, or the first autoflush takes the
         # weaker lock and the move deadlocks against the worker's render.
         await lock_server_row(db, server.id)
+        # #6855 — and the audit chain before the row of any other server (the
+        # move demotes and elects), the order of every other audited change.
+        await lock_audit_chain(db)
     # #1540 — a driver change on update is the other path that used to
     # manufacture a mixed group. Enforce single-driver against the OTHER
     # members of the group the server stays in. When the same request
@@ -3448,7 +3710,7 @@ async def update_server(
             )
             await ensure_group_catalog_compatible(db, group, body.driver)
             await ensure_group_classless_compatible(db, group, body.driver)
-            await ensure_group_powerdns_compatible(db, group, body.driver)  # #4570
+            await ensure_group_zone_types_compatible(db, group, body.driver)  # #4570
             await ensure_group_dnssec_policy_compatible(db, group, body.driver)
             await ensure_group_views_compatible(db, group, body.driver)
             await ensure_group_record_types_compatible(db, group, body.driver)  # #5827
@@ -3475,6 +3737,12 @@ async def update_server(
                 "change them. Recursion is set on the server group and its options."
             ),
         )
+    # #6159 — only what the request changes, so a stored value still round-trips.
+    _refuse_windows_api_settings(
+        body.driver or server.driver,
+        api_port=body.api_port if body.api_port != server.api_port else None,
+        api_key=body.api_key,
+    )
     # #1563 — explicit null clears api_port; null for a NOT NULL column
     # is a 422. The excluded fields keep their own contracts below.
     changes = resolve_update_changes(
@@ -3498,6 +3766,7 @@ async def update_server(
             "cloud_credentials",
             "group_id",
             "is_primary",
+            "acknowledge_service_loss",
         },
     )
     if body.api_key is not None:
@@ -3515,6 +3784,17 @@ async def update_server(
                 changes["status"] = "syncing"
         else:
             changes["status"] = "disabled"
+    # The stored credential belongs to the driver it was entered for (a WinRM
+    # login or an API token), so a driver switch drops it instead of keeping it
+    # to be sent wherever a later edit points; the new driver's is entered as
+    # on create (as for DHCP servers, #5136, #5137).
+    target_driver = body.driver or server.driver
+    driver_switched = target_driver != server.driver
+    # A credential block of a driver the server does not have is ignored: it
+    # must neither count as sending the stored credential again nor change the
+    # stored blob's settings. ``{}`` (clear) is honoured for any driver.
+    if target_driver != "windows_dns" and body.windows_credentials not in (None, {}):
+        body = body.model_copy(update={"windows_credentials": None})
     require_secret_with_destination_change(
         server,
         {
@@ -3524,11 +3804,20 @@ async def update_server(
         },
         destination=("host", "port"),
         secrets={
-            "credentials": server.credentials_encrypted,
+            "credentials": None if driver_switched else server.credentials_encrypted,
             "api_key": server.api_key_encrypted,
         },
     )
     reenabled = body.is_enabled is True and not server.is_enabled
+    # #7379 — judged on the row as it still is: the group it leaves or is
+    # disabled in. Asked for after every other refusal, before the commit.
+    disabling = body.is_enabled is False and server.is_enabled
+    moving = body.group_id is not None and body.group_id != server.group_id
+    losses = (
+        await service_loss.dns_losses(db, [server])
+        if (moving or disabling) and not body.acknowledge_service_loss
+        else []
+    )
     before = {k: getattr(server, k, None) for k in changes}
     for k, v in changes.items():
         setattr(server, k, v)
@@ -3543,6 +3832,10 @@ async def update_server(
         # from the next one; nothing is done for a disabled server.
         server.zone_resync_pending_since = None
 
+    if driver_switched and server.credentials_encrypted:
+        server.credentials_encrypted = None
+        changes["credentials_cleared_on_driver_switch"] = True
+
     # Credentials contract matches DHCP:
     #   None → leave alone, {} → clear, partial dict → decrypt-merge-reencrypt
     winrm_diff: dict[str, dict[str, Any]] = {}
@@ -3551,18 +3844,28 @@ async def update_server(
             patch = body.windows_credentials.model_dump(exclude_none=True)
             if not patch:
                 pass  # empty WindowsCredentialsInput — no-op
-            elif server.credentials_encrypted:
+            elif (existing := readable_credentials(server.credentials_encrypted)) is not None:
                 # Merge: a key the request does not carry keeps its stored
                 # value, so an edit that omits the TLS settings never resets
                 # them to the create defaults.
-                existing = decrypt_dict(server.credentials_encrypted)
+                require_secret_for_weaker_tls(
+                    existing,
+                    patch,
+                    secret="password",
+                    defaults=WINRM_TLS_DEFAULTS,
+                )
+                require_secret_for_new_winrm_port(existing, patch)
                 before_creds = dict(existing)
                 existing.update(patch)
                 server.credentials_encrypted = encrypt_dict(existing)
                 changes["windows_credentials_updated"] = sorted(patch.keys())
                 winrm_diff = winrm_settings_diff(before_creds, existing)
             else:
+                # Nothing stored, or nothing that can be read (#7296): what
+                # was typed is the whole set.
                 if not patch.get("username") or not patch.get("password"):
+                    if server.credentials_encrypted:
+                        raise unreadable_credentials("both the user name and the password")
                     raise HTTPException(
                         status_code=400,
                         detail=(
@@ -3609,15 +3912,12 @@ async def update_server(
             # never returned — so a full replace meant "change the API URL"
             # silently wiped the token. Same decrypt-merge-reencrypt contract
             # the windows_credentials block above already honours.
-            merged: dict[str, Any] = {}
-            if server.credentials_encrypted:
-                try:
-                    merged = decrypt_dict(server.credentials_encrypted)
-                except ValueError:
-                    # Unreadable stored blob (key rotation, restore without
-                    # rewrap): treat the submitted set as the whole truth
-                    # rather than refusing the edit that would fix it.
-                    merged = {}
+            # Unreadable stored blob (key rotation, restore without rewrap):
+            # treat the submitted set as the whole truth rather than refusing
+            # the edit that would fix it.
+            stored = readable_credentials(server.credentials_encrypted)
+            readable = stored is not None
+            merged: dict[str, Any] = stored or {}
             # The stored API token goes with the API URL it was entered for: a
             # new URL needs the token sent again in the same request.
             if "api_url" in body.cloud_credentials:
@@ -3631,7 +3931,24 @@ async def update_server(
                     secrets={"api_token": merged.get("api_token")},
                     blank_keeps=("api_token",),
                 )
-            merged.update(body.cloud_credentials)
+            patch = dict(body.cloud_credentials)
+            # A null keeps the stored setting. Stored, the driver would read it
+            # as "do not verify".
+            if patch.get("verify_tls", True) is None:
+                del patch["verify_tls"]
+            require_secret_for_weaker_tls(
+                merged,
+                patch,
+                secret="api_token",
+                defaults=VERIFY_TLS_DEFAULTS,
+            )
+            merged.update(patch)
+            if server.credentials_encrypted and not readable:
+                missing = [
+                    f for f in get_driver(server.driver).credential_fields if not merged.get(f)
+                ]
+                if missing:
+                    raise unreadable_credentials(", ".join(missing))
             await _validate_driver_credentials(server.driver, merged)
             server.credentials_encrypted = encrypt_dict(merged)
             changes["cloud_credentials_set"] = True
@@ -3655,16 +3972,23 @@ async def update_server(
     # one request, and so the demotion sweep targets the group the server
     # ends up in rather than the one it left.
     if body.is_primary is not None and body.is_primary != server.is_primary:
-        if body.is_primary:
-            await db.execute(
-                sa_update(DNSServer)
-                .where(
-                    DNSServer.group_id == server.group_id,
-                    DNSServer.id != server.id,
-                    DNSServer.is_primary.is_(True),
+        # Read without a flush and demoted through the session, so that every
+        # row this request changes is written in the one flush that also takes
+        # the audit-chain lock and the group's rows (#6855). An UPDATE of its
+        # own had the old primary's row in hand when it asked for those.
+        with db.no_autoflush:
+            others = (
+                await db.scalars(
+                    select(DNSServer).where(
+                        DNSServer.group_id == server.group_id,
+                        DNSServer.id != server.id,
+                        DNSServer.is_primary.is_(True),
+                    )
                 )
-                .values(is_primary=False)
-            )
+            ).all()
+        if body.is_primary:
+            for other in others:
+                other.is_primary = False
             server.is_primary = True
         else:
             # Clearing the LAST primary would not stick: since #2276 the
@@ -3672,16 +3996,7 @@ async def update_server(
             # sweep re-stamps the flag — very likely on this same server, the
             # oldest. Refuse, and point at the operation that does what the
             # operator means: promote a replacement, which demotes this one.
-            others = await db.execute(
-                select(DNSServer.id)
-                .where(
-                    DNSServer.group_id == server.group_id,
-                    DNSServer.id != server.id,
-                    DNSServer.is_primary.is_(True),
-                )
-                .limit(1)
-            )
-            if others.first() is None:
+            if not others:
                 raise HTTPException(
                     status_code=422,
                     detail=(
@@ -3693,6 +4008,14 @@ async def update_server(
                 )
             server.is_primary = False
         changes["is_primary"] = server.is_primary
+
+    if losses:
+        raise service_loss.refusal(losses, disabled=not moving)
+
+    # #7155 — a waiting zone delete follows replaced credentials only where they
+    # reach the same copy. A server that left the group is sent none anyway.
+    if is_agentless(server.driver) and move_result is None:
+        await agentless_held.vouch_waiting_deletes(db, was, server)
 
     db.add(
         AuditLog(
@@ -3710,7 +4033,13 @@ async def update_server(
     collect_wake(dns_group_channel(server.group_id), dns_server_channel(server.id))
     await db.commit()
     await db.refresh(server)
-    return ServerResponse.from_model(server)
+    response = ServerResponse.from_model(server)
+    if move_result is not None or "driver" in changed_keys(before, changes):
+        warning = await unapplied_blocklist_warning(
+            db, current_user, await _require_group(server.group_id, db), server.driver
+        )
+        response.move_warnings = [warning] if warning else []
+    return response
 
 
 @router.delete(
@@ -3728,23 +4057,16 @@ async def delete_server(
     ``removing`` (its agent is refused, the UI shows "Removing…"), and the
     ``dns_server_removal`` task deletes the rest in batches and the row last.
     Answers 202, not 204; a client that treats any 2xx as success is unaffected.
-    Calling it again on a server already being removed re-enqueues the task,
-    which is the recovery if the first enqueue was lost.
+    If the enqueue is lost, a sweep starts the task some minutes later (#6943),
+    and so does calling this again on a server already being removed.
     """
     server = await _require_server(group_id, server_id, db)
-    already = server.removing_at is not None
-    if not already:
+    if server.removing_at is None:
         # #2276 — deleting the primary elects a successor in the same
         # transaction, the way the #934 move does. A group left without one
         # used to drop every later record write before the agent fan-out,
         # behind a 200.
-        successor = None
-        if server.is_primary:
-            successor = await elect_primary(db, server.group_id, exclude_id=server.id)
-            # The row outlives this request now; two primaries in a group
-            # 500s the agent long-poll, so it stops being one here.
-            server.is_primary = False
-        server.removing_at = datetime.now(UTC)
+        elected = await mark_removing(db, [server])
         db.add(
             AuditLog(
                 user_id=current_user.id,
@@ -3755,23 +4077,16 @@ async def delete_server(
                 resource_id=str(server.id),
                 resource_display=server.name,
                 new_value=(
-                    {"primary_elected": str(successor.id), "primary_elected_name": successor.name}
-                    if successor is not None
+                    {"primary_elected": str(elected[0].id), "primary_elected_name": elected[0].name}
+                    if elected
                     else None
                 ),
                 result="success",
             )
         )
-        collect_wake(dns_server_channel(server.id), dns_group_channel(server.group_id))
         await db.commit()
         await db.refresh(server)
-    try:
-        from app.tasks.dns_server_removal import remove_dns_server  # noqa: PLC0415
-
-        await dispatch(remove_dns_server, str(server.id))
-    except Exception:
-        # The row stays "removing"; DELETE again re-enqueues (idempotent).
-        logger.exception("dns_server_removal_enqueue_failed", server_id=str(server.id))
+    await start_removals([server.id])
     return ServerResponse.from_model(server)
 
 
@@ -3808,6 +4123,11 @@ async def approve_server(
     server = await _require_server(group_id, server_id, db)
     was_pending = server.pending_approval
     server.pending_approval = False
+    if was_pending:
+        # Record changes made while it was held were not queued for it, and in
+        # a group without views a record change alone does not make an agent
+        # that already holds the zones render them again.
+        await resync_after_reenable(db, server)
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -3916,6 +4236,10 @@ async def resume_server(
     server.maintenance_mode = False
     server.maintenance_started_at = None
     server.maintenance_reason = None
+    if is_agentless(server.driver):
+        # #7092 — the zones held for it are due now; the retry sweep sends
+        # them and the changes waiting in them.
+        await resync_after_reenable(db, server)
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -3952,6 +4276,7 @@ async def test_windows_credentials_endpoint(
         stored Fernet-encrypted credentials are decrypted and used.
     """
     if body.credentials is not None:
+        host = body.host
         creds = body.credentials.model_dump(exclude_none=True)
         if not creds.get("username") or not creds.get("password"):
             # Partial patch (e.g. transport-only) → merge with stored
@@ -3970,22 +4295,48 @@ async def test_windows_credentials_endpoint(
                     status_code=400,
                     detail="Server has no stored credentials to merge against",
                 )
-            existing = decrypt_dict(srv.credentials_encrypted)
+            existing = stored_credentials_or_422(
+                srv.credentials_encrypted, "the user name and the password"
+            )
+            require_secret_for_changed_connection(
+                SimpleNamespace(
+                    **{
+                        **WINRM_TLS_DEFAULTS,
+                        **existing,
+                        "host": srv.host,
+                        "winrm_port": winrm_port(existing),
+                    }
+                ),
+                {**creds, "host": body.host, "winrm_port": winrm_port({**existing, **creds})},
+                destination=("host", "winrm_port"),
+                secrets={
+                    "password": existing.get("password"),
+                    "username": existing.get("username"),
+                },
+            )
             existing.update(creds)
             creds = existing
+            host = host or srv.host
         creds.setdefault("transport", "ntlm")
         creds.setdefault("use_tls", False)
         creds.setdefault("verify_tls", False)
         # #426: HTTPS WinRM listens on 5986, not 5985 — derive from use_tls.
         creds.setdefault("winrm_port", 5986 if creds.get("use_tls") else 5985)
-        host = body.host
     elif body.server_id is not None:
         srv = await db.get(DNSServer, body.server_id)
         if srv is None:
             raise HTTPException(status_code=404, detail="Server not found")
         if not srv.credentials_encrypted:
             raise HTTPException(status_code=400, detail="Server has no stored credentials to test")
-        creds = decrypt_dict(srv.credentials_encrypted)
+        creds = stored_credentials_or_422(
+            srv.credentials_encrypted, "the user name and the password"
+        )
+        require_secret_for_changed_connection(
+            srv,
+            {"host": body.host},
+            destination=("host",),
+            secrets={"password": creds.get("password"), "username": creds.get("username")},
+        )
         host = body.host or srv.host
     else:
         raise HTTPException(
@@ -3993,6 +4344,8 @@ async def test_windows_credentials_endpoint(
             detail="Provide either 'credentials' (dry-run) or 'server_id' (stored)",
         )
 
+    if not host:
+        raise HTTPException(status_code=400, detail="host is required")
     ok, msg = await test_winrm_credentials(host, creds)
     return TestResult(ok=ok, message=msg)
 
@@ -4115,8 +4468,12 @@ class ZoneSyncItem(BaseModel):
     pushed: int
     server_records: int
     push_errors: list[str]
+    # #7309 — things to look at; not failures.
+    notes: list[str] = []
     queued_for_agent: bool = False
     error: str | None = None
+    # #6168 — rows stored damaged that were repaired or removed.
+    repaired: int = 0
 
 
 class SyncFromServerResponse(BaseModel):
@@ -4129,6 +4486,8 @@ class SyncFromServerResponse(BaseModel):
     # agentless zone, #3817) rather than applied inline.
     total_queued: int = 0
     total_push_errors: int
+    # #7436 — the sum of the items' ``repaired``.
+    total_repaired: int = 0
     # Zones listed by the server over WinRM (windows_dns Path B only).
     # Empty for BIND9 and Windows DNS without credentials — the caller can
     # still act on the imported-records count.
@@ -4183,6 +4542,7 @@ class SyncJobResponse(BaseModel):
     total_pushed: int = 0
     total_queued: int = 0
     total_push_errors: int = 0
+    total_repaired: int = 0
     error: str | None = None
     # End state: ``servers_succeeded`` and one entry per server (its counts,
     # imported / pushed zones, and up to 100 failed zones).
@@ -4215,6 +4575,35 @@ def _infer_zone_kind(name: str, is_reverse: bool | None) -> str:
     if bare.endswith(".in-addr.arpa") or bare.endswith(".ip6.arpa"):
         return "reverse"
     return "forward"
+
+
+def _skipped_zone_label(server: DNSServer, name: str, meta: dict[str, Any]) -> str:
+    """A zone Sync leaves alone, with why for the Windows zone kinds (#6164)."""
+    if server.driver != "windows_dns":
+        return name
+    kind = str(meta.get("zone_type") or "non-primary").lower()
+    return f"{name} ({kind} zone on the server)"
+
+
+def _windows_primary_in_place_of(
+    server: DNSServer, zone: DNSZone, meta: dict[str, Any]
+) -> str | None:
+    """Why the Windows server's zone of this name is not the one SpatiumDDI
+    holds, or None (#7390): a primary zone where ours is a forward, stub or
+    secondary one, as a version before #6170 made it. A conditional forwarder
+    or a secondary zone on the server is not reported."""
+    if server.driver != "windows_dns" or meta.get("zone_type") != "Primary":
+        return None
+    if zone.zone_type not in ("forward", "stub", "secondary"):
+        return None
+    does = "forwards nothing" if zone.zone_type == "forward" else "transfers nothing"
+    return (
+        f"the server has a primary zone of this name, which answers for these names "
+        f"itself and {does}, while SpatiumDDI holds a {zone.zone_type} zone. An earlier "
+        "version made such zones, empty. Look at it in DNS Manager on the server: if it "
+        "holds only its SOA and NS records, delete it there and make the "
+        f"{zone.zone_type} zone by hand."
+    )
 
 
 async def _sync_single_server(
@@ -4284,6 +4673,9 @@ async def _sync_single_server(
 
     existing_res = await db.execute(select(DNSZone.name).where(DNSZone.group_id == group_id))
     existing_names = {str(n).rstrip(".") for n in existing_res.scalars().all()}
+    # #7084 — a zone deleted while the server was off, whose delete has not
+    # been sent yet, is not a new zone to import back.
+    existing_names |= await agentless_held.zones_owed_a_delete(db, server.id)
     new_zones = sorted({n for n in zones_on_server if n not in existing_names})
 
     # 2. Auto-import server→DB.
@@ -4304,7 +4696,7 @@ async def _sync_single_server(
             # server only transfers or forwards. Absent key = adoptable, so
             # every other driver is unaffected.
             if meta.get("manageable") is False:
-                zones_skipped_system.append(name)
+                zones_skipped_system.append(_skipped_zone_label(server, name, meta))
                 continue
             is_reverse = bool(meta.get("is_reverse_lookup"))
             kind = _infer_zone_kind(name, is_reverse)
@@ -4367,18 +4759,30 @@ async def _sync_single_server(
         # Re-query zones after the import step so newly-imported rows
         # are excluded from the "missing on server" set automatically.
         db_zones_res = await db.execute(select(DNSZone).where(DNSZone.group_id == group_id))
+        # #6157 — the zone rows are written after the loop, and before the
+        # audit rows: a query or flush in the loop would hold the audit chain
+        # across the next provider call, and a zone row written after that
+        # lock can deadlock (#3503).
+        pushed_audit: list[AuditLog] = []
+        seen: list[tuple[DNSZone, str | None, bool]] = []
         for zone in db_zones_res.scalars().all():
             bare = zone.name.rstrip(".")
             if bare in server_zone_set:
+                # #7390 — say it; nothing is changed on the server.
+                wrong = _windows_primary_in_place_of(server, zone, zone_meta_by_name.get(bare, {}))
+                if wrong is not None:
+                    zones_push_to_server_errors.append(f"{bare}: {wrong}")
+                seen.append((zone, None, False))
                 continue
             try:
                 changed = await driver.apply_zone_change(server, zone, "create")
+                seen.append((zone, None, changed is not False))
                 if changed is False:
                     # Already on the server (a zone the listing hid from this
                     # token): adopted, not pushed (#1771).
                     continue
                 zones_pushed_to_server.append(bare)
-                db.add(
+                pushed_audit.append(
                     AuditLog(
                         user_id=current_user.id,
                         user_display_name=current_user.display_name,
@@ -4393,12 +4797,16 @@ async def _sync_single_server(
                 )
             except Exception as exc:  # noqa: BLE001 — per-zone isolation
                 zones_push_to_server_errors.append(f"{bare}: {exc}")
+                seen.append((zone, str(exc) or type(exc).__name__, False))
                 logger.warning(
                     "dns.sync_from_server.zone_push_failed",
                     server=str(server.id),
                     zone=zone.name,
                     error=str(exc),
                 )
+        await note_zones_seen_at_provider(db, server, seen)
+        await db.flush()
+        db.add_all(pushed_audit)
         await db.commit()
 
     # 4. Per-zone record sync.
@@ -4419,6 +4827,7 @@ async def _sync_single_server(
     total_pushed = 0
     total_queued = 0
     total_push_errors = 0
+    total_repaired = 0
 
     for zone_id, zone_name in zone_refs:
         zones_done += 1
@@ -4429,6 +4838,19 @@ async def _sync_single_server(
             # #3758 — forward / stub zones aren't held authoritatively; skip.
             if non_authoritative_reason(zone) is not None:
                 continue
+            # #6164 — an earlier version imported Windows secondary, stub and
+            # forwarder zones as primary. Nothing is written to or read from
+            # one; deleting it here leaves it on the server.
+            meta = zone_meta_by_name.get(zone.name.rstrip("."), {})
+            if server.driver == "windows_dns" and meta.get("manageable") is False:
+                zones_skipped_system.append(
+                    _skipped_zone_label(server, zone.name.rstrip("."), meta)
+                )
+                continue
+            # #7390 — its records are not those of the zone SpatiumDDI holds,
+            # so none is read into it (step 3 has said so).
+            if _windows_primary_in_place_of(server, zone, meta) is not None:
+                continue
             result = await sync_zone_with_server(db, zone, apply=True, server=server)
             await db.commit()
             zones_succeeded += 1
@@ -4437,13 +4859,16 @@ async def _sync_single_server(
             if result.push.queued_for_agent:
                 total_queued += result.push.pushed
             total_push_errors += len(result.push.push_errors)
+            total_repaired += len(result.pull.repaired_records)
             items.append(
                 ZoneSyncItem(
                     zone=zone_name.rstrip("."),
                     imported=result.pull.imported,
+                    repaired=len(result.pull.repaired_records),
                     pushed=result.push.pushed,
                     server_records=result.pull.server_records,
                     push_errors=result.push.push_errors,
+                    notes=result.notes,
                     queued_for_agent=result.push.queued_for_agent,
                 )
             )
@@ -4495,6 +4920,7 @@ async def _sync_single_server(
                 "total_imported": total_imported,
                 "total_pushed": total_pushed,
                 "total_push_errors": total_push_errors,
+                "total_repaired": total_repaired,
                 "new_zones_on_server": new_zones,
             },
         )
@@ -4509,6 +4935,7 @@ async def _sync_single_server(
         total_pushed=total_pushed,
         total_queued=total_queued,
         total_push_errors=total_push_errors,
+        total_repaired=total_repaired,
         zones_on_server=sorted(set(zones_on_server)),
         new_zones_on_server=new_zones,
         zones_imported=zones_imported,
@@ -5279,7 +5706,13 @@ async def _validated_option_changes(
 #: ``forwarders`` is checked separately, and only on a BIND9 group (#1357): a
 #: Technitium forward zone may carry a hostname or DoH URL there, which the
 #: BIND ``ip[@port]`` grammar refuses.
-_ZONE_NAMED_CONF_FIELDS = ("allow_query", "allow_transfer", "also_notify", "notify_enabled")
+_ZONE_NAMED_CONF_FIELDS = (
+    "allow_query",
+    "allow_transfer",
+    "also_notify",
+    "notify_enabled",
+    "allow_update_forwarding",
+)
 
 
 async def _validated_zone_named_conf_fields(
@@ -5354,7 +5787,24 @@ async def _validated_zone_named_conf_fields(
             422,
             f"This group has a Technitium server, which cannot apply this zone's {problem}.",
         )
+    # #3570: only the BIND9 agent renders a zone's ``allow-update-forwarding``;
+    # a PowerDNS or Technitium member would store the grant and ignore it.
+    if "allow_update_forwarding" in cleaned and (
+        other := sorted(set(await _group_driver_names(db, group_id)) - {"bind9"})
+    ):
+        raise HTTPException(
+            422,
+            "allow_update_forwarding is applied by BIND9 only; this group has a "
+            f"{', '.join(other)} server. Move that server to its own group.",
+        )
     zone_type = changes.get("zone_type") or (zone.zone_type if zone is not None else None)
+    # BIND's named-checkconf refuses the clause in any zone but a secondary.
+    if "allow_update_forwarding" in cleaned and zone_type not in ("secondary", "slave"):
+        raise HTTPException(
+            422,
+            "allow_update_forwarding applies to secondary zones only: it lets a "
+            "secondary forward dynamic updates to its primary.",
+        )
     if zone_type != "forward":
         return cleaned
     stored = list(zone.forwarders or []) if zone is not None else None
@@ -5518,6 +5968,9 @@ NULLABLE_OPTION_FIELDS = (
     "ixfr_from_differences",
     "max_journal_size",
     "notify_defer",
+    "stale_refresh_time",
+    "max_recursion_queries",
+    "max_query_count",
     "dnsdist_max_qps_per_client",
     "dnsdist_dynblock_qps",
     "tls_certificate_id",
@@ -5538,6 +5991,9 @@ async def _stage_options_update(
     changes applied and the values they replaced.
     """
     await _require_group(group_id, db)
+    # #7485 — before the row and the names are read.
+    if body.model_fields_set & {*ADDRESS_MATCH_LIST_OPTIONS, "also_notify"}:
+        await lock_dns_group_names(db, [group_id], exclusive=False)
     opts = await _load_options(group_id, db)
     stored_opts = opts
     if not opts:
@@ -6006,7 +6462,7 @@ async def _assert_acl_is_unreferenced(
         )
         .scalars()
         .all()
-        for f in ("allow_query", "allow_transfer", "also_notify")
+        for f in ZONE_CITING_FIELDS
         if any(is_name_reference(str(el)) == acl.name for el in getattr(z, f) or [])
     )
     if not citing_acls and not citing_views and not citing_options and not citing_zones:
@@ -6051,6 +6507,7 @@ async def create_acl(
     group_id: uuid.UUID, body: AclCreate, db: DB, current_user: CurrentUser
 ) -> DNSAcl:
     await _require_group(group_id, db)
+    await lock_dns_group_names(db, [group_id], exclusive=True)  # #7485
 
     acl_names, key_names = await _group_symbol_names(group_id, db)
     try:
@@ -6112,12 +6569,14 @@ async def update_acl(
     db: DB,
     current_user: CurrentUser,
 ) -> DNSAcl:
+    # #7485 — before the ACL is read: its name and entries are judged below.
+    await lock_dns_group_names(db, [group_id], exclusive=True)
     acl = await _require_acl(group_id, acl_id, db)
     # Exclude this ACL from the citable set: an entry naming its own ACL is
     # a self-reference, and reporting it as an undefined name points at the
     # field the operator is editing.
     acl_names, key_names = await _group_symbol_names(group_id, db, exclude_acl_id=acl_id)
-    changes = body.model_dump(exclude_none=True, exclude={"entries"})
+    changes = body.model_dump(exclude_none=True, exclude={"entries", "acknowledge_refused_clients"})
     try:
         if body.name is not None:
             changes["name"] = validate_acl_name(body.name)
@@ -6140,6 +6599,20 @@ async def update_acl(
         # delete would.
         await _assert_acl_is_unreferenced(group_id, acl, db, action="rename")
     before = {k: getattr(acl, k, None) for k in changes}
+    # #7378 — the views that cite this ACL match what its entries say.
+    if body.entries is not None and not body.acknowledge_refused_clients:
+        acls = await view_coverage.acl_map(db, group_id)
+        views = (await view_coverage.view_lists(db, group_id)).values()
+        edited = [
+            (e.negate, value)
+            for e, value in sorted(
+                zip(body.entries, values, strict=True), key=lambda pair: pair[0].order
+            )
+        ]
+        # A renamed ACL is unreferenced (checked above), so the old name serves.
+        await view_coverage.refuse_lost_clients(
+            db, group_id, (views, acls), (views, {**acls, acl.name: edited})
+        )
     for k, v in changes.items():
         setattr(acl, k, v)
 
@@ -6189,6 +6662,7 @@ async def update_acl(
 async def delete_acl(
     group_id: uuid.UUID, acl_id: uuid.UUID, db: DB, current_user: CurrentUser
 ) -> None:
+    await lock_dns_group_names(db, [group_id], exclusive=True)  # #7485
     acl = await _require_acl(group_id, acl_id, db)
     await _assert_acl_is_unreferenced(group_id, acl, db, action="delete")
     db.add(
@@ -6445,7 +6919,7 @@ async def _assert_tsig_key_is_unreferenced(
             .execution_options(include_deleted=True)
         )
     ).scalars():
-        for f in ("allow_query", "allow_transfer", "also_notify"):
+        for f in ZONE_CITING_FIELDS:
             if cites(getattr(z, f)):
                 in_trash = z.deleted_at is not None
                 trashed_zone = trashed_zone or in_trash
@@ -6555,6 +7029,8 @@ async def update_tsig_key(
     """Update metadata (name / algorithm / purpose / notes). Does not rotate the
     secret — use /rotate for that, since rotating returns the new secret in
     the response body."""
+    if body.name is not None:
+        await lock_dns_group_names(db, [group_id], exclusive=True)  # #7485
     key = await db.get(DNSTSIGKey, key_id)
     if key is None or key.group_id != group_id:
         raise HTTPException(status_code=404, detail="TSIG key not found")
@@ -6633,6 +7109,7 @@ async def rotate_tsig_key(
 async def delete_tsig_key(
     group_id: uuid.UUID, key_id: uuid.UUID, response: Response, db: DB, current_user: SuperAdmin
 ) -> None:
+    await lock_dns_group_names(db, [group_id], exclusive=True)  # #7485
     key = await db.get(DNSTSIGKey, key_id)
     if key is None or key.group_id != group_id:
         raise HTTPException(status_code=404, detail="TSIG key not found")
@@ -6706,6 +7183,8 @@ async def _validated_view_fields(
     alone. Raises 422 naming the exact offending element.
     """
     changes: dict[str, Any] = {}
+    # #7485 — held from before the names are read until the view is committed.
+    await lock_dns_group_names(db, [group_id], exclusive=False)
     # Group-scoped ACLs only. Both bundle builders
     # (``services/dns/{agent_config,config_bundle}.py``) select ACLs with
     # ``group_id == server.group_id``, so a global (NULL-group) row is never
@@ -6868,7 +7347,7 @@ async def create_view(
 ) -> DNSView:
     await _require_group(group_id, db)
     await _refuse_views_on_group(db, group_id)  # #4565
-    payload = body.model_dump()
+    payload = body.model_dump(exclude={"acknowledge_refused_clients"})
     # Validate BEFORE the duplicate check: the validator strips the name, so
     # checking ``body.name`` would let " guest" past a pre-check that "guest"
     # would have caught, and the answer would come from the DB's unique
@@ -6880,6 +7359,14 @@ async def create_view(
     if existing.scalar_one_or_none():
         raise HTTPException(
             status_code=409, detail="A view with that name already exists in this group"
+        )
+
+    if not body.acknowledge_refused_clients:
+        acls = await view_coverage.acl_map(db, group_id)
+        views = await view_coverage.view_lists(db, group_id)
+        new = (payload["match_clients"], payload["match_destinations"])
+        await view_coverage.refuse_lost_clients(
+            db, group_id, (views.values(), acls), ([*views.values(), new], acls)
         )
 
     view = DNSView(group_id=group_id, **payload)
@@ -6939,8 +7426,21 @@ async def update_view(
             "forward_transport",
             "deny_answer_private",
         },
+        exclude={"acknowledge_refused_clients"},
     )
     changes.update(await _validated_view_fields(group_id, body, db, view))
+    if not body.acknowledge_refused_clients and (
+        {"match_clients", "match_destinations"} & changes.keys()
+    ):
+        acls = await view_coverage.acl_map(db, group_id)
+        views = await view_coverage.view_lists(db, group_id)
+        edited = (
+            changes.get("match_clients", view.match_clients),
+            changes.get("match_destinations", view.match_destinations),
+        )
+        await view_coverage.refuse_lost_clients(
+            db, group_id, (views.values(), acls), ({**views, view.id: edited}.values(), acls)
+        )
     before = {k: getattr(view, k, None) for k in changes}
     for k, v in changes.items():
         setattr(view, k, v)
@@ -6979,6 +7479,13 @@ async def delete_view(
             "Delete the view even though blocking lists are scoped to it. Their "
             "assignment to this view is removed with it; a list scoped to "
             "nothing else stops filtering anywhere."
+        ),
+    ),
+    acknowledge_refused_clients: bool = Query(
+        default=False,
+        description=(
+            "Delete the view although clients it alone matches are then refused "
+            "by the group's other views."
         ),
     ),
 ) -> None:
@@ -7036,6 +7543,11 @@ async def delete_view(
                 "acknowledge_blocklist_detach=true."
             ),
         )
+    if not acknowledge_refused_clients:
+        acls = await view_coverage.acl_map(db, group_id)
+        views = await view_coverage.view_lists(db, group_id)
+        left = [lists for view_id_, lists in views.items() if view_id_ != view.id]
+        await view_coverage.refuse_lost_clients(db, group_id, (views.values(), acls), (left, acls))
 
     guard = await RenderGuard.capture(db, group_id, None)
     db.add(
@@ -7166,21 +7678,52 @@ async def _assert_forward_zone_serviceable(
         )
 
 
-async def _refuse_powerdns_unsupported_zone_type(
+async def _refuse_unserved_zone_type(
     db: DB, group_id: uuid.UUID, zone_type: str, current: DNSZone | None = None
 ) -> None:
-    """422 a forward / stub zone on a group with a PowerDNS server (#4570).
+    """422 a zone type the group's servers cannot serve: forward / stub on
+    PowerDNS (#4570), anything but primary at a hosted provider (#7086).
 
     PowerDNS Authoritative has no forward-zone type, so the agent logs and
     drops the zone (clients get REFUSED), and it creates a ``stub`` as a
-    full ``Slave``. Refused on the transition only: a zone already stored
-    with that type (``current``) stays editable and re-saveable.
+    full ``Slave``. A hosted provider is given an ordinary zone whatever the
+    type says. Refused on the transition only: a zone already stored with
+    that type (``current``) stays editable and re-saveable.
     """
-    if zone_type not in {"forward", "stub"}:
-        return
     if current is not None and current.zone_type == zone_type:
         return
-    refusal = powerdns_zone_type_refusal(await _group_driver_names(db, group_id), zone_type)
+    if zone_type == "primary":
+        return
+    refusal = served_zone_type_refusal(await _group_driver_names(db, group_id), zone_type)
+    if refusal is not None:
+        raise HTTPException(status_code=422, detail=refusal)
+
+
+async def windows_zone_type_refusal(
+    db: AsyncSession, group_id: uuid.UUID, zone_type: str
+) -> str | None:
+    """Why a new ``zone_type`` zone is refused on this group, or None (#6159).
+
+    A Windows DNS server SpatiumDDI writes to gets primary zones only, so any
+    other type would be answered there as an empty primary, or not at all.
+    Without credentials the zone is only recorded. Shared with the Copilot's
+    create."""
+    from app.drivers.dns.windows import zone_type_refusal  # noqa: PLC0415
+
+    refusal = zone_type_refusal(zone_type)
+    if refusal is None or group_id not in await _groups_with_windows_writes(db, [group_id]):
+        return None
+    return refusal
+
+
+async def _refuse_windows_unsupported_zone_type(
+    db: DB, group_id: uuid.UUID, zone_type: str, current: DNSZone | None = None
+) -> None:
+    """422 :func:`windows_zone_type_refusal`, on the transition only, as for
+    PowerDNS above."""
+    if current is not None and current.zone_type == zone_type:
+        return
+    refusal = await windows_zone_type_refusal(db, group_id, zone_type)
     if refusal is not None:
         raise HTTPException(status_code=422, detail=refusal)
 
@@ -7291,6 +7834,9 @@ async def create_zone(
     # before the gates so they judge the value the zone will actually carry.
     zone_fields = body.model_dump()
     zone_fields["master_options"] = _master_options_dump(body.master_options)
+    # #7485 — before the ACL / TSIG key names the zone cites are read.
+    if any(zone_fields.get(f) for f in (*ZONE_CITING_FIELDS, "master_options")):
+        await lock_dns_group_names(db, [group_id], exclusive=False)
     await _check_zone_master_options(
         db, group_id, body.zone_type, list(body.masters), zone_fields["master_options"]
     )
@@ -7298,7 +7844,8 @@ async def create_zone(
         zone_fields["ttl"] = await default_zone_ttl(db, group_id)
     _refuse_superadmin_zone_fields(current_user, zone_fields, None)
     await _enforce_technitium_api_zone_scope(db, group_id, zone_fields, None)
-    await _refuse_powerdns_unsupported_zone_type(db, group_id, body.zone_type)
+    await _refuse_unserved_zone_type(db, group_id, body.zone_type)
+    await _refuse_windows_unsupported_zone_type(db, group_id, body.zone_type)
     if body.statistics_enabled:
         await _refuse_zone_statistics(db, group_id, body.zone_type)
     await _assert_forward_zone_serviceable(
@@ -7452,6 +7999,17 @@ async def get_zone(
     return await _zone_out(db, await _require_zone(group_id, zone_id, db, current_user))
 
 
+class RefusedChange(BaseModel):
+    """A record change a server has not taken: it answered with an error and
+    the change is retried, or (the apex NS only) gave up (#6242)."""
+
+    name: str
+    record_type: str
+    op: str
+    error: str
+    state: str
+
+
 class ServerZoneStateEntry(BaseModel):
     server_id: uuid.UUID
     server_name: str
@@ -7475,6 +8033,11 @@ class ServerZoneStateEntry(BaseModel):
     # secondary / stub zone holds a copy (its serial is its primary's, not
     # ours) and no op is pending. False when it has not reported.
     in_sync: bool = False
+    # #6242 — ``last_good`` / ``not_served`` when the server's last apply held
+    # this zone back (BIND9), ``unknown`` when its report was cut short before
+    # it could say, else null.
+    held: Literal["last_good", "not_served", "unknown"] | None = None
+    refused_changes: list[RefusedChange] = []
 
 
 class ServerZoneStateResponse(BaseModel):
@@ -7498,7 +8061,8 @@ async def get_zone_server_state(
     Returns one entry per server in the zone's group, joined with the
     latest ``DNSServerZoneState.current_serial`` that server reported.
     Servers with no state row yet report ``current_serial=None`` — the
-    agent hasn't applied a bundle containing this zone yet. ``in_sync``
+    agent hasn't applied a bundle containing this zone yet, or not since the
+    database was restored (#7319). ``in_sync``
     is True when every server that's reported matches the zone's
     target serial (``DNSZone.last_serial``) and none has an unacknowledged
     op for the zone (#2042): a serial an agent reports from its cached
@@ -7523,6 +8087,13 @@ async def get_zone_server_state(
     }
 
     queued = await queued_op_counts(db, server_ids=[s.id for s in servers], zone_names=[zone.name])
+    # These name records, so they also need ``read`` on ``dns_record``, which
+    # the route's own types (zone, group) do not ask for.
+    refused = (
+        await refused_zone_changes(db, [s.id for s in servers], zone.name)
+        if type_level_allows(current_user, "read", "dns_record")
+        else {}
+    )
 
     entries: list[ServerZoneStateEntry] = []
     all_in_sync = True
@@ -7530,8 +8101,8 @@ async def get_zone_server_state(
     any_reported = False
     for srv in servers:
         st = state_by_server.get(srv.id)
-        current = int(st.current_serial) if st else None
-        reported = st.reported_at if st else None
+        current = st.reported_serial if st else None
+        reported = st.reported_at if st and current is not None else None
         pending = queued.get((srv.id, zone.name), 0)
         freshness: Literal["ok", "unreachable", "paused", "disabled"]
         if not srv.is_enabled:
@@ -7560,6 +8131,17 @@ async def get_zone_server_state(
                 freshness=freshness,
                 counted=freshness == "ok",
                 in_sync=entry_in_sync,
+                held=held_zone_state(srv.config_apply_status, srv.config_apply_error, zone.name),
+                refused_changes=[
+                    RefusedChange(
+                        name=(op.record or {}).get("name") or "@",
+                        record_type=(op.record or {}).get("type") or "",
+                        op=op.op,
+                        error=op.last_error or "",
+                        state=op.state,
+                    )
+                    for op in refused.get(srv.id, [])
+                ],
             )
         )
         if freshness in ("paused", "disabled"):
@@ -7760,7 +8342,7 @@ async def get_server_zone_state(
     for z in zones:
         st = state_by_zone.get(z.id)
         target = int(z.last_serial or 0)
-        current = int(st.current_serial) if st else None
+        current = st.reported_serial if st else None
         pending = queued.get((server.id, z.name), 0)
         # #2042 — an unacknowledged op is drift whatever the serial says.
         in_sync = (
@@ -7794,7 +8376,7 @@ async def get_server_zone_state(
                 zone_type=z.zone_type or "primary",
                 target_serial=target,
                 current_serial=current,
-                reported_at=st.reported_at if st else None,
+                reported_at=st.reported_at if st and current is not None else None,
                 in_sync=in_sync,
                 pending_ops=pending,
             )
@@ -8210,8 +8792,13 @@ async def get_server_pending_ops(
             )
         )
 
+    # The create of a zone in the Trash is listed with words of its own and
+    # counted nowhere (#7178).
+    in_trash = zone_create_in_trash_where()
     counts_res = await db.execute(
-        select(DNSRecordOp.state, func.count()).where(*op_filter).group_by(DNSRecordOp.state)
+        select(DNSRecordOp.state, func.count())
+        .where(*op_filter, not_(in_trash))
+        .group_by(DNSRecordOp.state)
     )
     counts: dict[str, int] = {row[0]: int(row[1]) for row in counts_res.all()}
 
@@ -8221,22 +8808,30 @@ async def get_server_pending_ops(
         .order_by(DNSRecordOp.created_at.desc(), DNSRecordOp.seq.desc().nulls_last())
         .limit(limit)
     )
+    rows = ops_res.scalars().all()
+    trashed = set(
+        await db.scalars(
+            select(DNSRecordOp.id).where(DNSRecordOp.id.in_([op.id for op in rows]), in_trash)
+        )
+    )
     items = [
         PendingOpEntry(
             op_id=op.id,
             zone_name=op.zone_name,
             op=op.op,
             state=op.state,
-            record=dict(op.record or {}),
+            # A held zone delete carries the zone's records (#7084): the
+            # sender's input, far too long for a list row.
+            record={k: v for k, v in (op.record or {}).items() if k != "managed"},
             target_serial=op.target_serial,
             attempts=op.attempts,
-            last_error=op.last_error,
+            last_error=agentless_held.IN_TRASH if op.id in trashed else op.last_error,
             created_at=op.created_at,
             applied_at=op.applied_at,
             next_attempt_at=op.next_attempt_at,
             superseded_by=op.superseded_by,
         )
-        for op in ops_res.scalars().all()
+        for op in rows
     ]
     return PendingOpsResponse(
         server_id=server.id,
@@ -8443,6 +9038,10 @@ async def update_zone(
     # other edit takes the FOR NO KEY UPDATE its serial bump takes. Read
     # plainly, an edit caught by a permanent delete died with StaleDataError
     # (a bare 500), and one caught by a soft delete wrote into the trashed zone.
+    # #7485: an edit that cites ACL / TSIG key names takes the group's names
+    # lock before the zone row.
+    if any(getattr(body, f) for f in (*ZONE_CITING_FIELDS, "master_options")):
+        await lock_dns_group_names(db, [group_id], exclusive=False)
     zone = await _require_zone(
         group_id,
         zone_id,
@@ -8470,6 +9069,7 @@ async def update_zone(
             "allow_query",
             "allow_transfer",
             "also_notify",
+            "allow_update_forwarding",
             "forward_tls_hostname",
         },
         non_nullable={
@@ -8501,6 +9101,7 @@ async def update_zone(
     _refuse_superadmin_zone_fields(current_user, changes, zone)
     if changes.get("statistics_enabled") and not zone.statistics_enabled:
         await _refuse_zone_statistics(db, zone.group_id, changes.get("zone_type", zone.zone_type))
+    _refuse_bound_token_zone_move(current_user, changes, zone)
     # #2075 — a Primary NS that is not a host name makes BIND refuse the zone.
     # Only a changed value is held to it (the #1784 / #1310 rule): the Edit
     # dialog and a GET-then-PUT client re-send the stored value on every save,
@@ -8541,7 +9142,10 @@ async def update_zone(
         if kept != zone.master_options:
             changes["master_options"] = kept
     await _enforce_technitium_api_zone_scope(db, zone.group_id, changes, zone)
-    await _refuse_powerdns_unsupported_zone_type(
+    await _refuse_unserved_zone_type(
+        db, zone.group_id, changes.get("zone_type", zone.zone_type), zone
+    )
+    await _refuse_windows_unsupported_zone_type(
         db, zone.group_id, changes.get("zone_type", zone.zone_type), zone
     )
     changes.update(await _validated_zone_named_conf_fields(zone.group_id, changes, zone, db))
@@ -8610,7 +9214,8 @@ async def update_zone(
                     f"zone {zone.name!r} holds {held} record(s){in_trash}, and a zone's name "
                     "cannot be changed while it does: each record's name, the name IPAM keeps "
                     "on its addresses and the PTR values it published would stay on the old "
-                    "name. Create a zone under the new name and move the records, or delete "
+                    "name. Create a zone under the new name and move the records (Export "
+                    "CSV here, then Import CSV there with the id column cleared), or delete "
                     "them first (and purge them from the Trash)."
                 ),
             )
@@ -8665,14 +9270,18 @@ async def update_zone(
                     f"cannot be changed to {new_type} while it does: a {new_type} zone is "
                     "not one SpatiumDDI serves records from, so they would be stored and "
                     "listed but served by nobody. Delete them first (and purge them from "
-                    "the Trash), or create the zone under the new type and move the records."
+                    "the Trash), or delete the zone and create it again under the new type; "
+                    "the old zone stays in the Trash with its records until it is purged."
                 ),
             )
         if new_type == "primary" and old_type in {"secondary", "stub"} and held == trashed:
             how = (
                 "Pull them first with Sync with server, then change the type."
                 if old_type == "secondary"
-                else "Add its records first, then change the type."
+                else (
+                    "Delete the zone and create it again as a primary zone; the old one "
+                    "stays in the Trash until it is purged."
+                )
             )
             raise HTTPException(
                 status_code=409,
@@ -8690,6 +9299,7 @@ async def update_zone(
     # (before mutating, so an incompatible group refuses the whole update);
     # the OFF direction is deliberately ungated — see _flip_dnssec_off.
     dnssec_flip: str | None = None
+    unsign_old_value: dict[str, Any] | None = None
     if "dnssec_enabled" in changes and changes["dnssec_enabled"] != zone.dnssec_enabled:
         dnssec_flip = "dnssec_sign" if changes["dnssec_enabled"] else "dnssec_unsign"
         if dnssec_flip == "dnssec_sign":
@@ -8784,7 +9394,7 @@ async def update_zone(
     if dnssec_flip == "dnssec_sign":
         await enqueue_dnssec_op(db, zone, "dnssec_sign")
     elif dnssec_flip == "dnssec_unsign":
-        await _flip_dnssec_off(db, zone)
+        unsign_old_value = await _flip_dnssec_off(db, zone)
     # #3389: write the zone row before the audit row, so this request takes
     # the zone row before the audit-chain lock, as every record writer does.
     # Left for the commit, this UPDATE ran after the lock and deadlocked with
@@ -8807,6 +9417,10 @@ async def update_zone(
                         f"{_exc_text(exc).rstrip('. ')}. The change was not saved in SpatiumDDI."
                     ),
                 ) from exc
+    diff = audit_diff(before, changes)
+    if unsign_old_value is not None:
+        # The DS set an unsign cleared (#7391).
+        diff["old_value"] = {**(diff["old_value"] or {}), **unsign_old_value}
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -8816,7 +9430,7 @@ async def update_zone(
             resource_type="dns_zone",
             resource_id=str(zone.id),
             resource_display=zone.name,
-            **audit_diff(before, changes),
+            **diff,
             result="success",
         )
     )
@@ -8895,7 +9509,7 @@ class UpdateAclEntryIn(BaseModel):
             try:
                 # Normalise + validate. strict=False accepts host bits set
                 # (a bare host becomes /32 or /128).
-                self.ip_cidr = str(ipaddress.ip_network(self.ip_cidr, strict=False))
+                self.ip_cidr = str(parse_network(self.ip_cidr))
             except ValueError as exc:
                 raise ValueError(f"invalid ip_cidr: {exc}") from exc
         return self
@@ -8932,6 +9546,32 @@ class ZoneUpdateAclReplace(BaseModel):
     # from GET / a previous PUT. A mismatch against the stored ACL answers
     # 409 and changes nothing. Omitted = replace unconditionally.
     expected_version: str | None = None
+    # #7389 — what to write on a Windows DNS server's own zone setting.
+    # ``refuse_all`` sets it to None: the computers and domain controllers of
+    # the domain can then no longer register their names in the zone. Nothing
+    # else ever writes None; ``dynamic_update_enabled: false`` alone leaves
+    # the server's setting as it is.
+    windows_updates: Literal["allow", "refuse_all"] | None = None
+
+    @model_validator(mode="after")
+    def _windows_updates_sets_flag(self) -> ZoneUpdateAclReplace:
+        if self.windows_updates is not None:
+            enabled = self.windows_updates == "allow"
+            if self.dynamic_update_enabled not in (None, enabled):
+                raise ValueError(
+                    f"windows_updates={self.windows_updates!r} contradicts "
+                    f"dynamic_update_enabled={self.dynamic_update_enabled}"
+                )
+            self.dynamic_update_enabled = enabled
+        return self
+
+
+class WindowsDynamicUpdateOut(BaseModel):
+    """One Windows DNS server's own dynamic-update setting of the zone."""
+
+    server_name: str
+    mode: Literal["none", "secure", "nonsecure_and_secure"] | None = None
+    error: str | None = None
 
 
 class ZoneUpdateAclResponse(BaseModel):
@@ -8944,6 +9584,43 @@ class ZoneUpdateAclResponse(BaseModel):
     entries: list[UpdateAclEntryOut]
     # Non-fatal warnings from the driver (e.g. "IP entries are UDP-spoofable").
     warnings: list[str] = Field(default_factory=list)
+    # #7389 — read from each Windows DNS server of the group.
+    windows_servers: list[WindowsDynamicUpdateOut] = Field(default_factory=list)
+
+
+async def _windows_update_states(
+    db: DB, group_id: uuid.UUID, zone: DNSZone
+) -> list[WindowsDynamicUpdateOut]:
+    """What the zone's ``DynamicUpdate`` is on each Windows server (#7389). The
+    stored flag says what SpatiumDDI was asked, not what the server does."""
+    from app.services.cutover.readiness import normalize_dynamic_update  # noqa: PLC0415
+
+    if zone.zone_type != "primary":
+        return []
+    servers = (
+        await db.scalars(
+            select(DNSServer)
+            .where(DNSServer.group_id == group_id, DNSServer.driver == "windows_dns")
+            .order_by(DNSServer.name)
+        )
+    ).all()
+    drv: Any = get_driver("windows_dns")
+
+    async def _read(server: DNSServer) -> WindowsDynamicUpdateOut:
+        out = WindowsDynamicUpdateOut(server_name=server.name)
+        if server.credentials_encrypted is None:
+            out.error = "No WinRM credentials: SpatiumDDI cannot read or change its setting."
+        elif not server.is_enabled:
+            out.error = "The server is turned off."
+        else:
+            try:
+                raw = await drv.read_dynamic_update_mode(server, zone.name)
+                out.mode = cast(Any, normalize_dynamic_update(raw))
+            except Exception as exc:  # noqa: BLE001 — shown, never fails the read
+                out.error = f"Could not be read: {ps_error_text(str(exc), 200)}"
+        return out
+
+    return list(await asyncio.gather(*(_read(s) for s in servers)))
 
 
 def _acl_version(enabled: bool, entries: list[UpdateAclEntryOut]) -> str:
@@ -9160,18 +9837,35 @@ async def get_zone_update_acl(
         caps=_caps_out(caps),
         entries=entries,
         warnings=sorted(set(warnings)),
+        windows_servers=await _windows_update_states(db, group_id, zone),
     )
 
 
 async def _push_windows_dynamic_update(
-    db: DB, group_id: uuid.UUID, zone: DNSZone, enabled: bool, has_ip: bool
+    db: DB,
+    group_id: uuid.UUID,
+    zone: DNSZone,
+    enabled: bool,
+    has_ip: bool,
+    *,
+    was_enabled: bool,
+    had_ip: bool,
+    asked: str | None = None,
 ) -> list[str]:
     """Push the mapped Windows ``-DynamicUpdate`` enum to every Windows-driver
     server in the group over WinRM (issue #641). Windows is agentless, so the
     coarse zone enum (None/Secure/NonsecureAndSecure) is pushed here rather
     than via the config bundle. Best-effort — returns warnings, never raises.
+
+    #7389 — the server has a setting of its own (Secure on a domain, which its
+    computers register through), so it is written only when this save changes
+    what SpatiumDDI asks of it, and ``None`` only for ``asked="refuse_all"``.
+    Switched off otherwise, the server is left alone; except where SpatiumDDI
+    had opened it to any client for an address entry, which is taken back.
+    ``Nonsecure and secure`` that SpatiumDDI did not set is never narrowed.
     """
     from app.drivers.dns.windows import windows_dynamic_update_mode  # noqa: PLC0415
+    from app.services.cutover.readiness import normalize_dynamic_update  # noqa: PLC0415
 
     servers = (
         (
@@ -9188,15 +9882,46 @@ async def _push_windows_dynamic_update(
     )
     if not servers:
         return []
-    mode = windows_dynamic_update_mode(enabled, has_ip)
-    drv = get_driver("windows_dns")
+    mode: str | None = windows_dynamic_update_mode(enabled, has_ip)
+    closing = False
+    if asked != "refuse_all":
+        if not enabled:
+            closing = was_enabled and had_ip
+            mode = "Secure" if closing else None
+        elif asked is None and was_enabled and had_ip == has_ip:
+            return []
+    drv: Any = get_driver("windows_dns")
     warnings: list[str] = []
     for s in servers:
+        target = mode
         try:
-            await drv.apply_dynamic_update_mode(s, zone.name, mode)
+            if target == "Secure" and (closing or not had_ip):
+                current = await drv.read_dynamic_update_mode(s, zone.name)
+                opened = normalize_dynamic_update(current) == "nonsecure_and_secure"
+                # Closing takes back only what is open; switching on leaves a
+                # server alone that already takes more than Secure does.
+                if opened != closing:
+                    target = None
+            if target is not None:
+                await drv.apply_dynamic_update_mode(s, zone.name, target)
         except Exception as exc:  # noqa: BLE001 — WinRM push is best-effort
             warnings.append(
-                f"Windows server {s.name!r}: could not set DynamicUpdate={mode} ({exc})"
+                f"Windows server {s.name!r}: could not set DynamicUpdate={target} ({exc})"
+                + (". It may still accept updates from ANY client." if closing else "")
+            )
+            continue
+        if target is None:
+            if not enabled:
+                warnings.append(
+                    f"Windows server {s.name!r} was not changed: it keeps its own dynamic "
+                    "update setting, which may accept updates from the computers of its domain. "
+                    'To refuse every update there, send windows_updates="refuse_all".'
+                )
+        elif target == "None":
+            warnings.append(
+                f"Windows server {s.name!r} now refuses all dynamic updates of this zone: "
+                "computers and domain controllers of the domain can no longer register their "
+                "names in it."
             )
     if mode == "NonsecureAndSecure":
         warnings.append(
@@ -9385,12 +10110,17 @@ async def replace_zone_update_acl(
         and body.dynamic_update_enabled != zone.dynamic_update_enabled
     ):
         changed_fields.append("dynamic_update_enabled")
+    # #7389 — asked of the servers, so it is a change whatever is stored.
+    if body.windows_updates is not None:
+        changed_fields.append("windows_dynamic_update")
     # Validate before the no-op shortcut so an unchanged save is refused as it
     # always was, bar a stored conflict (#4569), which only a change refuses.
     await _validate_update_acl_body(
         db, group_id, zone, body, tolerate_conflict="update_acl" not in changed_fields
     )
     if not changed_fields:
+        # Ends the ACL lock: the read below asks the Windows servers.
+        await db.commit()
         return await get_zone_update_acl(group_id, zone_id, db, current_user)
 
     # #883 — old -> new for revert: the ACL as its canonical rows, the flag as is.
@@ -9403,6 +10133,8 @@ async def replace_zone_update_acl(
         acl_old["dynamic_update_enabled"] = zone.dynamic_update_enabled
         acl_new["dynamic_update_enabled"] = body.dynamic_update_enabled
 
+    was_enabled = zone.dynamic_update_enabled
+    had_ip = any(e.match_kind == "ip" for e in old_entries)
     driver_names, warnings = await _replace_update_acl_rows(
         db, group_id, zone, body, tolerate_conflict="update_acl" not in changed_fields
     )
@@ -9434,6 +10166,9 @@ async def replace_zone_update_acl(
         zone,
         zone.dynamic_update_enabled,
         any(e.match_kind == "ip" for e in body.entries),
+        was_enabled=was_enabled,
+        had_ip=had_ip,
+        asked=body.windows_updates,
     )
 
     caps = _effective_dynamic_update_caps(driver_names)
@@ -9446,6 +10181,7 @@ async def replace_zone_update_acl(
         caps=_caps_out(caps),
         entries=new_entries,
         warnings=sorted(set(warnings + win_warnings)),
+        windows_servers=await _windows_update_states(db, group_id, zone),
     )
 
 
@@ -9707,6 +10443,12 @@ class ZoneDNSSECInfo(BaseModel):
     # regenerated or rolled its keys), so it has to be published at the
     # parent again. None for the first DS after signing.
     dnssec_ds_changed_at: datetime | None = None
+    # #7391 — the DS records unsigns of the zone cleared: what to look for, and
+    # remove, at the parent. While the zone is signed, only those of a key
+    # that is not in use again (#7605).
+    unsigned_ds_records: list[str] = []
+    # #7605 — the ones among them that are not of the last unsign.
+    earlier_ds_records: list[str] = []
     keys: list[DNSSECKeyState] = []
     # #1762 — the zone is signed and its group has more than one DNS server,
     # each signing with its own keys; ``signing_servers`` is that count.
@@ -9729,6 +10471,9 @@ class ZoneTemplateParameter(BaseModel):
     default: Any = None
     placeholder: str | None = None
     hint: str | None = None
+    #: The text becomes a record's target name, relative to the zone unless it
+    #: ends with a dot (#6425).
+    name_target: bool = False
 
 
 class ZoneTemplate(BaseModel):
@@ -9816,9 +10561,12 @@ async def get_zone_dnssec_info(
     )
     signers = await dnssec_signers.signing_server_count(db, zone.group_id)
     unmanaged = bool(await dnssec_signers.unmanaged_signing_group_ids(db, {zone.group_id}))
+    left_ds, earlier_ds = await dnssec_signers.unsigned_ds_records(db, zone)
     return ZoneDNSSECInfo.model_validate(
         {
             "dnssec_ds_changed_at": await dnssec_signers.ds_changed_at(db, zone),
+            "unsigned_ds_records": left_ds,
+            "earlier_ds_records": earlier_ds,
             "dnssec_multi_signer": bool(zone.dnssec_enabled) and signers > 1,
             "signing_servers": signers,
             "signing_unmanaged": unmanaged,
@@ -9884,6 +10632,51 @@ async def acknowledge_zone_dnssec_ds_change(
     return await get_zone_dnssec_info(group_id, zone_id, db, current_user)
 
 
+class DNSSECRemovedDSRequest(BaseModel):
+    #: The records the operator was shown, so one that an unsign adds
+    #: meanwhile is not dropped with them.
+    ds_records: list[str]
+
+
+@router.post(
+    "/groups/{group_id}/zones/{zone_id}/dnssec/ds-removed",
+    response_model=ZoneDNSSECInfo,
+)
+@token_write("Records the operator's DS-removed-at-parent statement as an audit row")
+async def acknowledge_zone_dnssec_ds_removed(
+    group_id: uuid.UUID,
+    zone_id: uuid.UUID,
+    body: DNSSECRemovedDSRequest,
+    db: DB,
+    current_user: SuperAdmin,
+) -> ZoneDNSSECInfo:
+    """The operator removed these DS records of an unsign at the parent (#7605).
+
+    They leave the DNSSEC card. SpatiumDDI cannot see the parent zone, so this
+    is the operator's word, recorded in the audit log; a later unsign that
+    clears one of them names it again.
+    """
+    zone = await _require_zone(group_id, zone_id, db, current_user)
+    left, _ = await dnssec_signers.unsigned_ds_records(db, zone)
+    removed = [d for d in left if d in set(body.ds_records)]
+    if removed:
+        db.add(
+            AuditLog(
+                user_id=current_user.id,
+                user_display_name=current_user.display_name,
+                auth_source=current_user.auth_source,
+                action=dnssec_signers.DS_REMOVED_AUDIT_ACTION,
+                resource_type="dns_zone",
+                resource_id=str(zone.id),
+                resource_display=zone.name,
+                new_value={"ds_records": removed},
+                result="success",
+            )
+        )
+        await db.commit()
+    return await get_zone_dnssec_info(group_id, zone_id, db, current_user)
+
+
 class DNSSECSignRequest(BaseModel):
     # Optional signing policy. null ⇒ BIND9 built-in "default". Ignored by
     # the PowerDNS path (online signing uses its own defaults), so a custom
@@ -9891,8 +10684,12 @@ class DNSSECSignRequest(BaseModel):
     policy_id: uuid.UUID | None = None
 
 
-async def _flip_dnssec_off(db: DB, zone: DNSZone) -> None:
+async def _flip_dnssec_off(db: DB, zone: DNSZone) -> dict[str, Any]:
     """Turn DNSSEC off for a zone: flag, cached key state, driver-side op.
+
+    Returns the ``old_value`` the caller puts on its audit row: the DS set this
+    clears, so it stays readable for the registrar (#7391). The parent zone is
+    not asked, so nothing here refuses on a published DS.
 
     Deliberately UNGATED (#811 review): a flip-off on a group whose drivers
     could never have signed has nothing to unsign on the wire, and gating it
@@ -9908,6 +10705,9 @@ async def _flip_dnssec_off(db: DB, zone: DNSZone) -> None:
     Copilot's unsign apply, so their choreography (flag + DS/key cleanup +
     conditional enqueue) cannot drift apart.
     """
+    old_value = {
+        dnssec_signers.UNSIGNED_DS_AUDIT_KEY: [str(d) for d in zone.dnssec_ds_records or []]
+    }
     zone.dnssec_enabled = False
     # Clear cached DS + per-key state now — the BIND9 agent only reports
     # signed zones, so it won't send a keys=[] report to clear these.
@@ -9916,6 +10716,7 @@ async def _flip_dnssec_off(db: DB, zone: DNSZone) -> None:
     drivers = {d for d in res.scalars().all() if d}
     if drivers and drivers <= _DRIVER_GATED_OPERATIONS["dnssec_unsign"]:
         await enqueue_dnssec_op(db, zone, "dnssec_unsign")
+    return old_value
 
 
 @router.post("/groups/{group_id}/zones/{zone_id}/dnssec/sign", response_model=ZoneResponse)
@@ -9940,8 +10741,12 @@ async def sign_zone_dnssec(
     immediately.
     """
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "DNSSEC-sign")
+    _reject_if_synthesised_zone(zone, "dnssec_sign")
     await _check_driver_gated_operation("dnssec_sign", group_id, db)
+    # #6541 — also on a re-sign, which the flush check does not see.
+    refusal = await signed_zone_ttl.signing_refusal(db, zone)
+    if refusal is not None:
+        raise HTTPException(status_code=422, detail=refusal)
     zone.dnssec_enabled = True
     # Policy semantics: field present + value → set; field present + null →
     # reset to BIND's built-in ``default``; field omitted → leave unchanged
@@ -9980,20 +10785,23 @@ async def unsign_zone_dnssec(
     db: DB,
     current_user: SuperAdmin,
 ) -> ZoneResponse:
-    """Disable PowerDNS DNSSEC signing for the zone (issue #127, Phase 3c).
+    """Disable DNSSEC signing for the zone (issue #127, Phase 3c).
+
+    Remove the zone's DS record at the parent (registrar) and wait for its TTL
+    first. The call does not ask the parent and does not refuse on it (#7391);
+    the DS set it clears is kept on the audit row and in ``dnssec/info``.
 
     Mirrors :func:`sign_zone_dnssec`, minus the driver gate: turning the
     flag OFF is allowed on any group (see :func:`_flip_dnssec_off` — a hard
     gate here would leave pre-#811 flagged-but-unsignable zones with no API
     remediation). On signing-capable groups the agent deletes the
     cryptokeys via REST, removes the ``PRESIGNED`` metadata, and the zone
-    reverts to unsigned answers. Operators with a parent registrar still
-    pointing at the old DS record will see SERVFAIL on validating
-    resolvers — this endpoint does NOT walk the parent zone for them.
+    reverts to unsigned answers. A parent that still holds the old DS makes
+    validating resolvers answer SERVFAIL.
     """
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "DNSSEC-unsign")
-    await _flip_dnssec_off(db, zone)
+    _reject_if_synthesised_zone(zone, "dnssec_unsign")
+    old_value = await _flip_dnssec_off(db, zone)
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -10003,6 +10811,7 @@ async def unsign_zone_dnssec(
             resource_type="dns_zone",
             resource_id=str(zone.id),
             resource_display=zone.name,
+            old_value=old_value,
             result="success",
         )
     )
@@ -10033,7 +10842,7 @@ async def rollover_zone_dnssec_key(
     key set back on its next sync. The zone must already be signed.
     """
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "DNSSEC-rollover")
+    _reject_if_synthesised_zone(zone, "dnssec_rollover")
     if not zone.dnssec_enabled:
         raise HTTPException(status_code=409, detail="Zone is not DNSSEC-signed")
     await _check_driver_gated_operation("dnssec_rollover", group_id, db)
@@ -10077,6 +10886,9 @@ async def rollover_zone_dnssec_key(
 
 class ZoneMovePreviewRequest(BaseModel):
     target_group_id: uuid.UUID
+    #: #7392 — copy the TSIG keys the zone uses, and the target lacks, into the
+    #: target group (name, algorithm and secret). Never overwrites a key.
+    copy_tsig_keys: bool = False
 
 
 class ZoneMovePreviewResponse(BaseModel):
@@ -10099,9 +10911,13 @@ class ZoneMovePreviewResponse(BaseModel):
     records_widened_by_view: dict[str, int]
     acl_rows_remapped: int
     acl_keys_lost: list[str]
+    #: #7604 — TSIG key names the target's ACL of the same name does not let in
+    #: (needs the ``lost_update_grants`` acknowledgement).
+    acl_list_keys_lost: list[str] = []
     pools_repointed: int
     zone_state_rows: int
     pending_ops: int
+    scheduled_changes: int = 0
     dnssec_signed: bool
     dnssec_key_count: int
     acme_accounts: int
@@ -10112,6 +10928,13 @@ class ZoneMovePreviewResponse(BaseModel):
     acl_names_remapped: list[str]
     acl_names_lost: list[str]
     key_names_lost: list[str]
+    #: #7392 — TSIG key names only. ``keys_differ``: the target's key of that
+    #: name has another secret or algorithm (needs the ``tsig_key_differs``
+    #: acknowledgement). ``keys_copyable``: missing in the target and can be
+    #: copied. ``keys_to_copy``: the ones this request copies.
+    keys_differ: list[str] = []
+    keys_copyable: list[str] = []
+    keys_to_copy: list[str] = []
     #: #1784 — the experimental technitium_api target refuses this zone;
     #: non-null means the commit refuses, not waivable by acknowledgement.
     technitium_api_refusal: str | None = None
@@ -10164,9 +10987,11 @@ class ZoneMovePreviewResponse(BaseModel):
             records_widened_by_view=plan.records_widened_by_view,
             acl_rows_remapped=plan.acl_rows_remapped,
             acl_keys_lost=plan.acl_keys_lost,
+            acl_list_keys_lost=plan.acl_list_keys_lost,
             pools_repointed=plan.pools_repointed,
             zone_state_rows=plan.zone_state_rows,
             pending_ops=plan.pending_ops,
+            scheduled_changes=plan.scheduled_changes,
             dnssec_signed=plan.dnssec_signed,
             dnssec_key_count=plan.dnssec_key_count,
             acme_accounts=plan.acme_accounts,
@@ -10177,6 +11002,9 @@ class ZoneMovePreviewResponse(BaseModel):
             acl_names_remapped=plan.acl_names_remapped,
             acl_names_lost=plan.acl_names_lost,
             key_names_lost=plan.key_names_lost,
+            keys_differ=plan.keys_differ,
+            keys_copyable=plan.keys_copyable,
+            keys_to_copy=plan.keys_to_copy,
             technitium_api_refusal=plan.technitium_api_refusal,
             tsig_algorithm_refusal=plan.tsig_algorithm_refusal,
             forward_transport_refusal=plan.forward_transport_refusal,
@@ -10232,7 +11060,7 @@ async def move_zone_preview(
     _reject_if_synthesised_zone(zone, "move")
     target_group = await _require_group(body.target_group_id, db)
     try:
-        plan = await preview_zone_move(db, zone, target_group)
+        plan = await preview_zone_move(db, zone, target_group, copy_tsig_keys=body.copy_tsig_keys)
     except ZoneMoveError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     return ZoneMovePreviewResponse.from_plan(plan)
@@ -10253,11 +11081,24 @@ async def move_zone_commit(
     # sweep of the zone's queued ops and every other write, so a record write
     # that held the row first has committed its op by the time the sweep runs
     # and a zone delete meets the move in the same order it takes everything.
+    # #7485: the target group's names lock comes before that row lock: the move
+    # checks that the target defines what the zone cites, and stores it there.
+    await lock_dns_group_names(db, [body.target_group_id], exclusive=False)
     zone = await _require_zone(group_id, zone_id, db, current_user, lock="delete")
     # A reconciler-owned zone is not the operator's to re-home — the next
     # sync would recreate it in the group the integration is bound to.
     _reject_if_synthesised_zone(zone, "move")
     target_group = await _require_group(body.target_group_id, db)
+    # #7392 — copying a key reads it in one group and creates it in the other,
+    # which a token bound to the zone alone may not do.
+    if body.copy_tsig_keys and not (
+        user_has_permission(current_user, "read", "dns_group", zone.group_id)
+        and user_has_permission(current_user, "write", "dns_group", target_group.id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Copying TSIG keys needs read on the source dns_group and write on the target",
+        )
     # The same serviceability guard every create / update runs, applied to
     # the group the zone is landing in: a forwarders-less forward zone on a
     # Technitium group is accepted and then silently never created on the
@@ -10279,12 +11120,18 @@ async def move_zone_commit(
     # removes anything.
     queued_deletes = await _queued_delete_changes(db, zone, source_group_id)
     try:
+        # #7084 — where the zone's create is still owed, a zone of this name is
+        # not SpatiumDDI's: neither adopted by the target nor deleted. Read
+        # before the move drops the ops that say so.
+        never_made = await agentless_held.never_created_on(db, zone)
+        owed = await agentless_held.creates_owed(db, zone.id)
         plan = await commit_zone_move(
             db,
             zone,
             target_group,
             confirmation_zone_name=body.confirmation_zone_name,
             acknowledgements=set(body.acknowledgements),
+            copy_tsig_keys=body.copy_tsig_keys,
         )
     except ZoneMoveError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -10318,7 +11165,7 @@ async def move_zone_commit(
             "create",
             group_id=target_group.id,
             adopt_existing_server_ids=await same_provider_target_ids(
-                db, source_group_id, target_group.id
+                db, source_group_id, target_group.id, never_made
             ),
         )
         # The create gives each NEW target server an empty zone (SOA + NS), so the
@@ -10341,10 +11188,37 @@ async def move_zone_commit(
         others = await shared_zone_copy_servers(db, zone, group_id=source_group_id)
         shared.keep_ids |= others.keep_ids
         shared.notes.extend(n for n in others.notes if n not in shared.notes)
-        await _push_zone_to_agentless_servers(
-            db, zone, "delete", group_id=source_group_id, skip_server_ids=shared.keep_ids
+        # #7084 — a target that is off may find the copy that stays there.
+        kept = await db.scalars(
+            select(DNSServer).where(DNSServer.id.in_(shared.keep_ids - never_made))
         )
+        await agentless_held.remember_copies(db, zone, kept.all())
+        await _push_zone_to_agentless_servers(
+            db,
+            zone,
+            "delete",
+            group_id=source_group_id,
+            skip_server_ids=shared.keep_ids | never_made,
+            kept_notes=shared.notes,
+        )
+        # A create still waiting at the group the zone left is never sent: the
+        # delete above drops it only for the servers it goes to (#7178).
+        await agentless_held.forget_zone_creates(db, zone, owed)
 
+        for key_id, key_name, key_algorithm in plan.copied_keys:
+            db.add(
+                AuditLog(
+                    user_id=current_user.id,
+                    user_display_name=current_user.display_name,
+                    auth_source=current_user.auth_source,
+                    action="create",
+                    resource_type="dns_tsig_key",
+                    resource_id=str(key_id),
+                    resource_display=f"{key_name} ({key_algorithm})",
+                    new_value={"copied_from_group_id": str(plan.source_group_id)},
+                    result="success",
+                )
+            )
         db.add(
             AuditLog(
                 user_id=current_user.id,
@@ -10363,6 +11237,9 @@ async def move_zone_commit(
                     "records_cleared_inert": plan.records_cleared_inert,
                     "acl_rows_remapped": plan.acl_rows_remapped,
                     "acl_keys_lost": plan.acl_keys_lost,
+                    "acl_list_keys_lost": plan.acl_list_keys_lost,
+                    "tsig_keys_copied": plan.keys_to_copy,
+                    "tsig_keys_differ": plan.keys_differ,
                     "pools_repointed": plan.pools_repointed,
                     "dnssec_signed": plan.dnssec_signed,
                     "acknowledgements": sorted(body.acknowledgements),
@@ -10533,6 +11410,7 @@ async def list_zone_templates(_: CurrentUser) -> ZoneTemplateCatalog:
                             "default": p.default,
                             "placeholder": p.placeholder,
                             "hint": p.hint,
+                            "name_target": p.key in t.name_target_keys,
                         }
                         for p in t.parameters
                     ],
@@ -10789,6 +11667,8 @@ class ApplyTemplateResult(BaseModel):
     present: int
     skipped: list[ApplyTemplateItem]
     target_serial: int | None
+    # #6242 — see ``RecordResponse.zone_warning``.
+    zone_warning: str | None = None
 
 
 async def _classify_template_for_zone(
@@ -10886,6 +11766,9 @@ async def _classify_one_template_record(
         )
         await _check_driver_gated_record_type(rec.record_type, zone.group_id, db)
         await _check_driver_refusals([(rec.record_type, rec.value, rec.ttl)], zone.group_id, db)
+        refusal = await signed_zone_ttl.record_refusal(db, zone, rec.name, rec.record_type, rec.ttl)
+        if refusal is not None:
+            return "unsupported", refusal, None
     except HTTPException as exc:
         return "unsupported", str(exc.detail), None
     same = await find_identical_record(
@@ -10970,7 +11853,7 @@ async def apply_template_preview(
 ) -> ApplyTemplatePreview:
     """What applying a template to this zone would do. Writes nothing."""
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "add records to")
+    _reject_if_synthesised_zone(zone, "add")
     _reject_if_unauthored_zone(zone, "add")
     template, classified = await _classify_template_for_zone(db, zone, body, current_user)
     return _template_preview(zone, template, classified)
@@ -10994,7 +11877,7 @@ async def apply_template(
     operation. Re-applying writes nothing twice: a record the zone already
     holds is ``present`` and skipped."""
     zone = await _require_zone(group_id, zone_id, db, current_user, lock="write")
-    _reject_if_synthesised_zone(zone, "add records to")
+    _reject_if_synthesised_zone(zone, "add")
     _reject_if_unauthored_zone(zone, "add")
     template, classified = await _classify_template_for_zone(db, zone, body, current_user)
     blocked = [i for i, _ in classified if i.status in ("conflict", "unsupported")]
@@ -11037,6 +11920,7 @@ async def apply_template(
         present=present,
         skipped=skipped,
         target_serial=result.target_serial,
+        zone_warning=result.zone_warning,
     )
 
 
@@ -11072,7 +11956,7 @@ async def get_delegation_preview(
         )
     # The preview reads the parent's records and the apply writes them: a
     # zone-bound token must be bound to the parent as well as the child.
-    _enforce_zone_token_scope(current_user, parent.id)
+    _enforce_zone_token_scope(current_user, parent.id, "read")
     preview = await compute_delegation(db, parent, child)
     return DelegationPreviewResponse.model_validate(
         {"has_parent": True, **preview_to_dict(preview)}
@@ -11109,7 +11993,7 @@ async def apply_delegation(
             status_code=404,
             detail=f"No parent zone found in this group for {child.name.rstrip('.')}",
         )
-    _enforce_zone_token_scope(current_user, parent.id)
+    _enforce_zone_token_scope(current_user, parent.id, "write")
     reason = unauthored_parent_reason(parent)
     if reason is not None:
         raise HTTPException(status_code=409, detail=reason)
@@ -11219,10 +12103,11 @@ async def _push_zone_to_agentless_servers(
 ) -> list[str]:
     """Push ``create`` / ``delete`` to every agentless-with-creds server.
 
-    ``kept_notes`` (delete, no ``group_id`` override): a delete leaves out the
-    servers whose provider copy another group's live zone of the same name
-    still uses (#3812); the reasons are appended here for the caller's audit
-    row and response.
+    ``kept_notes`` (delete): what was left on a server, for the caller's audit
+    row and response. A delete leaves out the servers whose provider copy
+    another group's live zone of the same name still uses (#3812; not with a
+    ``group_id`` override), and a Windows server keeps a zone that is not the
+    one deleted (#6164, #7388).
 
     ``adopt_existing_server_ids`` (create only): servers whose existing copy
     of the zone is SpatiumDDI's own, reached through the source group's server
@@ -11268,17 +12153,17 @@ async def _push_zone_to_agentless_servers(
         CloudDNSConflictError,
         CloudDNSDriverBase,
     )
-    from app.drivers.dns.base import RecordData  # noqa: PLC0415
+    from app.drivers.dns.windows import ZoneLeft, zone_type_refusal  # noqa: PLC0415
 
     # ``group_id`` overrides the zone's own when the caller needs to drive
     # a group the zone is not (yet / no longer) in — the #935 move pushes a
     # create into the TARGET and a delete into the SOURCE, and the row can
     # only be in one of them at a time.
+    target_group_id = group_id if group_id is not None else zone.group_id
     servers_res = await db.execute(
         select(DNSServer).where(
-            DNSServer.group_id == (group_id if group_id is not None else zone.group_id),
+            DNSServer.group_id == target_group_id,
             DNSServer.credentials_encrypted.isnot(None),
-            DNSServer.is_enabled.is_(True),
         )
     )
     # ``skip_server_ids``: servers the caller has decided not to drive (the
@@ -11300,9 +12185,36 @@ async def _push_zone_to_agentless_servers(
             kept_notes.extend(shared.notes)
         for note in shared.notes:
             logger.warning("dns.zone.delete_kept_shared_provider_copy", zone=zone.name, note=note)
-    targets = [s for s in group_servers if is_agentless(s.driver) and s.id not in skip]
-    if not targets:
+    reachable = [s for s in group_servers if is_agentless(s.driver) and s.id not in skip]
+    in_place: set[uuid.UUID] = set()
+    if op == "delete" and reachable:
+        # #7084 — a zone made while a server was off and refused there (one of
+        # this name is already at the provider) is not SpatiumDDI's to delete.
+        never = await agentless_held.never_created_on(db, zone)
+        _moved, in_place = await agentless_held.known_copies(db, zone.id)
+        await agentless_held.forget_zone_creates(db, zone, [s.id for s in reachable])
+        if kept_notes is not None:
+            kept_notes.extend(
+                f"{s.name}: SpatiumDDI never created {zone.name} there, "
+                "so nothing was deleted there."
+                for s in reachable
+                if s.id in never
+            )
+        reachable = [s for s in reachable if s.id not in never]
+    if op == "delete" and group_id is None:
+        # A server left out for its provider copy has nothing left to be given
+        # either (#7178).
+        await agentless_held.forget_zone_creates(db, zone, skip)
+    if not reachable:
         return []
+    targets = [s for s in reachable if agentless_held.held_reason(s) is None]
+    held = [s for s in reachable if agentless_held.held_reason(s) is not None]
+    # #6170 — refused here with a 422; the driver refuses it again for the
+    # paths that do not come through this function.
+    if op == "create" and any(s.driver == "windows_dns" for s in reachable):
+        refusal = zone_type_refusal(zone.zone_type)
+        if refusal:
+            raise HTTPException(status_code=422, detail=refusal)
 
     # On delete, cloud providers that must empty a zone before deleting
     # it scope that emptying to the records SpatiumDDI manages — the
@@ -11316,6 +12228,29 @@ async def _push_zone_to_agentless_servers(
     managed_records: list[RecordData] | None = None
     if op == "delete":
         managed_records = await _managed_zone_records(db, zone)
+
+    # #7084 — a server that is turned off is owed the change. Queued here, in
+    # the caller's transaction, so a push that fails below takes it back.
+    if held and op == "create":
+        await agentless_held.queue_zone_create(
+            db,
+            zone,
+            held,
+            moved_copy_on=adopt_existing_server_ids or (),
+            in_place_on=[s.id for s in targets],
+        )
+    elif held and op == "delete":
+        await agentless_held.queue_zone_delete(
+            db,
+            zone,
+            target_group_id,
+            held,
+            managed_records or [],
+            in_place_on=in_place,
+            deleted_on=targets,
+        )
+    if not targets:
+        return []
 
     async def _apply(server: DNSServer, driver: Any, this_op: str) -> bool:
         """Apply ``this_op``; True when the server was changed.
@@ -11364,6 +12299,11 @@ async def _push_zone_to_agentless_servers(
                     raise
         else:
             result = await driver.apply_zone_change(server, zone, this_op)
+        if isinstance(result, ZoneLeft):
+            # #7388 — say what was left, and where.
+            if kept_notes is not None:
+                kept_notes.append(f"{server.name}: {result}")
+            return False
         return result is not False
 
     errors: list[str] = []
@@ -11537,6 +12477,20 @@ def _record_identity(
     return (name, rtype.upper(), value, priority, weight, port)
 
 
+async def _queue_moved_zone_records(db: DB, zone: DNSZone) -> None:
+    """A zone moved to a group whose agentless server is turned off or paused: its
+    records are queued for it, as a change of each would be (#7084, #7092)."""
+    primary = await resolve_primary_server(db, zone)
+    if primary is None or agentless_held.held_reason(primary) is None:
+        return
+    records = (
+        (await db.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))).scalars().all()
+    )
+    await enqueue_record_ops_batch(
+        db, zone, [{"op": "create", "record": record_op_payload(r)} for r in records]
+    )
+
+
 async def _push_moved_zone_records(
     db: DB,
     zone: DNSZone,
@@ -11585,11 +12539,13 @@ async def _push_moved_zone_records(
             DNSServer.group_id == group_id,
             DNSServer.credentials_encrypted.isnot(None),
             DNSServer.is_enabled.is_(True),
+            DNSServer.maintenance_mode.is_(False),
         )
     )
     servers = [s for s in res.scalars().all() if is_agentless(s.driver)]
     summary: dict[str, Any] = {"pushed": {}, "unsupported_types": {}}
     if not servers:
+        await _queue_moved_zone_records(db, zone)
         return summary
     live_types = {
         t.upper()
@@ -11712,7 +12668,6 @@ async def _managed_zone_records(db: DB, zone: DNSZone) -> list[Any]:
     """The zone's DB records as driver ``RecordData`` — the set a cloud
     driver may remove when it empties a zone before deleting it (#1607).
     ``include_deleted`` because the trash purge works on soft-deleted rows."""
-    from app.drivers.dns.base import RecordData  # noqa: PLC0415
 
     rec_res = await db.execute(
         select(DNSRecord)
@@ -11984,7 +12939,7 @@ async def list_records(
     caller who may read the zone itself; a record-only reader gets null.
     """
     zone = await _require_zone(group_id, zone_id, db)
-    _enforce_zone_token_scope(_, zone_id)
+    _enforce_zone_token_scope(_, zone_id, "read")
     stmt = select(DNSRecord).where(DNSRecord.zone_id == zone_id)
     if record_type:
         stmt = stmt.where(func.upper(DNSRecord.record_type) == record_type.upper())
@@ -12275,8 +13230,8 @@ async def create_record(
     current_user: CurrentUser,
 ) -> DNSRecord:
     zone = await _require_zone(group_id, zone_id, db, lock="write")
-    _enforce_zone_token_scope(current_user, zone_id)
-    _reject_if_synthesised_zone(zone, "add records to")
+    _enforce_zone_token_scope(current_user, zone_id, "write")
+    _reject_if_synthesised_zone(zone, "add")
     _reject_if_unauthored_zone(zone, "add")
     await _require_superadmin_for_lua(
         db, current_user, [body.record_type], what="create a LUA record"
@@ -12359,6 +13314,7 @@ async def create_record(
     # itself is rescheduled with backoff; see record_ops).
     provider_warning = _agentless_op_warning(op)
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    zone_warning = await apex_ns_warning(db, zone, [(record.name, record.record_type)])
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -12378,6 +13334,7 @@ async def create_record(
     # outcome is only known now.
     provider_warning = provider_warning or _agentless_op_warning(op)
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    record.zone_warning = zone_warning  # type: ignore[attr-defined]
     await attach_record_icons(db, [record])
     return record
 
@@ -12394,8 +13351,17 @@ async def update_record(
     db: DB,
     current_user: CurrentUser,
 ) -> DNSRecord:
+    _enforce_zone_token_scope(current_user, zone_id, "write")
+    # #7082 — nor an edit of a record the provider will not delete: the row
+    # would read as changed while the provider kept it, and a later delete
+    # would not find it. Asked before the locks: it is a call to the provider.
+    sent = body.model_dump(exclude_unset=True)
+    fields = ("name", "value", "ttl", "priority", "weight", "port")
+    edit: dict[str, Any] = {k: sent[k] for k in fields if k in sent}
+    refused = await _provider_delete_refusals(db, group_id, zone_id, [record_id], edit=edit)
+    if refused:
+        raise HTTPException(status_code=422, detail=refused[record_id])
     record = await _require_record(group_id, zone_id, record_id, db, lock=True)
-    _enforce_zone_token_scope(current_user, zone_id)
     _reject_if_synthesised_record(record, "edit")
     zone = await db.get(DNSZone, record.zone_id)
     if zone is not None:
@@ -12413,10 +13379,12 @@ async def update_record(
     )
     if record.record_type.upper() == "MX" and "priority" in changes and changes["priority"] is None:
         changes["priority"] = 10
+    if "value" in changes and changes["value"] is not None:
+        changes["value"] = dns_form_target(record.record_type, changes["value"])
     # An untouched Save sends every field the dialog shows; only a field whose
     # value differs is a change (#2463). Nothing changed → nothing to bump,
     # queue or audit.
-    changes = {k: v for k, v in changes.items() if getattr(record, k) != v}
+    changes = {k: v for k, v in changes.items() if not json_equal(getattr(record, k), v)}
     if not changes:
         record.provider_warning = None  # type: ignore[attr-defined]
         await attach_record_icons(db, [record])
@@ -12458,7 +13426,8 @@ async def update_record(
         await _check_driver_refusals(
             [(record.record_type, changes.get("value"), changes.get("ttl"))], group_id, db
         )
-    before_name, before_value = record.name, record.value
+    before_name = record.name
+    before_value = canonical_record_fields(record.record_type, record.value).value
     before_view = record.view_id
     before_op = record_op_payload(record)
     # #2275 — moving a record between views moves its zone's placement too.
@@ -12468,15 +13437,29 @@ async def update_record(
         else None
     )
     before_fields = {k: getattr(record, k, None) for k in changes}
+    # #6749 / #6797 — a saved record is stored in the form it is served in; a
+    # row from before is brought to it by any edit. Without a new value the
+    # row is converted first, so a number this edit names is the one stored;
+    # numbers in a new value win over the fields sent beside it.
+    if "value" not in changes:
+        record.value, record.priority, record.weight, record.port = canonical_record_fields(
+            record.record_type, record.value, record.priority, record.weight, record.port
+        )
     for k, v in changes.items():
         setattr(record, k, v)
+    record.value, record.priority, record.weight, record.port = canonical_record_fields(
+        record.record_type, record.value, record.priority, record.weight, record.port
+    )
     if render_guard is not None and zone is not None:
         await render_guard.check(db, f"move this record's view in {zone.name!r}")
     # #424 — validate the merged per-type fields (record_type is immutable on
     # update, so this checks the final priority/weight/port against the row's
     # type and normalizes, e.g. defaulting MX priority to 10).
     record.priority, record.weight, record.port = _normalize_record_struct_fields(
-        record.record_type, record.priority, record.weight, record.port
+        record.record_type,
+        *_drop_stray_struct_fields(
+            record.record_type, record.priority, record.weight, record.port, changes
+        ),
     )
     # Only validate the value when it's actually being changed (issue #597
     # review): re-validating the merged value on an unrelated edit (e.g. TTL
@@ -12553,7 +13536,12 @@ async def update_record(
             "weight": record.weight,
             "port": record.port,
         }
-        if name_changed:
+        # #6156 — Windows never replaces its apex NS set, so an edited apex NS
+        # value has to be retracted by name, like a renamed record.
+        apex_ns_repoint = (
+            record.record_type == "NS" and record.name == "@" and record.value != before_value
+        )
+        if name_changed or apex_ns_repoint:
             # #1773 — a rename is delete-at-old-name + create-at-new-name: an
             # "update" replaces the RRset AT the new name and never touches
             # the old one, so the old name stayed served (#492 fixed only the
@@ -12585,6 +13573,13 @@ async def update_record(
     # silently audited as success.
     provider_warning = _agentless_op_warning(op)
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    zone_warning = (
+        await apex_ns_warning(
+            db, zone, [(before_name, record.record_type), (record.name, record.record_type)]
+        )
+        if zone is not None
+        else None
+    )
 
     db.add(
         AuditLog(
@@ -12609,8 +13604,93 @@ async def update_record(
         next((o for o in rename_ops if o.last_error), None) or op
     )
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    record.zone_warning = zone_warning  # type: ignore[attr-defined]
     await attach_record_icons(db, [record])
     return record
+
+
+async def _provider_delete_refusals(
+    db: AsyncSession,
+    group_id: uuid.UUID,
+    zone_id: uuid.UUID,
+    record_ids: Sequence[uuid.UUID],
+    *,
+    edit: dict[str, Any] | None = None,
+) -> dict[uuid.UUID, str]:
+    """The records of ``record_ids`` the zone's hosted provider will not delete,
+    each with why (#7082). Asked before anything is deleted or locked, so a
+    refused record stays listed.
+
+    ``edit`` is the body of a record edit: a row it would leave as it is, is not
+    asked about.
+
+    A provider that cannot be asked refuses nothing here: the delete is queued,
+    and the driver refuses it when it is sent.
+    """
+    zone = (
+        await db.execute(
+            select(DNSZone.name, DNSZone.group_id).where(
+                DNSZone.id == zone_id, DNSZone.group_id == group_id
+            )
+        )
+    ).one_or_none()
+    if zone is None:
+        return {}
+    # Columns, not rows: nothing stale is left in the session for the locked
+    # read that follows.
+    rows = (
+        await db.execute(
+            select(
+                DNSRecord.id,
+                DNSRecord.name,
+                DNSRecord.record_type,
+                DNSRecord.value,
+                DNSRecord.ttl,
+                DNSRecord.priority,
+                DNSRecord.weight,
+                DNSRecord.port,
+            ).where(DNSRecord.zone_id == zone_id, DNSRecord.id.in_(list(record_ids)))
+        )
+    ).all()
+    if edit is not None:
+        rows = [r for r in rows if any(getattr(r, k) != v for k, v in edit.items())]
+    if not rows:
+        return {}
+    server = await resolve_primary_server(db, zone)  # type: ignore[arg-type]
+    if server is None or agentless_held.held_reason(server) is not None:
+        return {}
+    ask = getattr(_DNS_DRIVERS.get(server.driver), "delete_refusals", None)
+    if ask is None:
+        return {}
+    records = []
+    for row in rows:
+        fields = canonical_record_fields(
+            row.record_type, row.value, row.priority, row.weight, row.port
+        )
+        records.append(
+            RecordData(
+                name=row.name,
+                record_type=row.record_type,
+                value=fields.value,
+                ttl=row.ttl,
+                priority=fields.priority,
+                weight=fields.weight,
+                port=fields.port,
+            )
+        )
+    try:
+        reasons = await get_driver(server.driver).delete_refusals(  # type: ignore[attr-defined]
+            server, zone.name, records
+        )
+    except Exception as exc:  # noqa: BLE001 — the queued op reports it
+        logger.warning(
+            "dns_delete_refusal_check_failed",
+            zone=zone.name,
+            server=str(server.id),
+            error=str(exc),
+        )
+        return {}
+    return {row.id: reason for row, reason in zip(rows, reasons, strict=True) if reason}
 
 
 @router.delete("/groups/{group_id}/zones/{zone_id}/records/{record_id}", status_code=204)
@@ -12632,7 +13712,16 @@ async def delete_record(
     the record keeps resolving until — and past — the 30-day purge. Agent-based
     BIND9 / PowerDNS also converge via the bundle drop; the enqueued op is an
     idempotent delete there. Restore re-pushes ``create`` (admin/trash.py).
+
+    A record the provider will not delete (a Route 53 alias or routing-policy
+    record) is a 422 and stays (#7082).
     """
+    _enforce_zone_token_scope(current_user, zone_id, "delete")
+    if permanent:
+        ensure_superadmin(current_user)
+    refused = await _provider_delete_refusals(db, group_id, zone_id, [record_id])
+    if refused:
+        raise HTTPException(status_code=422, detail=refused[record_id])
     if permanent:
         # #3691: the delete nulls ``ip_address.dns_record_id`` (ON DELETE SET
         # NULL), which locks those rows; they come before the zone row, as a
@@ -12644,7 +13733,6 @@ async def delete_record(
         )
     else:
         record = await _require_record(group_id, zone_id, record_id, db, lock=True)
-    _enforce_zone_token_scope(current_user, zone_id)
     _reject_if_synthesised_record(record, "delete")
 
     # Zone + field snapshot captured before the soft-delete stamp so both paths
@@ -12699,8 +13787,6 @@ async def delete_record(
             )
         await db.commit()
         return
-
-    ensure_superadmin(current_user)
 
     deleted_row = await audit_deleted_row(db, record)  # #883
     await db.delete(record)
@@ -12837,6 +13923,9 @@ async def _validate_scheduled_create(
     )
     fqdn = f"{body.name}.{zone.name}" if body.name != "@" else zone.name
     _enforce_bind_check_names(body.record_type, fqdn, body.value, zone.name)
+    refusal = await signed_zone_ttl.record_refusal(db, zone, body.name, body.record_type, body.ttl)
+    if refusal is not None:
+        raise HTTPException(status_code=422, detail=refusal)
     return body.model_dump(mode="json")
 
 
@@ -12857,23 +13946,46 @@ async def _validate_scheduled_update(
         await _check_driver_refusals(
             [(record.record_type, payload.get("value"), payload.get("ttl"))], group_id, db
         )
-    if {"priority", "weight", "port"} & set(payload):
+    if "ttl" in payload:
+        refusal = await signed_zone_ttl.record_refusal(
+            db, zone, record.name, record.record_type, payload["ttl"]
+        )
+        if refusal is not None:
+            raise HTTPException(status_code=422, detail=refusal)
+    # #6797 — judged as ``update_record`` will store it.
+    stored = canonical_record_fields(
+        record.record_type, record.value, record.priority, record.weight, record.port
+    )
+    merged = canonical_record_fields(
+        record.record_type,
+        payload.get("value", stored.value),
+        payload.get("priority", stored.priority),
+        payload.get("weight", stored.weight),
+        payload.get("port", stored.port),
+    )
+    if set(payload) - {"icon"}:
         # #5762 — the same per-type check the immediate edit runs, on the
-        # merged fields. Only when one is named, so an unrelated change does
-        # not re-judge a row that predates the rule. The payload stays as sent.
+        # merged fields, so what it will refuse is refused now and not when
+        # the change is due. A number that only echoes the stored one is not
+        # a change, as there (#7117). The payload stays as sent.
+        named = {
+            k
+            for k in ("priority", "weight", "port")
+            if k in payload and payload[k] != getattr(record, k)
+        }
         _normalize_record_struct_fields(
             record.record_type,
-            payload.get("priority", record.priority),
-            payload.get("weight", record.weight),
-            payload.get("port", record.port),
+            *_drop_stray_struct_fields(
+                record.record_type, merged.priority, merged.weight, merged.port, named
+            ),
         )
     if "value" in payload:
         _validate_address_record_value(
             record.record_type,
-            payload["value"],
-            priority=payload.get("priority", record.priority),
-            weight=payload.get("weight", record.weight),
-            port=payload.get("port", record.port),
+            merged.value,
+            priority=merged.priority,
+            weight=merged.weight,
+            port=merged.port,
             origin=zone.name,
         )
     # #1378 — BIND's check-names, as the immediate edit and a scheduled create
@@ -12883,8 +13995,8 @@ async def _validate_scheduled_update(
         zone.name,
         before_name=record.name,
         after_name=payload.get("name", record.name),
-        before_value=record.value,
-        after_value=payload.get("value", record.value),
+        before_value=stored.value,
+        after_value=merged.value,
     )
     return payload
 
@@ -12941,8 +14053,8 @@ async def create_scheduled_change(
 ) -> DNSScheduledChange:
     """Hold a record create / update / delete until ``scheduled_at``."""
     zone = await _require_zone(group_id, zone_id, db, current_user)
-    _reject_if_synthesised_zone(zone, "schedule record changes in")
-    _reject_if_unauthored_zone(zone, "schedule record changes in")
+    _reject_if_synthesised_zone(zone, "schedule")
+    _reject_if_unauthored_zone(zone, "schedule")
     _check_schedule_time(body.scheduled_at)
     record: DNSRecord | None = None
     fingerprint: str | None = None
@@ -13019,7 +14131,9 @@ async def list_scheduled_changes(
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> Page[ScheduledChangeResponse]:
     """A zone's scheduled changes, soonest first (``newest_first`` reverses it):
-    pending, running and finished alike; filter by ``state``."""
+    pending, running and finished alike; filter by ``state``. Changes due at the
+    same instant are listed in the order they run: removals before updates
+    before creations (#5921)."""
     await _require_zone(group_id, zone_id, db, current_user)
     if state is not None and state not in SCHEDULED_CHANGE_STATES:
         raise HTTPException(
@@ -13036,15 +14150,7 @@ async def list_scheduled_changes(
         stmt = stmt.where(DNSScheduledChange.action == action)
     if record_id:
         stmt = stmt.where(DNSScheduledChange.record_id == record_id)
-    # id breaks ties on the time, so a page boundary never repeats or skips a row.
-    order = DNSScheduledChange.scheduled_at
-    stmt = stmt.order_by(
-        *(
-            (order.desc(), DNSScheduledChange.id.desc())
-            if newest_first
-            else (order, DNSScheduledChange.id)
-        )
-    )
+    stmt = stmt.order_by(*scheduled_run_order(descending=newest_first))
     rows, total = await paginate(db, stmt, page=page, page_size=page_size)
     return Page[ScheduledChangeResponse](
         items=[ScheduledChangeResponse.model_validate(r) for r in rows],
@@ -13206,6 +14312,9 @@ class BulkDeleteRecordsResponse(BaseModel):
     # its op row with backoff; until it lands the provider keeps serving
     # them. Always None for agent-based groups.
     provider_warning: str | None = None
+    # #6242 — see ``RecordResponse.zone_warning``: the delete took the last
+    # address an apex NS record needs.
+    zone_warning: str | None = None
 
 
 @router.post(
@@ -13248,6 +14357,12 @@ async def bulk_delete_records(
     if not body.record_ids:
         return BulkDeleteRecordsResponse(deleted=0, skipped=[])
 
+    _enforce_zone_token_scope(current_user, zone_id, "read")
+    if permanent:
+        ensure_superadmin(current_user)
+    # #7082 — asked before the zone is locked: it is a call to the provider.
+    refused = await _provider_delete_refusals(db, group_id, zone_id, body.record_ids)
+
     if permanent:
         # #3691 — see delete_record: the addresses linked to the records first.
         zone = await lock_addresses_before(
@@ -13257,10 +14372,6 @@ async def bulk_delete_records(
         )
     else:
         zone = await _require_zone(group_id, zone_id, db, current_user, lock="write")
-    if permanent:
-        # Gate BEFORE any wire op is enqueued: a 403 must leave nothing queued
-        # for the agent.
-        ensure_superadmin(current_user)
 
     res = await db.execute(select(DNSRecord).where(DNSRecord.id.in_(body.record_ids)))
     records = list(res.scalars().all())
@@ -13285,6 +14396,9 @@ async def bulk_delete_records(
             _reject_if_synthesised_record(rec, "delete")
         except HTTPException as exc:
             skipped.append({"record_id": str(rid), "reason": str(exc.detail)})
+            continue
+        if rid in refused:
+            skipped.append({"record_id": str(rid), "reason": refused[rid]})
             continue
         targets.append(rec)
 
@@ -13380,10 +14494,15 @@ async def bulk_delete_records(
             await db.delete(rec)
         if render_guard is not None:
             await render_guard.check(db, f"delete these view-scoped records in {zone.name!r}")
+        await db.flush()
+        zone_warning = await apex_ns_warning(
+            db, zone, [(r.name, r.record_type) for r in dispatched]
+        )
         await db.commit()
         return BulkDeleteRecordsResponse(
             deleted=len(dispatched),
             skipped=skipped,
+            zone_warning=zone_warning,
             provider_warning=_agentless_batch_warning([o for o in op_rows if o is not None]),
         )
 
@@ -13410,10 +14529,13 @@ async def bulk_delete_records(
         )
     if render_guard is not None:
         await render_guard.check(db, f"delete these view-scoped records in {zone.name!r}")
+    await db.flush()
+    zone_warning = await apex_ns_warning(db, zone, [(r.name, r.record_type) for r in dispatched])
     await db.commit()
     return BulkDeleteRecordsResponse(
         deleted=len(dispatched),
         skipped=skipped,
+        zone_warning=zone_warning,
         deletion_batch_id=batch.batch_id if dispatched else None,
         provider_warning=_agentless_batch_warning([o for o in op_rows if o is not None]),
     )
@@ -13464,6 +14586,8 @@ class BulkCreateRecordsResponse(BaseModel):
     created: int
     skipped: list[dict[str, str]]  # each: {name, record_type, value, reason}
     target_serial: int | None
+    # #6242 — see ``RecordResponse.zone_warning``.
+    zone_warning: str | None = None
 
 
 @router.post(
@@ -13498,8 +14622,8 @@ async def _bulk_create_records(
     audited operation in the same transaction as the records.
     """
     zone = await _require_zone(group_id, zone_id, db, lock="write")
-    _enforce_zone_token_scope(current_user, zone_id)
-    _reject_if_synthesised_zone(zone, "add records to")
+    _enforce_zone_token_scope(current_user, zone_id, "write")
+    _reject_if_synthesised_zone(zone, "add")
     _reject_if_unauthored_zone(zone, "add")
 
     await _require_superadmin_for_lua(
@@ -13528,7 +14652,9 @@ async def _bulk_create_records(
         weight: int | None,
         port: int | None,
     ) -> tuple[Any, ...]:
-        return (view_id, name.lower(), rtype.upper(), value.strip(), priority, weight, port)
+        # #6749 — as served, for a row stored before values were normalised.
+        fields = canonical_record_fields(rtype, value, priority, weight, port)
+        return (view_id, name.lower(), rtype.upper(), fields.value.strip(), *fields[1:])
 
     # #1230 — the zone's live records at the submitted names, so a record the
     # zone already holds is skipped rather than stored a second time.
@@ -13647,6 +14773,7 @@ async def _bulk_create_records(
         for rec in records
     ]
     await enqueue_record_ops_bulk(db, zone, ops)
+    zone_warning = await apex_ns_warning(db, zone, [(r.name, r.record_type) for r in records])
 
     db.add(
         AuditLog(
@@ -13671,7 +14798,10 @@ async def _bulk_create_records(
     )
     await db.commit()
     return BulkCreateRecordsResponse(
-        created=len(records), skipped=skipped, target_serial=target_serial
+        created=len(records),
+        skipped=skipped,
+        target_serial=target_serial,
+        zone_warning=zone_warning,
     )
 
 
@@ -13753,6 +14883,8 @@ class ImportCommitResponse(BaseModel):
     # ops apply asynchronously by design.
     provider_warning: str | None = None
     skipped: list[str] = Field(default_factory=list)
+    # #6242 — see ``RecordResponse.zone_warning``.
+    zone_warning: str | None = None
 
 
 def _resolve_zone_name(body: ImportPreviewRequest, existing_zone: DNSZone | None) -> str:
@@ -13855,14 +14987,19 @@ async def _apply_record_rules_to_import(db: DB, zone: DNSZone, diff: ZoneDiff) -
     exists, so its name, type and value are unchanged and are not re-judged
     (the record API's update re-judges only what changes); an update writes
     only the TTL and priority / weight / port, which the parser bounds
-    (``bad_ttl``; the wire format caps the others at 16 bits).
+    (``bad_ttl``; the wire format caps the others at 16 bits). The exception
+    is a signed zone's longest TTL (#6541): a create or an update over it is
+    skipped too.
     """
+    ttl_limited = await _ttl_limited(db, zone)
+    if ttl_limited:
+        _withhold_signed_zone_ttl_updates(zone, diff)
     if not diff.to_create:
         return
     needs_absolute = any(
         dotless_target(c.record_type, c.value) is not None for c in diff.to_create
     ) and await group_needs_absolute_targets(db, zone.group_id)
-    check = _sheet_row_validator(zone, {}, needs_absolute)
+    check = _sheet_row_validator(zone, {}, needs_absolute, ttl_limited)
     keep: list[RecordChange] = []
     for i, c in enumerate(diff.to_create, start=1):
         verdict = check(
@@ -13886,10 +15023,30 @@ async def _apply_record_rules_to_import(db: DB, zone: DNSZone, diff: ZoneDiff) -
     diff.to_create = keep
 
 
-def _skipped_type_notes(parsed: ParsedZone) -> list[str]:
+async def _ttl_limited(db: DB, zone: DNSZone) -> bool:
+    """Whether ``zone`` is held to a signed zone's longest TTL (#6541)."""
+    return bool(zone.dnssec_enabled) and await signed_zone_ttl.limit_applies(db, zone.group_id)
+
+
+def _withhold_signed_zone_ttl_updates(zone: DNSZone, diff: ZoneDiff) -> None:
+    """Take every update that would give a signed zone a TTL named refuses
+    out of ``diff``, each with a skipped line (#6541)."""
+    keep: list[RecordChange] = []
+    for c in diff.to_update:
+        if c.ttl is not None and c.ttl > signed_zone_ttl.SIGNED_ZONE_TTL_MAX:
+            why = signed_zone_ttl.record_refusal_text(zone.name, c.name, c.record_type, c.ttl)
+            diff.skipped.append(f"{c.name} {c.record_type} {c.value}: skipped - {why}")
+        else:
+            keep.append(c)
+    diff.to_update = keep
+
+
+def _skipped_notes(parsed: ParsedZone, zone_name: str) -> list[str]:
     """One line per record type the file carries that SpatiumDDI does not
-    store (#2914), so the preview and the result name what is not imported."""
-    return [
+    store (#2914), and one for the records outside the zone (#7404), so the
+    preview and the result name what is not imported."""
+    outside = parsed.outside_note(zone_name)
+    return ([outside] if outside else []) + [
         f"{rtype}: {n} record(s) skipped - SpatiumDDI does not store {rtype} records"
         for rtype, n in sorted(parsed.skipped_types.items())
     ]
@@ -13968,13 +15125,13 @@ async def import_zone_preview(
     zone_name = _resolve_zone_name(body, zone)
 
     try:
-        parsed = parse_zone_file(body.zone_file, zone_name)
+        parsed = await asyncio.to_thread(parse_zone_file, body.zone_file, zone_name)
     except ZoneParseError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
     existing = await _load_zone_records(zone_id, db)
     diff = await _diff_zone_file(db, zone, body, parsed.records, existing)
-    diff.skipped = _cap_skipped(_skipped_type_notes(parsed) + diff.skipped)
+    diff.skipped = _cap_skipped(_skipped_notes(parsed, zone.name) + diff.skipped)
 
     return ImportPreviewResponse(
         zone_id=zone.id,
@@ -14035,13 +15192,13 @@ async def import_zone_commit(
     zone_name = _resolve_zone_name(body, zone)
 
     try:
-        parsed = parse_zone_file(body.zone_file, zone_name)
+        parsed = await asyncio.to_thread(parse_zone_file, body.zone_file, zone_name)
     except ZoneParseError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
     existing = await _load_zone_records(zone_id, db)
     diff = await _diff_zone_file(db, zone, body, parsed.records, existing)
-    diff.skipped = _cap_skipped(_skipped_type_notes(parsed) + diff.skipped)
+    diff.skipped = _cap_skipped(_skipped_notes(parsed, zone.name) + diff.skipped)
 
     # #1861 — the route takes ``write`` on ``dns_record``; a ``replace`` that
     # would remove records also takes ``delete``, as the record DELETE does.
@@ -14103,7 +15260,7 @@ async def import_zone_commit(
             name=change.name,
             fqdn=fqdn,
             record_type=change.record_type,
-            value=change.value,
+            value=dns_form_target(change.record_type, change.value),
             ttl=change.ttl,
             priority=change.priority,
             weight=change.weight,
@@ -14121,6 +15278,7 @@ async def import_zone_commit(
             row = existing_by_id.get(change.existing_id or "")
             if row is None:
                 continue
+            row.value = canonical_record_fields(row.record_type, row.value).value
             row.ttl = change.ttl
             row.priority = change.priority
             row.weight = change.weight
@@ -14144,6 +15302,8 @@ async def import_zone_commit(
     target_serial, op_rows, provider_warning = await _queue_import_ops(
         db, zone, deletes=delete_payloads, updates=update_rows, creates=create_rows
     )
+    await db.flush()
+    zone_warning = await apex_ns_warning(db, zone)
 
     db.add(
         AuditLog(
@@ -14218,6 +15378,7 @@ async def import_zone_commit(
         conflict_strategy=body.conflict_strategy,
         provider_warning=provider_warning,
         skipped=diff.skipped,
+        zone_warning=zone_warning,
     )
 
 
@@ -14235,6 +15396,8 @@ class SyncWithServerResponse(BaseModel):
     imported: int
     skipped_unsupported: int
     imported_records: list[dict]
+    # #6168 — rows stored damaged that were repaired or removed.
+    repaired_records: list[dict] = []
     # Push (DB → server)
     push_candidates: int
     # #3671 — the zone's records the server already holds, so none was pushed.
@@ -14242,6 +15405,8 @@ class SyncWithServerResponse(BaseModel):
     pushed: int
     pushed_records: list[dict]
     push_errors: list[str]
+    # #7309 — things to look at; not failures.
+    notes: list[str] = []
     # #2667 — agent-managed server: pushed rows were queued for the agent.
     queued_for_agent: bool = False
 
@@ -14272,6 +15437,25 @@ async def sync_zone_with_server_endpoint(
     from app.services.dns.pull_from_server import sync_zone_with_server
 
     zone = await _require_zone(group_id, zone_id, db, current_user)
+    # #7266 — a zone still owed to its provider is taken over by this sync: the
+    # group's decision, as with Sync with Servers.
+    takes_over = False
+    primary: DNSServer | None = None
+    if body.apply and zone.agentless_create_due_at is not None:
+        primary = await resolve_primary_server(db, zone)
+        # About the server that is read: another one of the group may still wait.
+        takes_over = primary is not None and await agentless_held.waits_for_create(
+            db, zone, primary
+        )
+        if takes_over and not user_has_permission(current_user, "write", "dns_group", group_id):
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "This zone is not in use at its provider yet, and the sync would take over "
+                    "the zone that is live there. That needs 'write' on 'dns_group': ask somebody "
+                    "who manages the server group."
+                ),
+            )
     try:
         result = await sync_zone_with_server(db, zone, apply=body.apply)
     except ValueError as exc:
@@ -14291,7 +15475,19 @@ async def sync_zone_with_server_endpoint(
             ),
         ) from exc
 
-    if body.apply and (result.pull.imported or result.push.pushed or result.push.push_errors):
+    if takes_over and primary is not None:
+        # #7266 — its records were read, so the zone is there, and the operator
+        # has asked for it: taken over, as by the group's Sync with Servers.
+        await note_zones_seen_at_provider(db, primary, [(zone, None, False)])
+        await db.commit()
+
+    if body.apply and (
+        result.pull.imported
+        or result.pull.repaired
+        or result.pull.repaired_records
+        or result.push.pushed
+        or result.push.push_errors
+    ):
         db.add(
             AuditLog(
                 user_id=current_user.id,
@@ -14304,6 +15500,7 @@ async def sync_zone_with_server_endpoint(
                 result="error" if result.push.push_errors else "success",
                 new_value={
                     "imported": result.pull.imported,
+                    "repaired": len(result.pull.repaired_records),
                     "pushed": result.push.pushed,
                     "push_errors": len(result.push.push_errors),
                     "server_records": result.pull.server_records,
@@ -14318,11 +15515,13 @@ async def sync_zone_with_server_endpoint(
         imported=result.pull.imported,
         skipped_unsupported=result.pull.skipped_unsupported,
         imported_records=result.pull.imported_records,
+        repaired_records=result.pull.repaired_records,
         push_candidates=result.push.candidates,
         push_skipped_matching=result.push.already_matched,
         pushed=result.push.pushed,
         pushed_records=result.push.pushed_records,
         push_errors=result.push.push_errors,
+        notes=result.notes,
         queued_for_agent=result.push.queued_for_agent,
     )
 
@@ -14458,6 +15657,9 @@ class SheetImportPreviewResponse(BaseModel):
     errors: list[SheetRowIssue]
     # Rows / records left alone on purpose, each with its reason.
     skipped: list[SheetRowIssue]
+    # #7275 — what the file's columns mean for the zone, in words: a heading
+    # that was not read, what the records keep, new records without a view.
+    notes: list[str] = Field(default_factory=list)
 
 
 class SheetImportCommitResponse(BaseModel):
@@ -14470,8 +15672,12 @@ class SheetImportCommitResponse(BaseModel):
     deleted: int
     unchanged: int
     skipped: list[SheetRowIssue] = Field(default_factory=list)
+    # As in the preview (#7275).
+    notes: list[str] = Field(default_factory=list)
     target_serial: int | None = None
     provider_warning: str | None = None
+    # #6242 — see ``RecordResponse.zone_warning``.
+    zone_warning: str | None = None
 
 
 def _validation_message(exc: ValidationError) -> str:
@@ -14494,7 +15700,7 @@ def _same_int(cell: Any, current: int | None) -> bool:
 
 
 def _sheet_row_validator(
-    zone: DNSZone, gated: dict[str, str], needs_absolute: bool
+    zone: DNSZone, gated: dict[str, str], needs_absolute: bool, ttl_limited: bool
 ) -> sheet_io.RowValidator:
     """The record API's checks for one spreadsheet row, as a per-row verdict.
 
@@ -14563,8 +15769,17 @@ def _sheet_row_validator(
             return _validation_message(exc)
         if body.record_type in gated:
             return gated[body.record_type]
+        # #6541 — ``ttl_limited``: the zone is signed and on BIND9.
+        if ttl_limited and (body.ttl or 0) > signed_zone_ttl.SIGNED_ZONE_TTL_MAX:
+            return signed_zone_ttl.record_refusal_text(
+                zone.name, body.name, body.record_type, body.ttl or 0
+            )
         name_changed = target is None or body.name.lower() != (target.name or "").lower()
-        value_changed = target is None or body.value.strip() != (target.value or "").strip()
+        value_changed = (
+            target is None
+            or body.value.strip()
+            != canonical_record_fields(rtype, target.value or "").value.strip()
+        )
         try:
             prio, weight, port = _normalize_record_struct_fields(
                 body.record_type, body.priority, body.weight, body.port
@@ -14646,7 +15861,9 @@ async def _plan_sheet_import(
         existing,
         views_by_name={v.name: v.id for v in views},
         mode=mode,
-        validate=_sheet_row_validator(zone, gated, needs_absolute),
+        validate=_sheet_row_validator(zone, gated, needs_absolute, await _ttl_limited(db, zone)),
+        view_descs=await group_view_descriptors(db, zone.group_id),
+        zone_view_id=zone.view_id,
     )
     return fmt, plan, {v.id: v.name for v in views}
 
@@ -14735,6 +15952,7 @@ async def import_zone_spreadsheet_preview(
         ],
         errors=[_sheet_issue(i) for i in plan.errors],
         skipped=[_sheet_issue(i) for i in plan.skipped],
+        notes=plan.notes,
     )
 
 
@@ -14816,7 +16034,7 @@ async def import_zone_spreadsheet_commit(
             (
                 u.candidate.record_type,
                 u.candidate.value if "value" in u.changed else None,
-                u.candidate.ttl,
+                u.candidate.ttl if "ttl" in u.changed else None,
             )
             for u in plan.updates
         ],
@@ -14900,6 +16118,8 @@ async def import_zone_spreadsheet_commit(
     target_serial, op_rows, provider_warning = await _queue_import_ops(
         db, zone, deletes=delete_payloads, updates=update_rows, creates=create_rows
     )
+    await db.flush()
+    zone_warning = await apex_ns_warning(db, zone)
 
     db.add(
         AuditLog(
@@ -14951,8 +16171,10 @@ async def import_zone_spreadsheet_commit(
         deleted=len(plan.deletes),
         unchanged=len(plan.unchanged),
         skipped=[_sheet_issue(i) for i in plan.skipped],
+        notes=plan.notes,
         target_serial=target_serial,
         provider_warning=provider_warning,
+        zone_warning=zone_warning,
     )
 
 
@@ -14999,14 +16221,15 @@ async def _require_view(group_id: uuid.UUID, view_id: uuid.UUID, db: DB) -> DNSV
     return view
 
 
-def _enforce_zone_token_scope(user: Any, zone_id: uuid.UUID) -> None:
-    """403 when a resource-scoped API token (#374) isn't bound to this DNS zone.
+def _enforce_zone_token_scope(user: Any, zone_id: uuid.UUID, action: str) -> None:
+    """403 when a resource-scoped API token (#374) isn't granted ``action`` on
+    this DNS zone.
 
     No-op for sessions / unscoped tokens — only a zone-bound token is
     constrained, so record list / create / edit / delete in any other zone
     403s while its own zone works.
     """
-    if not token_scope_allows(user, "dns_zone", zone_id):
+    if not token_scope_allows(user, "dns_zone", zone_id, action):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="API token is not scoped to this DNS zone",
@@ -15090,6 +16313,44 @@ def _refuse_superadmin_zone_fields(
             )
 
 
+# The zone fields that say which names a zone answers for, or what it is
+# attached to. A token bound to the zone (#374) is bound to the zone as it was
+# named when the token was made: under another name, reverse names included, it
+# would answer for names its grant never covered.
+_BOUND_TOKEN_FIXED_ZONE_FIELDS = (
+    "name",
+    "kind",
+    "view_id",
+    "zone_type",
+    "linked_subnet_id",
+    "domain_id",
+    "customer_id",
+)
+
+
+def _refuse_bound_token_zone_move(user: Any, changes: dict[str, Any], zone: DNSZone) -> None:
+    """403 when a resource-bound token changes one of
+    :data:`_BOUND_TOKEN_FIXED_ZONE_FIELDS`. A request that sends the stored
+    value back changes nothing and passes, so a read-then-write client still
+    saves its other edits."""
+    if not _token_grants_for(user):
+        return
+    for field in _BOUND_TOKEN_FIXED_ZONE_FIELDS:
+        if field not in changes:
+            continue
+        new, old = changes[field], getattr(zone, field)
+        if field == "name":
+            new = (new or "").rstrip(".").lower()
+            old = old.rstrip(".").lower()
+        if new != old:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    f"API token is bound to specific DNS zones and cannot change a zone's {field}"
+                ),
+            )
+
+
 async def _require_zone(
     group_id: uuid.UUID,
     zone_id: uuid.UUID,
@@ -15131,7 +16392,7 @@ async def _require_zone(
     # dns_zone-scoped token could read/export ANY zone. No-op for sessions /
     # unscoped tokens. 404-before-403 keeps zone-existence non-leaky.
     if user is not None:
-        _enforce_zone_token_scope(user, zone_id)
+        _enforce_zone_token_scope(user, zone_id, "read")
     return zone
 
 
@@ -15350,14 +16611,13 @@ async def _require_record(
 
 
 def _reject_if_synthesised_zone(zone: DNSZone, op: str) -> None:
-    """Refuse writes against a Tailscale-synthesised zone.
+    """Refuse writes against a Tailscale- or NetBird-synthesised zone.
 
-    Phase 2 materialises ``<tailnet>.ts.net`` from the device list
-    and the reconciler is the only authorised writer — operator
-    edits would be silently overwritten on the next sync, so we
-    block them at the API instead. To make changes, delete the
-    Tailscale tenant (or rebind it to a different DNS group), then
-    the operator can manage the zone manually.
+    Phase 2 materialises the mesh's domain from the device list and the
+    reconciler is the only authorised writer — operator edits would be
+    silently overwritten on the next sync, so we block them at the API
+    instead. Unbinding the DNS group on the tenant / instance (or choosing
+    another one) releases the zone to the operator (#7395).
     """
     msg = synthesised_zone_error(zone, op)
     if msg is not None:
@@ -15371,7 +16631,13 @@ def _reject_if_unauthored_zone(zone: DNSZone, op: str) -> None:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=msg)
 
 
-_PAST_TENSE = {"edit": "edited", "delete": "deleted", "add": "added", "create": "created"}
+_PAST_TENSE = {
+    "edit": "edited",
+    "delete": "deleted",
+    "add": "added",
+    "create": "created",
+    "schedule a change to": "changed on a schedule",
+}
 
 
 def _reject_if_synthesised_record(record: DNSRecord, op: str) -> None:

@@ -38,8 +38,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import structlog
+from sqlalchemy import ColumnElement, func, select
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.agent_wake import (
@@ -48,7 +48,13 @@ from app.core.agent_wake import (
     dns_group_channel,
     dns_server_channel,
 )
-from app.drivers.dns import get_driver, is_agentless
+from app.core.dns_names import (
+    BIND_HOST_OWNER_TYPES,
+    BIND_HOST_TARGET_TYPES,
+    BIND_SERVICE_BINDING_TYPES,
+    bind_check_names_error,
+)
+from app.drivers.dns import CLOUD_DNS_DRIVERS, get_driver, is_agentless
 from app.models.dns import (
     DNSIngestSnapshot,
     DNSRecord,
@@ -352,12 +358,60 @@ async def zone_record_types(db: AsyncSession, zone_id: uuid.UUID) -> list[str]:
     return sorted(rows.scalars().all())
 
 
+# #7387 — what a BIND9 server is given of a primary zone is checked against
+# check-names; only these types have an owner or target rule there.
+_CHECK_NAMES_TYPES = sorted(
+    BIND_HOST_OWNER_TYPES | BIND_HOST_TARGET_TYPES | BIND_SERVICE_BINDING_TYPES | {"PTR"}
+)
+
+
+async def bind_names_refusal(
+    db: AsyncSession, drivers: Iterable[str], *zone_criteria: ColumnElement[bool]
+) -> str | None:
+    """Why a BIND9 server would not load the primary zones matching
+    ``zone_criteria``, naming the records, or None (#7387).
+
+    Windows DNS and the hosted providers take a host such as ``print_server``;
+    BIND9 refuses the whole zone over one of them. The rule is the one Add
+    Record applies (``bind_check_names_error``)."""
+    if "bind9" not in drivers:
+        return None
+    rows = await db.execute(
+        select(DNSZone.name, DNSRecord.name, DNSRecord.record_type, DNSRecord.value)
+        .join(DNSZone, DNSZone.id == DNSRecord.zone_id)
+        .where(
+            *zone_criteria,
+            DNSZone.zone_type == "primary",
+            DNSZone.deleted_at.is_(None),
+            DNSRecord.deleted_at.is_(None),
+            DNSRecord.record_type.in_(_CHECK_NAMES_TYPES),
+        )
+        .order_by(DNSZone.name, DNSRecord.name, DNSRecord.record_type, DNSRecord.value)
+    )
+    bad = [
+        f"{name} {rtype} {value} (zone {zone.rstrip('.')})"
+        for zone, name, rtype, value in rows.all()
+        if bind_check_names_error(
+            rtype, zone if name == "@" else f"{name}.{zone}", value, origin=zone
+        )
+    ]
+    if not bad:
+        return None
+    more = f" and {len(bad) - 10} more" if len(bad) > 10 else ""
+    return (
+        "BIND9 refuses a zone that holds a name which is not a host name "
+        "(check-names; letters, digits and hyphens only) and would not serve any of "
+        f"it: {', '.join(bad[:10])}{more}. Rename or delete these records first."
+    )
+
+
 async def group_record_types_refusal(
     db: AsyncSession, group: DNSServerGroup, driver: str
 ) -> str | None:
     """Why a ``driver`` server cannot join (or become the engine of a server in)
     ``group`` because of the driver-gated record types it holds, or None
-    (#5827). Names the group; the wording every door shares."""
+    (#5827), or a name BIND9 would not load (#7387). Names the group; the
+    wording every door shares."""
     rows = await db.execute(
         select(DNSRecord.record_type)
         .join(DNSZone, DNSZone.id == DNSRecord.zone_id)
@@ -370,7 +424,19 @@ async def group_record_types_refusal(
         .distinct()
     )
     msg = record_type_refusal({driver}, rows.scalars().all())
-    return f"Group {group.name!r}: {msg}" if msg else None
+    names = None
+    # #7387 — only when BIND9 is new to the group: one that already runs it
+    # holds those zones as they are, and another server changes nothing.
+    if driver == "bind9":
+        served = await db.execute(
+            select(DNSServer.id)
+            .where(DNSServer.group_id == group.id, DNSServer.driver == "bind9")
+            .limit(1)
+        )
+        if served.first() is None:
+            names = await bind_names_refusal(db, {driver}, DNSZone.group_id == group.id)
+    joined = " ".join(m for m in (msg, names) if m)
+    return f"Group {group.name!r}: {joined}" if joined else None
 
 
 async def ensure_group_record_types_compatible(
@@ -394,7 +460,7 @@ POWERDNS_UNSUPPORTED_ZONE_TYPES = frozenset({"forward", "stub"})
 def powerdns_zone_type_refusal(drivers: list[str] | set[str], zone_type: str) -> str | None:
     """Why a ``zone_type`` zone cannot live in a group whose servers run
     *drivers*, or None (#4570). A group with no servers passes (a PowerDNS
-    server joining later is checked by :func:`ensure_group_powerdns_compatible`)."""
+    server joining later is checked by :func:`ensure_group_zone_types_compatible`)."""
     if zone_type not in POWERDNS_UNSUPPORTED_ZONE_TYPES or "powerdns" not in drivers:
         return None
     return (
@@ -408,36 +474,60 @@ def powerdns_zone_type_refusal(drivers: list[str] | set[str], zone_type: str) ->
     )
 
 
-async def group_powerdns_refusal(db: AsyncSession, group: DNSServerGroup) -> str | None:
-    """Why a PowerDNS server cannot join *group* (it holds a forward or stub
-    zone), or None (#4570). Names the group and the zone."""
-    row = (
-        await db.execute(
-            select(DNSZone.name, DNSZone.zone_type)
-            .where(
-                DNSZone.group_id == group.id,
-                DNSZone.deleted_at.is_(None),
-                DNSZone.zone_type.in_(sorted(POWERDNS_UNSUPPORTED_ZONE_TYPES)),
-            )
-            .limit(1)
-        )
-    ).first()
-    if row is None:
+# #7086 — the hosted providers' drivers make one kind of zone, an ordinary one:
+# the type and its forwarders or masters are never sent, so any other type
+# would stand there empty and public.
+def hosted_zone_type_refusal(drivers: list[str] | set[str], zone_type: str) -> str | None:
+    """Why a ``zone_type`` zone cannot live in a group whose servers run
+    *drivers*, one of them a hosted provider, or None (#7086)."""
+    if zone_type == "primary" or not CLOUD_DNS_DRIVERS.intersection(drivers):
         return None
     return (
-        f"Group {group.name!r} holds the {row.zone_type} zone {row.name.rstrip('.')!r}, "
-        f"and {powerdns_zone_type_refusal({'powerdns'}, row.zone_type)}"
+        f"a {zone_type} zone cannot be made at a hosted DNS provider: SpatiumDDI "
+        "creates only primary zones there, so the provider would get an ordinary, "
+        "empty, public zone of that name. Use a primary zone, or put this zone in "
+        "a BIND9 group."
     )
 
 
-async def ensure_group_powerdns_compatible(
+def served_zone_type_refusal(drivers: list[str] | set[str], zone_type: str) -> str | None:
+    """Why no ``zone_type`` zone can be served by a group whose servers run
+    *drivers*: PowerDNS (#4570) or a hosted provider (#7086). Every path that
+    creates, converts, moves or restores a zone asks here. Windows DNS has its
+    own rule, which depends on the server's credentials (#6170)."""
+    return powerdns_zone_type_refusal(drivers, zone_type) or hosted_zone_type_refusal(
+        drivers, zone_type
+    )
+
+
+async def group_zone_type_refusal(
+    db: AsyncSession, group: DNSServerGroup, driver: str = "powerdns"
+) -> str | None:
+    """Why a ``driver`` server cannot join *group* (it holds a zone of a type
+    that driver cannot serve), or None (#4570, #7086). Names the group and the
+    zone."""
+    rows = await db.execute(
+        select(DNSZone.name, DNSZone.zone_type)
+        .where(
+            DNSZone.group_id == group.id,
+            DNSZone.deleted_at.is_(None),
+            DNSZone.zone_type != "primary",
+        )
+        .order_by(DNSZone.name)
+    )
+    for name, zone_type in rows.all():
+        refusal = served_zone_type_refusal({driver}, zone_type)
+        if refusal is not None:
+            return f"Group {group.name!r} holds the {zone_type} zone {name.rstrip('.')!r}, and {refusal}"
+    return None
+
+
+async def ensure_group_zone_types_compatible(
     db: AsyncSession, group: DNSServerGroup, driver: str
 ) -> None:
-    """Refuse (422) putting a PowerDNS server into a group that holds a forward
-    or stub zone (#4570)."""
-    if driver != "powerdns":
-        return
-    message = await group_powerdns_refusal(db, group)
+    """Refuse (422) putting a server into a group that holds a zone of a type
+    its driver cannot serve (#4570, #7086)."""
+    message = await group_zone_type_refusal(db, group, driver)
     if message is not None:
         raise ServerMoveError(message, status_code=422)
 
@@ -527,10 +617,10 @@ async def ensure_group_single_driver(
 
 
 async def elect_primary(
-    db: AsyncSession, group_id: uuid.UUID, *, exclude_id: uuid.UUID | None
+    db: AsyncSession, group_id: uuid.UUID, *, exclude_id: uuid.UUID
 ) -> DNSServer | None:
-    """Pick a replacement primary for a group that has just lost one — by a
-    move out of it, or by its primary being deleted (#2276).
+    """Pick a replacement primary for a group that has just lost one by a move
+    out of it. (A delete does so in ``server_removal.mark_removing``.)
 
     Prefers a server that can actually accept writes: enabled, not paused
     for maintenance (``record_ops`` excludes paused servers from
@@ -544,14 +634,12 @@ async def elect_primary(
     query re-elects the very server being demoted. The move then silently
     does nothing: the old group's flag sits on a member that has left, and
     the target group ends up with two primaries, which is the shape that
-    500s the agent long-poll rather than merely picking wrong. ``None`` is
-    for a caller that has already flushed the departing rows away (the
-    appliance revoke, which can delete several of one group's servers).
+    500s the agent long-poll rather than merely picking wrong.
     """
     # The ordering (enabled + unpaused, oldest first, else any member) lives
     # in ``primary_candidate`` so the write path's stand-in and the beat
     # self-heal pick the same server this does (#2276).
-    candidate = await primary_candidate(db, group_id, exclude_id=exclude_id)
+    candidate = await primary_candidate(db, group_id, exclude_ids=[exclude_id])
     if candidate is not None:
         candidate.is_primary = True
     return candidate
@@ -572,6 +660,14 @@ async def lock_server_row(db: AsyncSession, server_id: Any) -> None:
     report take them in; taking the server row first instead deadlocked the
     poll, which marks its ops before it writes ``last_config_etag`` (#1929's
     walk of #1923).
+
+    The callers take the audit-chain lock next, before the move writes another
+    server's row (the primary it elects) or the bundle marks lock the group's:
+    with those in hand, the wait for that lock at the audit row deadlocked any
+    audited change of the group and an agent's registration (#6855).
+    A change that has the lock already can still ask for this row just after;
+    taken the other way round, the wait for this row would have the lock in
+    hand, and a record change that queued an op for the server asks for it next.
 
     Runs without autoflush, so a write the caller has already made to the
     instance is not flushed ahead of the locks. A write the caller has already
@@ -642,7 +738,7 @@ async def move_server_to_group(
     await ensure_group_views_compatible(db, target_group, server.driver)
     await ensure_group_classless_compatible(db, target_group, server.driver)
     await ensure_group_dnssec_policy_compatible(db, target_group, server.driver)
-    await ensure_group_powerdns_compatible(db, target_group, server.driver)  # #4570
+    await ensure_group_zone_types_compatible(db, target_group, server.driver)  # #4570
     await ensure_group_record_types_compatible(db, target_group, server.driver)  # #5827
 
     # #1762 — a server joining a group that already has one and holds signed

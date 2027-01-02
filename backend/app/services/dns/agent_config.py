@@ -22,21 +22,38 @@ import hashlib
 import json
 import secrets
 import tempfile
+import uuid
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import structlog
-from sqlalchemy import Boolean, Text, and_, cast, func, literal, literal_column, not_, or_, select
+from sqlalchemy import (
+    Boolean,
+    Text,
+    and_,
+    cast,
+    exists,
+    func,
+    literal,
+    literal_column,
+    not_,
+    or_,
+    select,
+)
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.types import UserDefinedType
 
 from app.config import settings
+from app.core.address_text import parse_address, without_zone_index
+from app.core.blocklist_names import max_rendered_length, render_name
 from app.core.crypto import decrypt_str
+from app.core.dns_names import MAX_NAME_LEN
 from app.drivers.dns.base import TsigKey
 from app.models.appliance import ApplianceCertificate
 from app.models.dns import (
@@ -112,6 +129,7 @@ from app.services.dns.tsig import (
     tsig_secret_shape_problem,
     view_transfer_key,
 )
+from app.services.dns.zone_citations import ZONE_CITING_FIELDS
 from app.services.dns_blocklist import (
     build_effective_for_group,
     build_effective_for_view,
@@ -119,6 +137,7 @@ from app.services.dns_blocklist import (
     effective_lists_for_view,
     exception_domains,
     has_entries,
+    log_skipped,
     rpz_zone_options,
     stream_entries,
 )
@@ -232,6 +251,12 @@ def _rpz_hash_value(hasher: Any) -> str:
     return "sha256:" + hasher.hexdigest()
 
 
+@lru_cache(maxsize=32)
+def _log_sinkhole_dropped(value: str) -> None:
+    """Once per value: a list repeats its address on every entry."""
+    logger.warning("dns_bundle_sinkhole_dropped_zone_index", value=value)
+
+
 def _entry_dict(
     domain: str,
     action: str,
@@ -256,11 +281,16 @@ def _entry_dict(
         "is_wildcard": is_wildcard,
     }
     if block_mode == "sinkhole" and sinkhole_ip:
-        out["sinkhole_ip"] = sinkhole_ip
+        if "%" in sinkhole_ip:
+            _log_sinkhole_dropped(sinkhole_ip[:80])
+        else:
+            out["sinkhole_ip"] = sinkhole_ip
     return out
 
 
-def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
+def _safe_acls_block(
+    acls: Sequence[Any], zone_losses: dict[str, bool] | None = None
+) -> list[dict[str, Any]]:
     """Assemble the bundle's ``acls`` block so that it always renders.
 
     Validation on the ACL endpoints (#899) guards what an operator types
@@ -285,6 +315,9 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
     long-poll. An exception here is not a failed edit, it is every agent in
     the group getting a 500 on every poll, forever, with no way to fix it
     from the UI — strictly worse than the inert-config bug being fixed.
+
+    ``zone_losses`` is filled with each ACL that lost an entry to a zone index:
+    name -> whether one of them was negated (:func:`_deny_zone_losses`).
     """
     prepared: list[dict[str, Any]] = []
     for acl in acls:
@@ -295,13 +328,14 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
             continue
         entries: list[dict[str, Any]] = []
         for e in sorted(acl.entries, key=lambda e: (e.order, e.value)):
+            value = without_zone_index(e.value)
             try:
                 # Syntax only: whether a bare name actually resolves is
                 # decided by the known-set sweep below, and how a prefix
                 # BIND 9 refuses renders by the server's driver (#2695,
                 # ``_drop_undefined_key_refs``).
                 validate_address_match_list(
-                    [e.value],
+                    [value],
                     field="entries",
                     allow_unknown_names=True,
                     allow_bind9_refused_prefixes=True,
@@ -313,8 +347,11 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
                     value=e.value,
                     error=str(exc),
                 )
+                if zone_losses is not None and "%" in str(e.value):
+                    negated = bool(e.negate) or str(e.value).strip().startswith("!")
+                    zone_losses[name] = zone_losses.get(name, False) or negated
                 continue
-            entries.append({"value": e.value, "negate": e.negate})
+            entries.append({"value": value, "negate": e.negate})
         prepared.append({"id": str(acl.id), "name": name, "entries": entries})
 
     # A reference to an ACL that was just skipped would be an undefined
@@ -344,6 +381,37 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
         return sorted(prepared, key=lambda a: a["name"])
 
 
+def _deny_zone_losses(acls: list[dict[str, Any]], losses: dict[str, bool]) -> frozenset[str]:
+    """Empty every ACL that would admit more for an entry left out over its
+    zone index, and return the ACLs that no longer match all they did.
+
+    An ACL that lost a negated entry admits more, so it ships empty (``none``).
+    So does one that negates an ACL which lost any entry, and every ACL citing
+    a losing one is losing too. ``acls`` is edited in place. Each ACL is added
+    once, so a reference cycle ends.
+    """
+    lost = set(losses)
+    emptied = {name for name, negated in losses.items() if negated}
+    grew = True
+    while grew:
+        grew = False
+        for acl in acls:
+            for entry in acl["entries"]:
+                text = str(entry["value"]).strip()
+                if is_name_reference(text) not in lost:
+                    continue
+                if (entry.get("negate") or text.startswith("!")) and acl["name"] not in emptied:
+                    emptied.add(acl["name"])
+                    grew = True
+                if acl["name"] not in lost:
+                    lost.add(acl["name"])
+                    grew = True
+    for acl in acls:
+        if acl["name"] in emptied:
+            acl["entries"] = []
+    return frozenset(lost)
+
+
 def _key_name_norm(name: str) -> str:
     """A TSIG key name as BIND compares it: a DNS name, so case-insensitive
     and absolute (``Foo`` / ``foo.`` are one key)."""
@@ -355,6 +423,41 @@ def _key_name_norm(name: str) -> str:
 _Bind9RefusedPrefixes = Literal["keep", "network", "drop"]
 
 
+def _zone_index_ok(text: str) -> bool:
+    """Whether a ``masters`` / ``forwarders`` / ``also-notify`` entry may ship.
+
+    Only the zone index is judged: an entry without one is as it was. These
+    name servers to talk to, so a link-local address may carry an interface
+    name (``address_text``); anything else after a ``%`` leaves the entry out.
+    """
+    if "%" not in text:
+        return True
+    tokens = text.split()
+    if not tokens or any("%" in t for t in tokens[1:]):
+        return False
+    try:
+        parse_address(tokens[0].partition("@")[0], zone_ok=True)
+    except ValueError:
+        return False
+    # Nothing may follow but ``port <n>`` / ``key <name>``.
+    rest = tokens[1:]
+    return not rest or (len(rest) % 2 == 0 and set(rest[::2]) <= {"port", "key"})
+
+
+def _drop_bad_server_entries(elements: Any, *, where: str) -> Any:
+    """``elements`` without any server entry whose zone index is not usable.
+    Returns the original object when nothing is dropped (ETag unchanged)."""
+    if not isinstance(elements, list):
+        return elements
+    kept = []
+    for el in elements:
+        if _zone_index_ok(str(el)):
+            kept.append(el)
+        else:
+            logger.warning("dns_bundle_entry_dropped_zone_index", where=where, value=str(el)[:80])
+    return elements if len(kept) == len(elements) else kept
+
+
 def _drop_undefined_key_refs(
     elements: Any,
     known_keys: frozenset[str],
@@ -363,6 +466,7 @@ def _drop_undefined_key_refs(
     known_acls: frozenset[str] | None = None,
     deny_if_emptied: bool = False,
     bind9_refused_prefixes: _Bind9RefusedPrefixes = "keep",
+    lost_acls: frozenset[str] = frozenset(),
 ) -> Any:
     """``elements`` without any citation the bundle does not define (#2282, #2283).
 
@@ -392,6 +496,10 @@ def _drop_undefined_key_refs(
     ACL entries are not either, since an entry-less ACL already renders
     ``{ none; }``.
 
+    ``lost_acls`` names the ACLs left short over a zone index
+    (:func:`_deny_zone_losses`): an access list that negates one would admit
+    more, so it is ``["none"]``.
+
     ``bind9_refused_prefixes`` is what to do with a prefix BIND 9 refuses
     (#2695): one with host bits set (``10.0.0.5/24``) or a mask where the
     length goes (``10.0.0.0/255.255.255.0``). The API refuses both now, but a
@@ -415,6 +523,17 @@ def _drop_undefined_key_refs(
     """
     if not isinstance(elements, list):
         return elements
+    # ``also-notify`` names servers; every other list here matches clients.
+    names_servers = where.startswith(("options.", "zone:")) and where.endswith("also_notify")
+    if not names_servers:
+        plain = [without_zone_index(el) if isinstance(el, str) else el for el in elements]
+        elements = elements if plain == elements else plain
+    if deny_if_emptied and any(
+        str(el).strip().startswith("!") and is_name_reference(str(el)) in lost_acls
+        for el in elements
+    ):
+        logger.warning("dns_bundle_list_denied_zone_index", where=where)
+        return ["none"]
     kept = []
     widened = False
     rewritten = False
@@ -423,7 +542,17 @@ def _drop_undefined_key_refs(
         name = key_reference(text)
         acl = is_name_reference(text) if known_acls is not None else None
         network = bind9_refused_prefix(text) if bind9_refused_prefixes != "keep" else None
-        if name is not None and _key_name_norm(name) not in known_keys:
+        # What still holds a ``%`` in a list that matches clients is no
+        # address. A prefix shipped as its network below has already lost the
+        # index with its host bits.
+        zoned = (
+            "%" in text
+            and not (names_servers and _zone_index_ok(text))
+            and not (bind9_refused_prefixes == "network" and network and "%" not in str(network))
+        )
+        if zoned:
+            logger.warning("dns_bundle_entry_dropped_zone_index", where=where, value=text[:80])
+        elif name is not None and _key_name_norm(name) not in known_keys:
             logger.warning("dns_bundle_entry_dropped_undefined_key", where=where, key=name)
         elif acl is not None and known_acls is not None and acl not in known_acls:
             logger.warning("dns_bundle_entry_dropped_undefined_acl", where=where, acl=acl)
@@ -589,6 +718,18 @@ def _safe_update_acl(zone_id: Any, entries: list[dict[str, Any]]) -> list[dict[s
     """
     kept: list[dict[str, Any]] = []
     for index, entry in enumerate(entries):
+        if entry.get("match_kind") == "ip" and "%" in str(entry.get("ip_cidr") or ""):
+            plain = without_zone_index(str(entry["ip_cidr"]))
+            if "%" not in plain:
+                kept.append({**entry, "ip_cidr": plain})
+                continue
+            # A source address goes into ``allow-update`` as it stands.
+            logger.warning(
+                "dns_update_acl_entry_dropped_zone_index",
+                zone_id=str(zone_id),
+                value=str(entry.get("ip_cidr"))[:80],
+            )
+            continue
         if entry.get("match_kind") != "tsig_key" or not entry.get("tsig_key_name"):
             # Never reaches an ``update-policy`` rule (the agent skips it), so
             # its fields cannot break the config — and dropping a ``deny``
@@ -704,6 +845,8 @@ class _StreamedEntries:
     hasher: Any = None
     # #4040 — the server's agent reads packed runs of entries.
     pack: bool = False
+    # #6418 — the longest entry that fits under this zone's name.
+    max_len: int = MAX_NAME_LEN
 
 
 @dataclass(frozen=True)
@@ -830,6 +973,7 @@ async def _stream_zone_entries(
     write: Callable[[bytes], None],
     pack: bool = False,
     content_hash: Callable[[bytes], None] | None = None,
+    max_len: int = MAX_NAME_LEN,
 ) -> None:
     """Write one RPZ zone's ``entries`` list, a batch at a time: into the ETag
     hashes as ``json.dumps`` with ``_ETAG_JSON`` would serialise it, and into
@@ -855,7 +999,7 @@ async def _stream_zone_entries(
     # list's server-side cursor now, on this connection, rather than leave it
     # to the event loop's async-generator finaliser after the caller has
     # already rolled the session back or reused it.
-    async with aclosing(stream_entries(db, lists, BLOCKLIST_RENDER_BATCH)) as batches:
+    async with aclosing(stream_entries(db, lists, BLOCKLIST_RENDER_BATCH, max_len)) as batches:
         async for batch in batches:
             items = [_entry_dict(*entry) for entry in batch]
             if content_hash is not None and items:
@@ -1206,6 +1350,7 @@ async def encode_bundle_body(db: AsyncSession, server: DNSServer) -> EncodedBody
                 writer.write,
                 zone.pack,
                 zone.hasher.update if zone.hasher is not None else None,
+                zone.max_len,
             )
 
         structural_hash.update(structural_parts[n])
@@ -1556,6 +1701,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         if getattr(z, "zone_type", None) == "forward" and zone_transport != "do53":
             base_zp["forward_transport"] = zone_transport
             base_zp["forward_tls_hostname"] = getattr(z, "forward_tls_hostname", None)
+        # #3570: a secondary zone's own ``allow-update-forwarding``. Shipped
+        # only when set, for the same reason as the transport above: an absent
+        # key reads as "inherit" on the agent, so zones that do not use it keep
+        # their bundle and etag.
+        if getattr(z, "allow_update_forwarding", None) is not None:
+            base_zp["allow_update_forwarding"] = list(z.allow_update_forwarding)
         return base_zp
 
     def _zone_copies(z: Any, base_zp: dict[str, Any], rec_rows: list[Any]) -> list[dict[str, Any]]:
@@ -1693,6 +1844,14 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             if opts
             else "auto"
         ),
+        # #5976 — present only when opted in; the BIND9 agent renders
+        # ``trust-anchor-telemetry no`` without it, so an upgrade leaves
+        # every group off and no other group's bundle changes.
+        **(
+            {"trust_anchor_telemetry": True}
+            if opts and getattr(opts, "trust_anchor_telemetry", False)
+            else {}
+        ),
         "allow_query": getattr(opts, "allow_query", ["any"]) if opts else ["any"],
         "allow_transfer": (getattr(opts, "allow_transfer", ["none"]) if opts else ["none"]),
         # #3568 — present only when on, so every other group's bundle is
@@ -1826,6 +1985,18 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     blackhole = list(getattr(opts, "blackhole", []) or []) if opts else []
     if blackhole:
         options_block["blackhole"] = blackhole
+    # #3570 — ``allow-update-forwarding`` and the resolver query limits. Shipped
+    # only when set, like ``blackhole``: an absent key reads as unset on the
+    # agent, so a group that has not opted in keeps the bundle (and etag) it
+    # had and an upgrade reloads nobody. PowerDNS / Technitium groups refuse
+    # all of them at the API (``option_support``).
+    update_forwarding = list(getattr(opts, "allow_update_forwarding", []) or []) if opts else []
+    if update_forwarding:
+        options_block["allow_update_forwarding"] = update_forwarding
+    for limit in ("stale_refresh_time", "max_recursion_queries", "max_query_count"):
+        limit_value = getattr(opts, limit, None) if opts else None
+        if limit_value is not None:
+            options_block[limit] = limit_value
     if server.driver in ("technitium", "bind9"):
         # #1761 / #1786: Technitium and BIND9 read this (the BIND9 agent
         # renders ``allow-recursion`` from it, literally, #1817), so
@@ -1939,7 +2110,8 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     # into ``acl "<name>" { … };`` stanzas; before this the block carried
     # ``{id, name}`` only, so an ACL was inert config and any reference to
     # one was an undefined symbol that failed the entire bundle.
-    acls_block = _safe_acls_block(acls)
+    zone_losses: dict[str, bool] = {}
+    acls_block = _safe_acls_block(acls, zone_losses)
 
     # #2282 / #2283 — never ship a ``key <name>`` or ACL name the bundle does
     # not define. Access lists that empty out become ``none``, not "inherit".
@@ -1962,7 +2134,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             )
             if value:
                 entries.append({**e, "value": value[0]})
+            elif "%" in str(e["value"]):
+                # A prefix only a BIND9 server is shipped as its network.
+                negated = bool(e.get("negate")) or str(e["value"]).strip().startswith("!")
+                zone_losses[a["name"]] = zone_losses.get(a["name"], False) or negated
         a["entries"] = entries
+    lost_acls = _deny_zone_losses(acls_block, zone_losses)
     for ve in views_block:
         for f in (
             "match_clients",
@@ -1977,6 +2154,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 known_acls=known_acl_names,
                 deny_if_emptied=True,
                 bind9_refused_prefixes=refused,
+                lost_acls=lost_acls,
             )
     for f in (*ADDRESS_MATCH_LIST_OPTIONS, "also_notify"):
         if f in options_block:
@@ -1986,18 +2164,30 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 where=f"options.{f}",
                 known_acls=known_acl_names,
                 deny_if_emptied=f != "also_notify",
-                bind9_refused_prefixes=(refused_notify if f == "also_notify" else refused),
+                bind9_refused_prefixes=refused_notify if f == "also_notify" else refused,
+                lost_acls=lost_acls,
             )
 
+    if "forwarders" in options_block:
+        options_block["forwarders"] = _drop_bad_server_entries(
+            options_block["forwarders"], where="options.forwarders"
+        )
+
     def _drop_zone_refs(zp: dict[str, Any]) -> dict[str, Any]:
-        for f in ("allow_query", "allow_transfer", "also_notify"):
+        for f in ("masters", "forwarders"):
+            if f in zp:
+                zp[f] = _drop_bad_server_entries(zp[f], where=f"zone:{zp['name']}.{f}")
+        for f in ZONE_CITING_FIELDS:
+            if f == "allow_update_forwarding" and f not in zp:
+                continue  # shipped only when set (#3570); do not add a null key
             zp[f] = _drop_undefined_key_refs(
                 zp.get(f),
                 known_key_names,
                 where=f"zone:{zp['name']}.{f}",
                 known_acls=known_acl_names,
                 deny_if_emptied=f != "also_notify",
-                bind9_refused_prefixes=(refused_notify if f == "also_notify" else refused),
+                bind9_refused_prefixes=refused_notify if f == "also_notify" else refused,
+                lost_acls=lost_acls,
             )
         return zp
 
@@ -2010,11 +2200,27 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     # Blocklists: one RPZ zone per view (if any) + one group-level zone.
     # Each assembled list has its entries resolved against view/group scope
     # with exceptions already applied by `build_effective_for_{view,group}`.
-    def _entries_payload(eff_entries: list[Any]) -> list[dict[str, Any]]:
-        return [
-            _entry_dict(e.domain, e.action, e.block_mode, e.target, e.is_wildcard, e.sinkhole_ip)
-            for e in eff_entries
-        ]
+    def _entries_payload(eff_entries: list[Any], rpz_zone_name: str) -> list[dict[str, Any]]:
+        # #6418 — as ``stream_entries`` does: a row named could not load is
+        # left out, and logged per list.
+        max_len = max_rendered_length(rpz_zone_name)
+        out: list[dict[str, Any]] = []
+        skipped: dict[tuple[uuid.UUID, str], list[str]] = {}
+        for e in eff_entries:
+            name = render_name(e.domain, max_len)
+            if name is None:
+                skipped.setdefault((e.list_id, e.list_name), []).append(e.domain)
+                continue
+            out.append(
+                _entry_dict(name, e.action, e.block_mode, e.target, e.is_wildcard, e.sinkhole_ip)
+            )
+        for (list_id, list_name), rows in skipped.items():
+            log_skipped(list_id, list_name, rows, len(rows))
+        return out
+
+    def _exceptions_payload(exceptions: set[str], rpz_zone_name: str) -> list[str]:
+        max_len = max_rendered_length(rpz_zone_name)
+        return sorted(e for e in exceptions if len(e) <= max_len)
 
     # ── Catalog zones (RFC 9432) ──
     # When the group has the feature toggled on, the group's primary
@@ -2090,7 +2296,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         if not lists or not await has_entries(db, lists):
             return False
         mark = _placeholder()
-        exceptions = sorted(await exception_domains(db, lists))
+        exceptions = _exceptions_payload(await exception_domains(db, lists), rpz_zone_name)
         zone_dict: dict[str, Any] = {
             "rpz_zone_name": rpz_zone_name,
             "entries": mark,
@@ -2105,9 +2311,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 hash_mark=_placeholder(),
                 hasher=_rpz_hasher(rpz_zone_name, exceptions),
                 pack=packs,
+                max_len=max_rendered_length(rpz_zone_name),
             )
             if rpz_hashes
-            else _StreamedEntries(mark=mark, lists=lists, pack=packs)
+            else _StreamedEntries(
+                mark=mark, lists=lists, pack=packs, max_len=max_rendered_length(rpz_zone_name)
+            )
         )
         if zone.hash_mark is not None:
             zone_dict[RPZ_CONTENT_HASH_KEY] = zone.hash_mark
@@ -2159,8 +2368,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                         _with_rpz_options(
                             {
                                 "rpz_zone_name": f"spatium-blocklist-{v.name}.rpz.",
-                                "entries": _entries_payload(eff_v.entries),
-                                "exceptions": sorted(eff_v.exceptions),
+                                "entries": _entries_payload(
+                                    eff_v.entries, f"spatium-blocklist-{v.name}.rpz."
+                                ),
+                                "exceptions": _exceptions_payload(
+                                    eff_v.exceptions, f"spatium-blocklist-{v.name}.rpz."
+                                ),
                                 # Issue #24 — when views exist, RPZ zones + the
                                 # response-policy directive must live INSIDE the
                                 # owning view block, not at global options scope.
@@ -2172,8 +2385,11 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 )
     # With views, only a view that got no zone of its own needs the group's
     # (the agent loads it into that view alone). Without views it is the one
-    # global RPZ, as before.
-    if not views or views_with_own_zone < len(views):
+    # global RPZ, as before. The synthesized geo views and their catch-all
+    # never get a zone of their own, so under geo steering they need it even
+    # when every operator view has one (#6081). A view's own lists stay out of
+    # them, as its own records do (``records_for_view``).
+    if not views or geo.active or views_with_own_zone < len(views):
         if stream:
             await _streamed_zone(
                 await effective_lists_for_group(db, server.group_id),
@@ -2188,8 +2404,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                         _with_rpz_options(
                             {
                                 "rpz_zone_name": "spatium-blocklist.rpz.",
-                                "entries": _entries_payload(eff_g.entries),
-                                "exceptions": sorted(eff_g.exceptions),
+                                "entries": _entries_payload(
+                                    eff_g.entries, "spatium-blocklist.rpz."
+                                ),
+                                "exceptions": _exceptions_payload(
+                                    eff_g.exceptions, "spatium-blocklist.rpz."
+                                ),
                                 # Group-level blocklist. ``view_name=None`` marks
                                 # it global: the single RPZ with no views, or
                                 # (#1706) the fallback for a view with no zone of
@@ -2526,6 +2746,7 @@ async def retire_queued_ops(
     *,
     up_to: datetime | None = None,
     visible_xacts: str | None = None,
+    but_removals: bool = False,
 ) -> int:
     """Split-horizon: retire this server's queued ops as ``applied``.
 
@@ -2555,6 +2776,20 @@ async def retire_queued_ops(
     covered = _covered_by(up_to, visible_xacts)
     if covered is not None:
         conds.append(covered)
+    if but_removals:
+        # #7319 — the deletes stay that are still true: the zone has no such RRset.
+        conds.append(
+            or_(
+                DNSRecordOp.op != "delete",
+                DNSRecordOp.zone_id.is_(None),
+                exists().where(
+                    DNSRecord.zone_id == DNSRecordOp.zone_id,
+                    func.lower(DNSRecord.name) == func.lower(DNSRecordOp.record["name"].astext),
+                    DNSRecord.record_type == DNSRecordOp.record["type"].astext,
+                    DNSRecord.deleted_at.is_(None),
+                ),
+            )
+        )
     # #2227 — a chunk of ids at a time, never the rows: a group that went
     # unrendered while it was being loaded has a queue the size of its
     # records (813k per server on the scale lab), and loading them as ORM

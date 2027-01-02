@@ -56,6 +56,7 @@ from typing import Any
 import httpx
 import structlog
 
+from app.core.address_text import parse_network
 from app.core.exc_text import describe_http_exc
 
 logger = structlog.get_logger(__name__)
@@ -256,6 +257,16 @@ def _assert_alias_op_ok(data: Any, label: str) -> None:
         if not status_val and not data.get("validations"):
             return
     raise OPNsenseClientError(f"{label}: unexpected response {str(data)[:200]}")
+
+
+def _alias_entry(text: str) -> str | None:
+    """An entry of an alias the way its table lists it: one address without a mask. None
+    for one that is no address, like a host name or the URL of a list."""
+    try:
+        net = parse_network(text)
+    except ValueError:
+        return None
+    return str(net.network_address) if net.num_addresses == 1 else str(net)
 
 
 def _network_cidr(address: str, prefix: Any) -> str | None:
@@ -1026,6 +1037,41 @@ class OPNsenseClient:
             if ip:
                 out.append(ip)
         return out
+
+    async def _alias_uuid(self, alias: str) -> str | None:
+        """``GET /api/firewall/alias/getAliasUUID/{alias}`` returns ``{"uuid": "..."}``, and
+        ``[]`` for a name that the firewall does not have."""
+        body = await self._get(f"/api/firewall/alias/getAliasUUID/{alias}")
+        if isinstance(body, dict) and body.get("uuid"):
+            return str(body["uuid"])
+        if body == []:
+            return None
+        raise OPNsenseClientError(f"is there an alias {alias}: unexpected answer {str(body)[:200]}")
+
+    async def alias_exists(self, alias: str) -> bool:
+        """Whether the firewall has an alias of that name. ``alias_list_addresses`` cannot
+        say: a name that the firewall does not have lists as empty."""
+        return await self._alias_uuid(alias) is not None
+
+    async def alias_content(self, alias: str) -> set[str] | None:
+        """The addresses in the settings of an alias, None for a name that the firewall does
+        not have. ``alias_list_addresses`` reads the table in use, and that is empty as well
+        when the alias is switched off or the firewall could not read it.
+
+        ``GET /api/firewall/alias/getItem/{uuid}`` returns ``{"alias": {"content":
+        {"1.2.3.4": {"value": "1.2.3.4", "selected": 1}, ...}}}``. The names of the other
+        aliases are in there too, with ``"selected": 0``.
+        """
+        uuid = await self._alias_uuid(alias)
+        if uuid is None:
+            return None
+        body = await self._get(f"/api/firewall/alias/getItem/{uuid}")
+        item = body.get("alias") if isinstance(body, dict) else None
+        content = item.get("content") if isinstance(item, dict) else None
+        if not isinstance(content, dict):
+            return set()
+        chosen = [k for k, v in content.items() if isinstance(v, dict) and v.get("selected") == 1]
+        return {entry for entry in map(_alias_entry, chosen) if entry}
 
     async def alias_add_address(self, alias: str, address: str) -> None:
         """Add one IP to a table alias.

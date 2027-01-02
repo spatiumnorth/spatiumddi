@@ -140,7 +140,7 @@ const TABS: TabSpec[] = [
     icon: Activity,
     selfOnly: true,
     summary:
-      "Maintenance-mode toggle that drains DNS/DHCP traffic before letting the operator perform host work, plus reboot / shutdown buttons with confirmation prompts so accidental clicks don't take an appliance offline.",
+      "Maintenance-mode flag (recorded and shown; nothing drains traffic from it yet) and the host reboot button, with a confirmation prompt so an accidental click doesn't take an appliance offline.",
   },
   {
     key: "network",

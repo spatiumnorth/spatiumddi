@@ -114,6 +114,10 @@ Where the two disagree about a license, THIS file is authoritative.
 - Git + OpenSSH client (git backup destination, #3211) — GPL v2 / BSD-style —
   https://git-scm.com — Debian packages 'git' and 'openssh-client', installed
   unmodified and run as separate subprocesses, never linked.
+- DejaVu fonts (network handbook PDF, #6031) — Bitstream Vera license with
+  public-domain DejaVu changes — https://dejavu-fonts.github.io — the Debian
+  package 'fonts-dejavu-core' ('dejavu-sans-fonts' in the UBI image), installed
+  unmodified; a subset of DejaVu Sans is embedded in a PDF that needs it.
 
 ── Backend (Python) ───────────────────────────────────────────────────────
 - Python — PSF License — https://python.org

@@ -77,6 +77,10 @@ export function Header({
         </button>
         <button
           onClick={handleLogout}
+          // Below ``sm`` the words are hidden, and ``display: none`` takes
+          // them out of the accessible name too (#7601).
+          title="Sign out"
+          aria-label="Sign out"
           className="flex items-center gap-2 rounded-md px-2 sm:px-3 py-1.5 text-sm text-muted-foreground hover:bg-accent hover:text-accent-foreground"
         >
           <LogOut className="h-4 w-4" />

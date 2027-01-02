@@ -465,7 +465,7 @@ def test_os_disk_table_omits_p6_only_for_a_split_install() -> None:
 
 
 def test_data_disk_gets_one_whole_disk_partition_named_var() -> None:
-    assert re.search(r"sgdisk -n1:0:0 -t1:8310 -c1:var \"\$VAR_DISK\"", CODE)
+    assert re.search(r"sgdisk -n1:0:0 -t1:8310 \"-c1:\$INSTALL_INCOMPLETE_NAME\" \"\$VAR_DISK\"", CODE)
     assert 'VAR=$(partition_node 1 "$VAR_DISK")' in CODE
 
 

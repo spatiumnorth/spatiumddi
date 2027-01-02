@@ -401,6 +401,17 @@ def release_lingering_shared_tag_hold() -> dict[str, str] | None:
     return asyncio.run(_async_release_lingering_hold())
 
 
+@shared_task(name="app.tasks.upgrade_orchestrator.release_expired_lb_exclusions")
+def release_expired_lb_exclusions() -> list[str]:
+    """Beat, every minute (#5764): take the MetalLB exclusion label off a node
+    whose drain set it and never took it off (a worker lost mid-drain), once
+    the label's expiry has passed. Left there, it would keep the node out of
+    every VIP for good."""
+    from app.services.upgrades import lb_exclusion  # noqa: PLC0415
+
+    return lb_exclusion.release_expired()
+
+
 # A `running` rolling run whose Lease is free is re-driven only after it has
 # been seen free on two consecutive sweeps this far apart or more, and at most
 # once per ``_REDRIVE_COOLDOWN_S`` (#1713). A Lease seen held resets the count.

@@ -23,12 +23,16 @@ Read asymmetry handled here (issue body §2):
   older / newer NetBox never KeyErrors.
 
 Scope filters (``vrf_id`` / ``tenant_id`` / ``status`` / ``family`` /
-``within_include``) are forwarded verbatim as query params so the
-operator can import a slice (§3.6).
+``within_include``) are forwarded as query params so the operator can
+import a slice (§3.6). NetBox ignores a filter that a list does not know.
+``within_include`` is one of the prefixes only (#7159): the addresses call
+it ``parent``, and aggregates and ranges are held to it here.
 """
 
 from __future__ import annotations
 
+import ipaddress
+import re
 from typing import Any
 
 import structlog
@@ -36,6 +40,15 @@ import structlog
 from .client import NetBoxClient
 
 logger = structlog.get_logger(__name__)
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+# How many networks one request names. The web server in front of NetBox takes
+# a request line of about 4,000 characters.
+_NETWORKS_A_REQUEST = 50
+
+# The most requests for one count: a person waits for them, one after the other.
+_REQUESTS_A_COUNT = 50
 
 
 # --------------------------------------------------------------------------- #
@@ -58,6 +71,12 @@ def _brief(obj: Any) -> dict[str, Any] | None:
         "name": obj.get("name"),
         "slug": obj.get("slug"),
     }
+
+
+def _vrf_brief(obj: Any) -> dict[str, Any] | None:
+    """:func:`_brief` of a VRF, with the route distinguisher that is in it too."""
+    brief = _brief(obj)
+    return brief and {**brief, "rd": obj.get("rd")}
 
 
 def _choice(obj: Any) -> str | None:
@@ -99,6 +118,20 @@ def _normalize_scope(obj: dict[str, Any]) -> dict[str, Any] | None:
         # Site link for a prefix/VLAN in the importer's single-parent model.
         return None
     return _brief(obj.get("site"))
+
+
+def _network(cidr: Any) -> IPNetwork | None:
+    """``cidr`` as a network, ``None`` for what is none."""
+    try:
+        return ipaddress.ip_network(str(cidr), strict=False)
+    except ValueError:
+        return None
+
+
+def _touches(cidr: Any, within_include: str | None) -> bool:
+    """Whether ``cidr`` is in the slice, or around it. True without a slice."""
+    slice_, net = _network(within_include), _network(cidr)
+    return slice_ is None or net is None or net.overlaps(slice_)
 
 
 # --------------------------------------------------------------------------- #
@@ -262,14 +295,25 @@ async def fetch_route_targets(nb: NetBoxClient) -> list[dict[str, Any]]:
 
 
 async def fetch_aggregates(
-    nb: NetBoxClient, *, tenant_id: int | None = None
+    nb: NetBoxClient,
+    *,
+    tenant_id: int | None = None,
+    family: int | None = None,
+    within_include: str | None = None,
 ) -> list[dict[str, Any]]:
-    """``/api/ipam/aggregates/`` → top-level ``IPBlock`` source rows."""
+    """``/api/ipam/aggregates/`` → top-level ``IPBlock`` source rows.
+
+    An aggregate around the slice comes along: it is the block over its networks.
+    """
     params: dict[str, Any] = {}
     if tenant_id is not None:
         params["tenant_id"] = tenant_id
+    if family is not None:
+        params["family"] = family
     out: list[dict[str, Any]] = []
     async for r in nb.paginate("/api/ipam/aggregates/", params or None):
+        if not _touches(r.get("prefix"), within_include):
+            continue
         out.append(
             {
                 "id": r.get("id"),
@@ -319,7 +363,7 @@ async def fetch_prefixes(
                 "id": r.get("id"),
                 "prefix": r.get("prefix"),
                 "status": _choice(r.get("status")),
-                "vrf": _brief(r.get("vrf")),
+                "vrf": _vrf_brief(r.get("vrf")),
                 "site": _normalize_scope(r),
                 "tenant": _brief(r.get("tenant")),
                 "vlan": _brief(r.get("vlan")),
@@ -334,13 +378,24 @@ async def fetch_prefixes(
     return out
 
 
-async def fetch_ip_ranges(nb: NetBoxClient, *, vrf_id: int | None = None) -> list[dict[str, Any]]:
+async def fetch_ip_ranges(
+    nb: NetBoxClient,
+    *,
+    vrf_id: int | None = None,
+    family: int | None = None,
+    within_include: str | None = None,
+) -> list[dict[str, Any]]:
     """``/api/ipam/ip-ranges/`` — metadata only (no DHCP pool creation, §1)."""
     params: dict[str, Any] = {}
     if vrf_id is not None:
         params["vrf_id"] = vrf_id
+    if family is not None:
+        params["family"] = family
     out: list[dict[str, Any]] = []
     async for r in nb.paginate("/api/ipam/ip-ranges/", params or None):
+        first = str(r.get("start_address")).split("/")[0]
+        if not _touches(first, within_include):
+            continue
         out.append(
             {
                 "id": r.get("id"),
@@ -362,6 +417,7 @@ async def fetch_ip_addresses(
     tenant_id: int | None = None,
     status: str | None = None,
     family: int | None = None,
+    within_include: str | None = None,
 ) -> list[dict[str, Any]]:
     """``/api/ipam/ip-addresses/`` → ``IPAddress`` source rows.
 
@@ -378,6 +434,8 @@ async def fetch_ip_addresses(
         params["status"] = status
     if family is not None:
         params["family"] = family
+    if within_include is not None:
+        params["parent"] = within_include
     out: list[dict[str, Any]] = []
     async for r in nb.paginate("/api/ipam/ip-addresses/", params or None):
         out.append(
@@ -387,7 +445,7 @@ async def fetch_ip_addresses(
                 "status": _choice(r.get("status")),
                 "role": _choice(r.get("role")),
                 "dns_name": r.get("dns_name") or "",
-                "vrf": _brief(r.get("vrf")),
+                "vrf": _vrf_brief(r.get("vrf")),
                 "tenant": _brief(r.get("tenant")),
                 "description": r.get("description") or "",
                 "assigned_object": _assigned_object(r.get("assigned_object")),
@@ -397,6 +455,57 @@ async def fetch_ip_addresses(
         )
     logger.info("netbox_import.fetch.ip_addresses", count=len(out))
     return out
+
+
+def _reads_every_parent(nb: NetBoxClient) -> bool:
+    """Whether a request can name several networks: before 3.3 only the last counts."""
+    version = re.match(r"(\d+)\.(\d+)", nb.netbox_version or "")
+    return version is not None and (int(version[1]), int(version[2])) >= (3, 3)
+
+
+async def count_addresses_without_tenant(
+    nb: NetBoxClient, prefixes: list[dict[str, Any]], *, status: str | None = None
+) -> tuple[int, bool]:
+    """How many addresses in ``prefixes`` have no tenant of their own.
+
+    And whether that is all of them: ``False`` when it would have taken more
+    than :data:`_REQUESTS_A_COUNT` requests.
+
+    Counted by NetBox, one VRF at a time: another VRF can have the same
+    network. A container is left out, since its addresses are those of the
+    prefixes in it, and these may be another tenant's.
+    """
+    by_vrf: dict[Any, list[IPNetwork]] = {}
+    for prefix in prefixes:
+        net = _network(prefix["prefix"])
+        if net is not None and prefix["status"] != "container":
+            by_vrf.setdefault((prefix["vrf"] or {"id": "null"})["id"], []).append(net)
+    asked: dict[str, Any] = {"tenant_id": "null", "limit": 1}
+    if status is not None:
+        asked["status"] = status
+    at_once = _NETWORKS_A_REQUEST if _reads_every_parent(nb) else 1
+    requests: list[dict[str, Any]] = []
+    for vrf_id, nets in by_vrf.items():
+        # Without those inside another one, so that nothing is counted twice.
+        parents = [
+            str(net)
+            for net in (
+                *ipaddress.collapse_addresses(
+                    n for n in nets if isinstance(n, ipaddress.IPv4Network)
+                ),
+                *ipaddress.collapse_addresses(
+                    n for n in nets if isinstance(n, ipaddress.IPv6Network)
+                ),
+            )
+        ]
+        for start in range(0, len(parents), at_once):
+            some = parents[start : start + at_once]
+            requests.append({**asked, "vrf_id": vrf_id, "parent": some})
+    count = 0
+    for params in requests[:_REQUESTS_A_COUNT]:
+        body = await nb.get_json("/api/ipam/ip-addresses/", params)
+        count += int(body.get("count") or 0)
+    return count, len(requests) <= _REQUESTS_A_COUNT
 
 
 def _assigned_object(obj: Any) -> dict[str, Any] | None:

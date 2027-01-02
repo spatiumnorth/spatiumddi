@@ -26,6 +26,7 @@ from app.models.ipam import IPSpace
 from app.models.opnsense import OPNsenseRouter
 from app.models.unifi import UnifiController
 from app.services import feature_modules
+from app.services.ai import operations
 from app.services.block_sync import reconcile
 
 pytestmark = pytest.mark.asyncio
@@ -155,6 +156,9 @@ class _FakeOPNClient:
 
     async def alias_list_addresses(self, alias: str) -> list[str]:
         return list(self.members)
+
+    async def alias_content(self, alias: str) -> set[str]:
+        return set(self.members)
 
     async def alias_add_address(self, alias: str, address: str) -> None:
         self.added.append(address)
@@ -418,3 +422,45 @@ def test_gateable_pairs_excludes_cross_pairs():
     # Cross pairs the two independent sets would allow but no op declares:
     assert ("admin", "subnet") not in pairs
     assert ("delete", "manage_block_sync") not in pairs
+
+
+# ── Approval: the request's text must not move by itself (#7054) ─────
+
+
+async def test_approval_preview_ignores_row_order_and_follows_the_armed_set(
+    db_session: AsyncSession,
+):
+    """A reconcile writes to its target's row, which moves it in an unordered
+    read. The preview text, which an approval compares, must stay as it was,
+    and must change when a firewall is armed or disarmed."""
+    space = await _space(db_session)
+    first = await _armed_opnsense(db_session, space)
+    second = await _armed_opnsense(db_session, space)
+    # Make the physical order the reverse of the id order.
+    low, high = sorted((first, second), key=lambda r: r.id)
+    low.description = "reconciled"
+    await db_session.flush()
+    high.description = "reconciled"
+    await db_session.flush()
+    user, _t = await _superadmin(db_session)
+    op = operations.get_operation("create_network_block")
+    assert op is not None
+    args = op.args_model.model_validate({"kind": "ip", "value": "10.9.9.9"})
+
+    async def text() -> str:
+        return (await op.preview(db_session, user, args)).preview_text
+
+    requested = await text()
+    for row, note in ((high, "a"), (low, "b"), (high, "c")):
+        row.description = note
+        await db_session.flush()
+        assert await text() == requested
+
+    high.block_sync_enabled = False
+    await db_session.flush()
+    assert await text() != requested
+    high.block_sync_enabled = True
+    await db_session.flush()
+    assert await text() == requested
+    await _armed_opnsense(db_session, space)
+    assert await text() != requested

@@ -303,17 +303,17 @@ export function Sidebar({
 
   // Pull the running version from the backend so the sidebar always
   // reflects the deployed image, not the value baked in at build time.
-  // Falls back to ``__APP_VERSION__`` (the build-time stamp) if the
-  // API is unreachable — the login screen still renders a version
-  // that way. Refresh hourly; release checks are daily so there's
-  // nothing to gain from polling faster.
+  // The build carries no stamp of its own: the script is served before
+  // sign-in (#6561), so nothing is shown until the API answers. Refresh
+  // hourly; release checks are daily so there's nothing to gain from
+  // polling faster.
   const { data: versionInfo } = useQuery({
     queryKey: ["version"],
     queryFn: versionApi.get,
     staleTime: 60 * 60 * 1000,
     refetchInterval: 60 * 60 * 1000,
   });
-  const displayVersion = versionInfo?.version ?? __APP_VERSION__;
+  const displayVersion = versionInfo?.version;
   const updateAvailable = versionInfo?.update_available ?? false;
   const latestVersion = versionInfo?.latest_version ?? null;
   // From the GitHub API: linked only when http(s) (#1361).
@@ -355,7 +355,7 @@ export function Sidebar({
   const pendingChangeCount = useQuery({
     queryKey: ["change-requests", "pending-count"],
     queryFn: changeRequestsApi.countPending,
-    enabled: approvalsOn && canApproveRequests,
+    enabled: approvalsOn && canApproveRequests && !tenantUser,
     refetchInterval: pollUnlessRefused(30000),
   }).data;
 
@@ -773,12 +773,26 @@ export function Sidebar({
               effectiveCollapsed
                 ? "flex-col items-center gap-1"
                 : "items-center gap-1 pl-3",
+              // With an update on offer the version takes a line of its own
+              // and the icons go under it: beside the badge and three icons
+              // it was cut to "v." (#7597).
+              !effectiveCollapsed &&
+                updateAvailable &&
+                latestReleaseUrl &&
+                "flex-wrap justify-end",
             )}
           >
             {!effectiveCollapsed && (
-              <div className="flex min-w-0 flex-1 items-center gap-2">
+              <div
+                className={cn(
+                  "flex min-w-0 flex-1 items-center gap-2",
+                  updateAvailable && latestReleaseUrl && "basis-full flex-wrap",
+                )}
+                // A long build name still ends in "…"; all of it is here.
+                title={displayVersion ? `v${displayVersion}` : undefined}
+              >
                 <span className="truncate text-xs font-mono text-sidebar-muted-foreground/80">
-                  v{displayVersion}
+                  {displayVersion && `v${displayVersion}`}
                 </span>
                 {updateAvailable && latestReleaseUrl && (
                   <a

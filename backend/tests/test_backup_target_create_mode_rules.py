@@ -11,6 +11,9 @@ from app.models.backup import BackupTarget
 from app.services.backup.targets.secrets_config import ENC_PREFIX, REDACTED_SENTINEL
 from tests.test_backup_target_update_bounds import _headers
 
+# The step-up in front of these routes is covered by test_backup_confirmation.py.
+pytestmark = pytest.mark.usefixtures("backup_confirmed")
+
 _URL = "/api/v1/backup/targets"
 _BASE = {"name": "d", "passphrase": "a-passphrase-long-enough", "enabled": False}
 _AZ = {"container": "c", "account_name": "acct"}

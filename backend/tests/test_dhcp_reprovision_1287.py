@@ -563,3 +563,15 @@ def test_routes_publish_a_typed_schema() -> None:
         body = doc["paths"][path][method]["responses"]["200"]["content"]["application/json"]
         ref = body["schema"]["$ref"].rsplit("/", 1)[-1]
         assert "target_ip" in doc["components"]["schemas"][ref]["properties"]
+
+
+@pytest.mark.asyncio
+async def test_the_picked_address_is_not_a_gateway_without_a_row(db_session: AsyncSession) -> None:
+    """A subnet with no placeholder rows still has a router at its gateway (#6663)."""
+    s = await _setup(db_session, reserved_pool=False)
+    s["subnet"].gateway = "10.81.0.1"
+    await db_session.commit()
+
+    plan = await preview_reprovision(db_session, s["lease"].id, hostname="ups-rack1")
+
+    assert plan.target_ip == "10.81.0.2"
