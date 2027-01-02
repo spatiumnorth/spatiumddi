@@ -143,8 +143,8 @@ async def test_chat_repeat_of_a_tool_call_is_not_run_again(
 async def test_chat_unknown_and_refused_tools_become_error_results(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # No grant on alerts or subnets: the tool exists but is not in this
-    # user's schema, so the registry refuses it as disabled.
+    # No grant on subnets: the tool exists and is switched on, so the
+    # registry refuses it for the role, not as disabled (#6452).
     user = await _user(db_session, permissions=[{"action": "read", "resource_type": "ip_space"}])
     provider = await _provider(db_session, "primary")
     install(
@@ -165,7 +165,7 @@ async def test_chat_unknown_and_refused_tools_become_error_results(
     stored = [m for m in await _messages(db_session, session_id) if m.role == "tool"]
     # The real names are echoed back so the model can correct itself.
     assert "list_ip_spaces" in json.loads(stored[0].content)["available_tools"]
-    assert "disabled by the operator" in results[1]["preview"]
+    assert "Permission denied" in results[1]["preview"]
     assert "invalid args" in results[2]["preview"]
     assert events[-1].kind == "done"
 

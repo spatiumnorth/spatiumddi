@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.drivers.llm.base import ChatChunk, ChatMessage, ChatRequest, ToolCall
 from app.models.ai import AIChatMessage, AIChatSession, AIProvider
 from app.models.auth import User
-from app.services.ai import chat as chat_mod
+from app.services.ai import tool_loop
 from app.services.ai.chat import MAX_HISTORY_MESSAGES, ChatOrchestrator
 
 _TOOL = "list_ip_spaces"
@@ -80,7 +80,7 @@ class _Model:
 @pytest.fixture
 def model(monkeypatch: pytest.MonkeyPatch) -> _Model:
     model = _Model()
-    monkeypatch.setattr(chat_mod, "get_driver", lambda _provider: model)
+    monkeypatch.setattr(tool_loop, "get_driver", lambda _provider: model)
     return model
 
 

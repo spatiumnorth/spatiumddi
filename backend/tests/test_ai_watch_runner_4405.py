@@ -9,7 +9,7 @@ it is asked for one.
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -22,6 +22,7 @@ from app.models.audit import AuditLog
 from app.models.auth import Group, Role
 from app.models.dns import DNSServer, DNSServerGroup
 from app.models.settings import PlatformSettings
+from app.models.time_bound_grant import TimeBoundGrant
 from app.services.ai.tools import REGISTRY
 from app.services.ai.watch import evidence as ev
 from app.services.ai.watch import findings as findings_svc
@@ -125,6 +126,39 @@ async def test_principal_holding_more_than_read_is_refused(
 
     assert principal is not None
     assert principal_problem(principal) == "principal_not_read_only"
+
+
+@pytest.mark.parametrize(
+    ("action", "expires_in", "problem"),
+    [
+        ("write", 1, "principal_not_read_only"),
+        ("*", 1, "principal_not_read_only"),
+        ("read", 1, None),
+        ("write", -1, None),
+    ],
+)
+async def test_a_temporary_grant_of_the_group_counts(
+    db_session: AsyncSession, action: str, expires_in: int, problem: str | None
+) -> None:
+    await viewer_role(db_session)
+    await ensure_watch_principal(db_session)
+    group = await db_session.scalar(select(Group).where(Group.name == WATCH_GROUP_NAME))
+    assert group is not None
+    db_session.add(
+        TimeBoundGrant(
+            group_id=group.id,
+            action=action,
+            resource_type="subnet",
+            expires_at=datetime.now(UTC) + timedelta(hours=expires_in),
+            reason="maintenance",
+        )
+    )
+    await db_session.commit()
+
+    principal = await get_watch_principal(db_session)
+
+    assert principal is not None
+    assert principal_problem(principal) == problem
 
 
 # ── The tool allowlist ────────────────────────────────────────────────

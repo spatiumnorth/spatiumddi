@@ -24,6 +24,7 @@ from sqlalchemy.orm import selectinload
 
 from app.models.audit import AuditLog
 from app.models.auth import Group, Role, User
+from app.services.time_bound_grants import load_user_with_grants
 
 WATCH_PRINCIPAL_USERNAME = "copilot-watch"
 WATCH_PRINCIPAL_DISPLAY = "Copilot Watch"
@@ -43,15 +44,14 @@ def is_service_account(user: User) -> bool:
 
 
 async def get_watch_principal(db: AsyncSession) -> User | None:
-    return (
-        await db.execute(
-            select(User)
-            .where(User.username == WATCH_PRINCIPAL_USERNAME)
-            .where(User.auth_source == WATCH_PRINCIPAL_AUTH_SOURCE)
-            .options(selectinload(User.groups).selectinload(Group.roles))
-            .execution_options(populate_existing=True)
-        )
-    ).scalar_one_or_none()
+    user_id = await db.scalar(
+        select(User.id)
+        .where(User.username == WATCH_PRINCIPAL_USERNAME)
+        .where(User.auth_source == WATCH_PRINCIPAL_AUTH_SOURCE)
+    )
+    # With the group's time-bound grants: a temporary grant of the Watch group
+    # counts for its tools and for :func:`principal_problem` alike.
+    return await load_user_with_grants(db, user_id) if user_id is not None else None
 
 
 async def ensure_watch_principal(db: AsyncSession) -> User:
@@ -133,8 +133,9 @@ def principal_problem(user: User) -> str | None:
     """Why ``user`` must not be used for a run, or None when it may be.
 
     The identity has to be active, must not be a superadmin, and every
-    permission it holds must be a plain ``read``. ``admin`` and ``*``
-    imply write and delete, so they are refused too.
+    permission it holds must be a plain ``read``, those of a time-bound grant
+    included. ``admin`` and ``*`` imply write and delete, so they are refused
+    too.
     """
     if not user.is_active:
         return "principal_disabled"
@@ -145,6 +146,9 @@ def principal_problem(user: User) -> str | None:
             for perm in role.permissions or []:
                 if not isinstance(perm, dict) or perm.get("action") != "read":
                     return "principal_not_read_only"
+    for grant in user._active_time_bound_grants or []:
+        if grant.action != "read":
+            return "principal_not_read_only"
     return None
 
 
