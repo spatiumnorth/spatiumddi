@@ -210,24 +210,25 @@ async def _fixture(db: AsyncSession, *, views: bool) -> DNSServer:
 # ``query_log_print_*`` flags; PINNED_TRICKY_AT_MAIN moved with them. Both
 # moved at 19 (#3567): the options gain ``recursive_clients`` and the three
 # serve-stale keys. Both moved at 20 (#6418): the fixture's ``bücher.example``
-# entry ships as its A-label.
+# entry ships as its A-label. All moved at 25: a BIND9 bundle says which key
+# signs zone transfers (``transfer_key_name``).
 # The gzip bytes are deliberately not pinned: deflate's output is a property of
 # the zlib build, not of the render (the desk's pin, taken in another image,
 # does not reproduce in the dev image for the identical body). The test pins
 # them against ``compress_body`` of the same body in the same process.
 PINNED_AT_1C00A7E4: dict[str, dict[str, str]] = {
     "plain": {
-        "body_sha256": "f69651cd303b9323fcd56cf14033475fbfb2fb1c0d88d3e6fe9ac5886f52690a",
-        "etag": "sha256:9f79ec3dd561c54a0673f78010185a22b703d8fd2884957853238bf8c59a4711",
+        "body_sha256": "f4644e57251e80310706389c73f989219f17f1718ee1548c7e89957455c122fe",
+        "etag": "sha256:88a33fb6c2a506e58ff8f38fe8451220da3fd85cd12d5e674686fa2ec86c7f2f",
         "structural_etag": (
-            "sha256:6f64c6cc18e6e8b8310a17dda4b1cc23559748fe11918fbed487e355cb539fb3"
+            "sha256:b85edcfa723504bf350edc63fb0482f9d2c0453e98daa8a087c46f61625d6c11"
         ),
     },
     "views": {
-        "body_sha256": "46365a68d62635bb2c408eaffbd68a2722832e2f9c589c5b8640866be086a15a",
-        "etag": "sha256:2f67ad2625a167705094ef7c7ba071c2568726058c9821011626378c29573fa4",
+        "body_sha256": "da3a587ef6119636e6571d0ea2adef96a23e2e1faf73c57c2bcdbab55f3e00a2",
+        "etag": "sha256:83499f1cb453f34abff6fe41fbf61e073616b9543735e58f872e6cc34228074e",
         "structural_etag": (
-            "sha256:1e2313d2f91144be816277edddf34d4cd9f85fd82ea2d39e062871311e657039"
+            "sha256:e0333e7a8d429edef0359a8655710a4ebbd781abaf1bfe7f994755e2d02eab71"
         ),
     },
 }
@@ -484,17 +485,18 @@ async def _tricky_fixture(db: AsyncSession, *, view_only: bool) -> DNSServer:
 # (#2157, ``rpz_sha256``) and 13 (#2124 — the sinkhole list's
 # ``sinkhole_ip``; the False pin only), as ``PINNED_AT_1C00A7E4`` above. The
 # False pin moved at 20 (#6418): the rows no server could load (the quote,
-# backslash and tab names among them) are no longer shipped.
+# backslash and tab names among them) are no longer shipped. Both moved at 25
+# (``transfer_key_name``).
 PINNED_TRICKY_AT_MAIN: dict[bool, tuple[str, str, str]] = {
     False: (
-        "d636dc459a8472480f767b8d38eb4848ced7301724fbd5fde48c11a1aefe490c",
-        "sha256:f68e34c0f2e8b9490f4a5bcb5dd7bc73b5573d72e5dc45f12f18ac2d20e9dff5",
-        "sha256:f4ba2dddf8254040ab600bb38743e658b176af78bd5719fefeda392d832ddf51",
+        "c04a1abfce12a59405c3c4ed206146c4d04062c3ea2f9e60e7fffc750564b241",
+        "sha256:66fed0554da37fc52a599c12fc19f2778b5d2c54dde2b5fe7e6ca1b78eb9f8db",
+        "sha256:9d0606baaf8bedf880cddf43289453deb9af0e84c31020e30c8f3a9e511cd0c4",
     ),
     True: (
-        "992eef97db97c3775ae485b18f077fc4f9a099d017046d93925c41b5fa2d89ac",
-        "sha256:fa1616e6558f3553a1632dd9118c8862699d462f8d32319ca07437856c172487",
-        "sha256:ad477fa2cbbc768ff1659108ce4f61d1f1cf2837728d8c05ba9c0dd93de954ca",
+        "b99c72777ddf3a770bd21ae66f46ef6efe7766374ad53e5088ce27915855b5d5",
+        "sha256:fd06222fb4680f54b69a952e0ca93263526d7e3e82c66a372a06c542116f248d",
+        "sha256:6ec5174c5dea237fdc44c8ae63d90dc0e6ad47c7c946bddaf6300b66a67e4490",
     ),
 }
 

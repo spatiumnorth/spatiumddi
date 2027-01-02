@@ -54,6 +54,7 @@ from app.core.address_text import parse_address, without_zone_index
 from app.core.blocklist_names import max_rendered_length, render_name
 from app.core.crypto import decrypt_str
 from app.core.dns_names import MAX_NAME_LEN
+from app.drivers.dns import AXFR_TSIG_DRIVERS
 from app.drivers.dns.base import TsigKey
 from app.models.appliance import ApplianceCertificate
 from app.models.dns import (
@@ -122,6 +123,7 @@ from app.services.dns.soa_timers import served_soa_timers
 from app.services.dns.tsig import (
     dedupe_tsig_keys,
     legacy_group_key,
+    normalize_tsig_name,
     resolve_group_transfer_key,
     transfer_needs_tsig,
     tsig_secret_shape_problem,
@@ -151,6 +153,7 @@ except ImportError:  # fallback local adapter — same shape as canonical type
         acls: list[dict[str, Any]]
         zones: list[dict[str, Any]]
         tsig_keys: list[dict[str, Any]]
+        transfer_key_name: str | None
         forwarders: list[str]
         blocklists: list[dict[str, Any]]
         pending_record_ops: list[dict[str, Any]]
@@ -587,11 +590,35 @@ def _master_host(master: Any) -> str:
     return text.strip("[]").lower()
 
 
-async def _master_granted_keys(db: AsyncSession, group_id: Any) -> list[TsigKey]:
-    """Every key a managed master in ``group_id`` grants transfer to, in the
-    order the control plane would sign with (#734): the group's transfer key
-    first, then the operator keys by name. The BIND9 agent grants every key in
-    its bundle (``_transfer_key_grants``); a Technitium master pins the same set."""
+async def _master_granted_keys(db: AsyncSession, group_id: Any, zone_name: str) -> list[TsigKey]:
+    """The keys of a managed master in ``group_id`` to sign a transfer of
+    ``zone_name`` with, best first: the group's transfer key, which the master
+    always grants (#734), then the keys its effective ``allow_transfer`` names,
+    then the other operator keys by name. Those last are granted only where the
+    list admits the secondary some other way (by address, say)."""
+    from app.services.dns.zone_move import _acl_definitions, _granted_keys  # noqa: PLC0415
+
+    bare = zone_name.rstrip(".").lower()
+    zone = (
+        await db.execute(
+            select(DNSZone)
+            .where(
+                DNSZone.group_id == group_id,
+                func.lower(DNSZone.name).in_([bare, f"{bare}."]),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    allow = zone.allow_transfer if zone is not None else None
+    if allow is None:
+        allow = (
+            await db.execute(
+                select(DNSServerOptions.allow_transfer).where(DNSServerOptions.group_id == group_id)
+            )
+        ).scalar_one_or_none()
+    named, _ = _granted_keys(
+        [(str(e), False) for e in allow or []], await _acl_definitions(db, group_id)
+    )
     keys: list[TsigKey] = []
     first = await resolve_group_transfer_key(db, group_id)
     if first is not None:
@@ -611,6 +638,8 @@ async def _master_granted_keys(db: AsyncSession, group_id: Any) -> list[TsigKey]
             )
         except ValueError:
             continue
+    head = 1 if first is not None else 0
+    keys[head:] = sorted(keys[head:], key=lambda k: normalize_tsig_name(k.name) not in named)
     return keys
 
 
@@ -621,8 +650,9 @@ async def _add_master_transfer_keys(
 ) -> None:
     """Name the TSIG key a Technitium secondary signs its transfers with (#1765).
 
-    A SpatiumDDI primary grants transfer only to the keys of ITS group (#734),
-    so a secondary has to sign with one of them. A master is recognised by
+    A SpatiumDDI primary grants transfer to keys of ITS group only (#734): its
+    transfer key and the ones ``allow_transfer`` names (``_master_granted_keys``
+    orders them so), so a secondary has to sign with one of them. A master is recognised by
     address among the agent-managed servers (``transfer_needs_tsig``); one that
     is not (an operator's own BIND, authorised by source address) gets no key,
     because signing a request its master has never heard of turns a working
@@ -661,7 +691,7 @@ async def _add_master_transfer_keys(
     local = {k["name"].rstrip(".").lower(): k for k in tsig_keys}
     granted: dict[Any, list[TsigKey]] = {}
 
-    async def key_for(masters: list[Any]) -> tuple[str | None, bool]:
+    async def key_for(masters: list[Any], zone_name: str) -> tuple[str | None, bool]:
         """``(key name, a managed master was found)``."""
         found = False
         for master in masters:
@@ -669,9 +699,11 @@ async def _add_master_transfer_keys(
             if row is None:
                 continue
             found = True
-            if row.group_id not in granted:
-                granted[row.group_id] = await _master_granted_keys(db, row.group_id)
-            for key in granted[row.group_id]:
+            if (row.group_id, zone_name) not in granted:
+                granted[row.group_id, zone_name] = await _master_granted_keys(
+                    db, row.group_id, zone_name
+                )
+            for key in granted[row.group_id, zone_name]:
                 have = local.get(key.name.rstrip(".").lower())
                 if (
                     have is not None
@@ -683,7 +715,7 @@ async def _add_master_transfer_keys(
         return None, found
 
     for zp in secondaries:
-        name, found = await key_for(list(zp["masters"]))
+        name, found = await key_for(list(zp["masters"]), str(zp.get("name") or ""))
         if name:
             zp["masters_tsig_key"] = name
         elif found:
@@ -1777,6 +1809,15 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     # stop the whole group converging (#2295). One survives, deterministically.
     tsig_keys = dedupe_tsig_keys(tsig_keys)
 
+    # Which of them the control plane signs its own transfers with. BIND9 and
+    # Technitium grant transfer to that one without its being named in
+    # allow-transfer, so it comes from the resolver the signing side uses.
+    # PowerDNS grants named keys only and is not sent the field.
+    transfer_key_block: dict[str, Any] = {}
+    if server.driver in AXFR_TSIG_DRIVERS:
+        transfer_key = await resolve_group_transfer_key(db, server.group_id)
+        transfer_key_block["transfer_key_name"] = transfer_key.name if transfer_key else None
+
     # The DNS group's ``is_recursive=False`` is the high-level authoritative-only
     # intent (§4.9 DNS safety); it MUST force ``recursion no;`` regardless of the
     # per-group server options. Previously only ``DNSServerOptions.recursion_enabled``
@@ -2482,6 +2523,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         "acls": acls_block,
         "zones": zone_payload if zones_streamed is None else zones_streamed.mark,
         "tsig_keys": tsig_keys,
+        **transfer_key_block,
         "forwarders": options_block["forwarders"],
         "blocklists": blocklists_payload,
         "catalog": catalog_block,
@@ -2501,6 +2543,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         "views": views_block,
         "acls": acls_block,
         "tsig_keys": tsig_keys,
+        **transfer_key_block,
         # Records are normally excluded so a record-only change rides the
         # incremental RFC 2136 path without a full reload. But under
         # split-horizon (issue #24) the incremental path can't target a

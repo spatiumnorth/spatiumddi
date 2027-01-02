@@ -360,8 +360,24 @@ def _renderable_tsig_keys(keys: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _transfer_signing_keys(
+    bundle: dict[str, Any], tsig_keys: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The keys of ``tsig_keys`` that may transfer without being named in
+    ``allow-transfer``: the one the control plane signs its own transfers with.
+
+    The control plane says which that is in ``transfer_key_name``. A bundle
+    without the field comes from an older control plane, which relies on every
+    key being granted, so all of them are returned.
+    """
+    if "transfer_key_name" not in bundle:
+        return tsig_keys
+    wanted = str(bundle.get("transfer_key_name") or "").rstrip(".").lower()
+    return [k for k in tsig_keys if wanted and str(k["name"]).rstrip(".").lower() == wanted]
+
+
 def _transfer_key_grants(tsig_keys: list[dict[str, Any]]) -> list[str]:
-    """``key "name";`` items for every TSIG key in the bundle (issue #734).
+    """``key "name";`` items for the keys granted transfer (issue #734).
 
     These are what make a zone transfer possible at all on an appliance.
     ``allow-transfer`` defaults to ``none``, and the control plane cannot be
@@ -371,9 +387,9 @@ def _transfer_key_grants(tsig_keys: list[dict[str, Any]]) -> list[str]:
     an address ACL admits anyone who can spoof/occupy the address, a key
     admits only a holder of the secret.
 
-    Every key is granted rather than just the first, so the control plane's
-    choice of which one to sign with (``resolve_group_transfer_key``) can
-    never disagree with what was granted.
+    The caller passes only :func:`_transfer_signing_keys` and the view keys.
+    Any other key of the group transfers only where ``allow-transfer`` names
+    it, and then by the operator's own entry, in the operator's order.
     """
     out: list[str] = []
     seen: set[str] = set()
@@ -4581,9 +4597,12 @@ class Bind9Driver(DriverBase):
         # covers every zone type — primary, secondary, stub, RPZ — and so the
         # control plane can read any zone this server serves. A zone with its
         # own ``allow_transfer`` override emits its own clause below, which
-        # BIND lets shadow this one entirely. The view keys are granted with
-        # the rest: selecting a view is only half a transfer.
-        key_grants = _transfer_key_grants([*tsig_keys, *view_keys.values()])
+        # BIND lets shadow this one entirely. Granted here: the control plane's
+        # signing key and the view keys (selecting a view is only half a
+        # transfer); any other key has to be named in the list.
+        key_grants = _transfer_key_grants(
+            [*_transfer_signing_keys(bundle, tsig_keys), *view_keys.values()]
+        )
         # #3568 — XFR-over-TLS only while the DoT listener it rides on is
         # rendered; without a certificate the group falls back to plain
         # transfers rather than to none.
@@ -5062,8 +5081,8 @@ class Bind9Driver(DriverBase):
             # so a group with views gets no catalog; the control plane warns
             # on the group (#3578). The catalog is the group's whole zone
             # inventory, so it is NOT world-readable: it carries the same
-            # grant as the member zones, the group's TSIG keys plus the
-            # operator's ``allow_transfer``, for transfers and for queries
+            # grant as the member zones, the control plane's signing key plus
+            # the operator's ``allow_transfer``, for transfers and for queries
             # (a secondary's SOA refresh check is a query, so
             # ``allow-query { none; }`` would stall it). Its own clause
             # overrides the options one, so it takes the TLS-only flag too,
