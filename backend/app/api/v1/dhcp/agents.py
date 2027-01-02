@@ -132,6 +132,7 @@ from app.services.dhcp.normalize import (
     norm_ip,
     norm_mac,
 )
+from app.services.dhcp.relay_agent_info import circuit_and_remote, normalize_relay_hex
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import keep_row_if_registered
 from app.services.ipam.utilization import recount_subnets_and_blocks
@@ -385,6 +386,11 @@ class LeaseEvent(BaseModel):
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     expires_at: datetime | None = None
+    # #54 — the option-82 body Kea stored for the lease, as hex. Optional and
+    # sent only for a relayed lease, so an agent that predates it is
+    # unaffected; an older control plane ignores it, since this model does not
+    # forbid extra keys (only the batch envelope does).
+    relay_agent_info: str | None = None
     # A memfile deletion record (``lease4-del`` / ``lease6-del``, #1287): the
     # lease is gone on the server. It carries no end, and as its start that of
     # the lease it ended (#6251; an older agent sends none). It never creates a
@@ -402,6 +408,14 @@ class LeaseEvent(BaseModel):
         if v is None:
             return None
         return sanitize_hostname(v) or None
+
+    @field_validator("relay_agent_info", mode="before")
+    @classmethod
+    def _relay_agent_info_hex(cls, v: Any) -> str | None:
+        # Off the wire from a relay, through Kea: anything that is not an
+        # option-82 body is dropped, never a 422 — the lease itself must
+        # still land (same stance as the hostname above).
+        return normalize_relay_hex(v)
 
     @field_validator("duid")
     @classmethod
@@ -431,6 +445,20 @@ class LeaseEvent(BaseModel):
         elif not self.mac_address:
             raise ValueError("a DHCPv4 lease needs a mac_address")
         return self
+
+
+def _relay_columns(raw_hex: str | None) -> dict[str, str | None]:
+    """The ``dhcp_lease`` option-82 columns for one event's body (#54).
+
+    A body whose sub-options do not parse keeps its raw hex, with no
+    circuit-id or remote-id read out of it.
+    """
+    circuit, remote = circuit_and_remote(raw_hex)
+    return {
+        "relay_agent_info": raw_hex,
+        "relay_circuit_id": circuit,
+        "relay_remote_id": remote,
+    }
 
 
 def _storable_mac(mac: str) -> bool:
@@ -2163,6 +2191,7 @@ async def _ingest_lease_events(
                 ends_at=ev.ends_at,
                 expires_at=expires_at,
                 last_seen_at=_first_sighting(starts_at, now, offset),
+                **_relay_columns(ev.relay_agent_info),
                 # #844 — wire the scope FK at ingestion so downstream
                 # consumers (lease cleanup, mirror scoping) never have to
                 # fall back to the space-ambiguous CIDR match.
@@ -2198,6 +2227,12 @@ async def _ingest_lease_events(
                 if lease.last_seen_at is None or at > lease.last_seen_at:
                     lease.last_seen_at = at
             latest_start[key] = (ev.starts_at if sighted else None) or held_start
+            if ev.relay_agent_info is not None:
+                # #54 — a renewal is unicast straight to the server, without
+                # the relay and so without option 82; Kea keeps what it
+                # stored, and so does this row. Only a new body replaces it.
+                for column, value in _relay_columns(ev.relay_agent_info).items():
+                    setattr(lease, column, value)
             if lease.scope_id is None or lease.scope_id in trashed_scope_ids:
                 # Backfill legacy rows created before scope stamping (#844).
                 # #3733: and a row still naming a scope in the Trash goes to

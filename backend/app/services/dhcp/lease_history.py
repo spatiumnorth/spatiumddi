@@ -9,6 +9,7 @@ see the same end: the agent replays its whole lease file after a restart, a
 spool replays old events, and the sweep may run before or after the report.
 So each asks :class:`RecordedLeaseEnds` first and writes only an end history
 does not hold yet.
+The option-82 circuit-id and remote-id (#54) are copied with the rest.
 
 "The same lease" is one server's lease of one address to one client
 (address + MAC, or for DHCPv6 address + DUID + IAID) with one start time. A
@@ -238,6 +239,8 @@ def record_lease_history(
         iaid=lease.iaid,
         hostname=lease.hostname,
         client_id=lease.client_id,
+        relay_circuit_id=lease.relay_circuit_id,
+        relay_remote_id=lease.relay_remote_id,
         started_at=lease.starts_at or lease.last_seen_at,
         expired_at=expired_at,
         lease_state=lease_state,
