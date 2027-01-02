@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 
 import {
+  type CertificateActivationRisk,
   ACME_DIRECTORY_PRESETS,
   applianceAcmeApi,
   applianceApi,
@@ -137,6 +138,20 @@ export function CertificatesTab() {
     mutationFn: applianceTlsApi.activate,
     onSuccess: invalidate,
   });
+  // #7305 — Activate asks first when it would lock appliances out. Read at
+  // the click, so the answer is the current one; a failed read does not stand
+  // in the way.
+  const [riskyActivate, setRiskyActivate] = useState<{
+    cert: ApplianceCertificate;
+    risk: CertificateActivationRisk;
+  } | null>(null);
+  const requestActivate = async (cert: ApplianceCertificate) => {
+    const risk = await qc
+      .fetchQuery({ ...activationRiskQuery, staleTime: 0, retry: false })
+      .catch(() => null);
+    if (risk?.stranded_appliances.length) setRiskyActivate({ cert, risk });
+    else activate.mutate(cert.id);
+  };
   const remove = useMutation({
     mutationFn: applianceTlsApi.remove,
     onSuccess: () => {
@@ -221,6 +236,12 @@ export function CertificatesTab() {
         </FormError>
       )}
 
+      {activate.error && !riskyActivate && (
+        <FormError className="rounded-md border border-destructive/50 bg-destructive/10 p-3 text-sm text-destructive">
+          The certificate was not activated: {extractError(activate.error)}
+        </FormError>
+      )}
+
       {isLoading ? (
         <div className="py-12 text-center text-sm text-muted-foreground">
           Loading…
@@ -241,7 +262,7 @@ export function CertificatesTab() {
               canActivate={applianceAdmin}
               writeGate={writeGate}
               deleteGate={deleteGate}
-              onActivate={() => activate.mutate(cert.id)}
+              onActivate={() => void requestActivate(cert)}
               onDelete={() => setDeleteTarget(cert)}
               onViewCsr={() => setCsrViewing(cert)}
               onPasteCert={() => setImportTarget(cert)}
@@ -314,6 +335,28 @@ export function CertificatesTab() {
           }}
         />
       )}
+
+      <ConfirmModal
+        open={riskyActivate !== null}
+        title="Activate and lock appliances out?"
+        message={
+          riskyActivate && <ActivationRiskText risk={riskyActivate.risk} />
+        }
+        confirmLabel="Activate anyway"
+        tone="destructive"
+        onClose={() => {
+          setRiskyActivate(null);
+          activate.reset();
+        }}
+        onConfirm={() =>
+          riskyActivate &&
+          activate.mutate(riskyActivate.cert.id, {
+            onSuccess: () => setRiskyActivate(null),
+          })
+        }
+        loading={activate.isPending}
+        error={activate.error ? extractError(activate.error) : null}
+      />
 
       <ConfirmModal
         open={deleteTarget !== null}
@@ -701,6 +744,28 @@ function Field({
 
 // ── Upload modal (4b.1) ─────────────────────────────────────────────
 
+const activationRiskQuery = {
+  queryKey: ["appliance", "tls", "activation-risk"],
+  queryFn: () => applianceTlsApi.activationRisk(),
+};
+
+function ActivationRiskText({ risk }: { risk: CertificateActivationRisk }) {
+  const names = risk.stranded_appliances.join(", ");
+  return (
+    <span>
+      {risk.ca_key_unreadable
+        ? "The appliance CA key cannot be read, so it cannot vouch for a new certificate."
+        : "These appliances have not checked in since the appliance CA was regenerated, so they cannot verify a new certificate."}{" "}
+      A new Web UI certificate would lock out these remote appliances until{" "}
+      <code>sudo spatium-pair</code> is run on each:{" "}
+      <span className="break-all font-mono">{names}</span>.{" "}
+      {risk.ca_key_unreadable
+        ? "Regenerate the appliance CA first (see Troubleshooting, 'Appliance CA key unreadable')."
+        : "Wait until they have checked in."}
+    </span>
+  );
+}
+
 /** #6426 — the one control that makes a new certificate the Web UI's, the same
  *  in the three dialogs that add one. Off when a dialog opens: the store also
  *  holds certificates for DNS server groups, and a console served with a
@@ -713,8 +778,18 @@ function WebUiCertificateChoice({
   onChange: (checked: boolean) => void;
 }) {
   const hintId = useId();
+  // #7305 — only rendered for who may activate, so who may ask this.
+  const { data: risk } = useQuery(activationRiskQuery);
   return (
     <div>
+      {risk && risk.stranded_appliances.length > 0 && (
+        <p
+          role="alert"
+          className="mb-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          <ActivationRiskText risk={risk} />
+        </p>
+      )}
       <label className="flex items-center gap-2 text-sm">
         <input
           type="checkbox"

@@ -93,7 +93,7 @@ const CATEGORY_HINTS: Record<ClusterUpgradeFailureCategory, string> = {
   preflight_fail:
     "Re-run preflight to see which check failed; resolve before retrying.",
   drain_stuck:
-    "Check PodDisruptionBudgets + per-pod status, or k3s on the control-plane nodes if the error names the API server; once unblocked, abort + plan a fresh run.",
+    "Check PodDisruptionBudgets + per-pod status, or k3s on the control-plane nodes if the error names the API server; once unblocked, plan a fresh run.",
   cordon_fail:
     "RBAC issue. Verify api.upgradeOrchestratorRBAC.enabled=true in chart values.",
   cnpg_primary_stuck:
@@ -103,18 +103,19 @@ const CATEGORY_HINTS: Record<ClusterUpgradeFailureCategory, string> = {
   node_unreachable_after_apply:
     "Check supervisor heartbeat + appliance last_upgrade_state. If unreachable, evict + re-pair.",
   supervisor_reported_failed:
-    "Slot apply failed on the node. Check spatium-upgrade-slot.log; the upgrade image may be corrupt.",
+    'Slot apply failed on the node. Open it under Fleet → Appliances and read "Show upgrade log" (/var/log/spatiumddi/slot-upgrade.log on the node); the upgrade image may be corrupt.',
   node_did_not_rejoin:
     "Node rebooted but didn't rejoin etcd / DaemonSet pods. Consider evict + re-pair (#272 Ph9).",
   chart_bump_failed:
-    "Forward-fix: helm rollback the chart, debug, re-apply the bump.",
+    "On a control-plane node read `sudo k3s kubectl -n spatium get pods,jobs` and `sudo k3s kubectl -n kube-system logs job/helm-install-spatium-control`, and fix the cause. A failed migrate Job is not run again by itself: once that helm-install job has finished, `sudo k3s kubectl -n kube-system delete job helm-install-spatium-control` makes k3s apply the chart again. If the chart could not be read or written, check k3s and plan the upgrade again.",
   uncordon_fail:
     "Node upgraded but cordon/maintenance-window clear failed. Manual kubectl uncordon required.",
   slot_image_mirror_not_ready:
     "The in-cluster slot-image mirror isn't serving. Check its pod + events, then plan again.",
   release_failed:
     "The upgrade failed AND the automatic release failed, so the node is still held. Release by hand: kubectl uncordon and/or set the CNPG Cluster's nodeMaintenanceWindow.inProgress to false.",
-  other: "Check progress.per_node[<node>].error for the raw message.",
+  other:
+    "Read the run's error, which names the failed step, and fix that cause.",
 };
 
 export function ClusterUpgradeTab() {
@@ -147,6 +148,17 @@ export function ClusterUpgradeTab() {
     () => (runs ?? []).find((r) => ACTIVE_STATES.has(r.state)) ?? null,
     [runs],
   );
+  // #7399 — a failure is saved in the same step that ends the run, so it is
+  // never on an active one: show the run that ended last, if it failed, until
+  // a new one is planned. Not ``runs[0]``: the API orders by ``started_at``,
+  // which a never-started run lacks.
+  const failedRun = useMemo(() => {
+    if (activeRun) return null;
+    const endedAt = (r: SystemUpgradeRun) =>
+      Date.parse(r.finished_at ?? r.started_at ?? "") || 0;
+    const last = [...(runs ?? [])].sort((a, b) => endedAt(b) - endedAt(a))[0];
+    return last?.state === "failed" ? last : null;
+  }, [runs, activeRun]);
 
   return (
     <div className="mx-auto max-w-5xl space-y-4">
@@ -178,6 +190,8 @@ export function ClusterUpgradeTab() {
           slot, the chart's image.tag bumps + the migrate Job runs.
         </p>
       </header>
+
+      {failedRun ? <FailedRunPanel run={failedRun} /> : null}
 
       {activeRun ? <ActiveRunPanel run={activeRun} /> : <PlanFormPanel />}
 
@@ -925,6 +939,50 @@ function FailureBanner({
         </div>
       ) : null}
     </div>
+  );
+}
+
+/** The last run, when it failed: what failed and what to do next. */
+function FailedRunPanel({ run }: { run: SystemUpgradeRun }) {
+  const failedNode = (run.plan?.node_order ?? []).find(
+    (n) => run.progress?.per_node?.[n]?.ok === false,
+  );
+  // A failure after the last node (or of the drive itself) names no node; its
+  // category, when it has one, is on the event that ended the run.
+  const category = (run.progress?.events ?? [])
+    .map((e) => e.failure_category)
+    .filter(Boolean)
+    .at(-1) as ClusterUpgradeFailureCategory | undefined;
+
+  return (
+    <section className="rounded-lg border bg-card p-4">
+      <header className="flex flex-wrap items-center gap-2">
+        <StatePill state={run.state} />
+        <h3 className="text-sm font-semibold">
+          Last run → <code className="font-mono">{run.target_version}</code>
+        </h3>
+        <span className="text-xs text-muted-foreground">
+          {run.finished_at ?? run.started_at ?? "—"}
+        </span>
+      </header>
+      {failedNode ? (
+        <FailureBanner
+          node={failedNode}
+          progress={run.progress?.per_node?.[failedNode]}
+          runError={run.last_error}
+        />
+      ) : (
+        <div className="mt-3 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+          {run.last_error ? (
+            <div className="break-all font-mono">{run.last_error}</div>
+          ) : null}
+          <div className="mt-2">
+            <strong>Next step:</strong>{" "}
+            {CATEGORY_HINTS[category ?? "other"] ?? CATEGORY_HINTS.other}
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
 

@@ -50,7 +50,9 @@ _PSS = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32)
 #: reads it by this name (``cp_tls.SERVED_CERTS_CONFIGMAP``).
 SERVED_CERTS_CONFIGMAP = "spatium-appliance-served-certs"
 # The supervisor refuses a copy older than a day, like the signed list, so an
-# unchanged one is re-stamped this often.
+# unchanged one is re-stamped this often -- and so is one stamped this far in
+# the FUTURE (written while the clock was ahead, #7305), which the supervisor
+# refuses once it is more than a day off either way.
 _PUBLISH_REFRESH = timedelta(hours=1)
 
 # The endpoint is unauthenticated and building the list reads the TLS Secret
@@ -154,7 +156,7 @@ async def publish_served_certs(db: AsyncSession) -> str:
     now = datetime.now(UTC)
     if data.get("served.pem") == served:
         try:
-            if now - datetime.fromisoformat(data["issued_at"]) < _PUBLISH_REFRESH:
+            if abs(now - datetime.fromisoformat(data["issued_at"])) < _PUBLISH_REFRESH:
                 return "current"
         except (KeyError, ValueError, TypeError):
             pass  # no usable stamp: write one
